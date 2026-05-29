@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.5.15] - 2026-05-29
+
+### Changed
+- **Driver migration: `better-sqlite3` → Node 24 built-in `node:sqlite`.** `LocalBackend` and the backend SQLite path now open via `DatabaseSync(path, { allowExtension: true })` + `enableLoadExtension(true)` before `loadExtension`; pragmas applied via `exec()`; `user_version` read via `prepare().get()`; the `applyChanges` transaction uses explicit `BEGIN`/`COMMIT`/`ROLLBACK` (node:sqlite has no `.transaction()` wrapper). cr-sqlite verified end-to-end under node:sqlite (extension load, `crsql_as_crr`, two-DB changeset roundtrip). `better-sqlite3` removed from runtime dependencies; `@vlcn.io/crsqlite` retained as a peer.
+- **Drizzle ORM/Kit → `1.0.0-rc.3`** (from `beta.21`), aligning with the downstream consumer. Runtime driver is `drizzle-orm/node-sqlite`. RQBv2 dropped `schema` from the postgres-js config — removed the vestigial arg on the two PG call sites (the backend uses only the core query builder; no `defineRelations` rewrite needed). On-disk migrations untouched (additive-only contract preserved).
+- **`engines.node` → `>=24.16`**; `@types/node` → `^24`. Aligns the Node floor with the consumer (node:sqlite stable on Node 24).
+- All 2026.5.14 SQLite hardening preserved (busy_timeout/synchronous pragmas, cr-sqlite activation assertion, `CRR_TABLES` allowlist, `crsql_finalize()` on close).
+
+### Known issues (pre-existing, tracked as follow-ups)
+- cr-sqlite 0.16.3 refuses `crsql_as_crr()` on tables with non-PK unique indices (e.g. `documents.slug`), so live-CRR sync is non-functional with the current schema (surfaces only when the native binary is present; the default graceful-degradation path is unaffected).
+- `getChangesSince`/`applyChanges` read `crsql_changes` columns via camelCase fields (`tableName`/`colVersion`/…) instead of the raw `table`/`col_version`/… — masked while the binary is absent.
+
 ## [2026.5.14] - 2026-05-29
 
 ### Fixed
