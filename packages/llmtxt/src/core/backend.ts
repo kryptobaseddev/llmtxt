@@ -86,6 +86,26 @@ export interface BackendConfig {
    */
   crsqliteExtPath?: string;
 
+  /**
+   * When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is
+   * unavailable — instead of silently degrading to local-only mode. Set this in
+   * any deployment that depends on sync, so a missing / corrupted / ABI-
+   * mismatched extension surfaces loudly at open() rather than as silent total
+   * sync loss.
+   *
+   * Defaults to false to preserve the DR-P2-01 graceful-degradation escape
+   * hatch: when the cr-sqlite extension cannot be loaded at all (not installed,
+   * or no prebuilt binary for this platform), LocalBackend opens in local-only
+   * mode (hasCRR = false) with a loud warning.
+   *
+   * IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that
+   * LOADS but then fails to activate CRR (crsql_as_crr throws, or
+   * crsql_db_version() is unavailable afterward) is ALWAYS a hard error
+   * regardless of this flag — a half-activated CRR layer is never silently
+   * accepted, because it is an undetected partial loss of sync.
+   */
+  crsqliteRequired?: boolean;
+
   // ── Blob storage config ──────────────────────────────────────
 
   /**

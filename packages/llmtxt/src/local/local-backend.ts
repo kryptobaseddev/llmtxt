@@ -278,6 +278,13 @@ export class LocalBackend implements Backend {
     if (this.config.wal) {
       this.rawDb.pragma('journal_mode = WAL');
     }
+    // Pragma SSoT (match cleocode specs/sqlite-pragmas.json):
+    //  - busy_timeout: block up to 5s on a locked DB instead of failing
+    //    immediately with SQLITE_BUSY (WAL still allows reader/writer races).
+    //  - synchronous=NORMAL: durable + fast under WAL (the recommended pairing).
+    //  - foreign_keys=ON: enforce referential integrity.
+    this.rawDb.pragma('busy_timeout = 5000');
+    this.rawDb.pragma('synchronous = NORMAL');
     this.rawDb.pragma('foreign_keys = ON');
 
     this.db = drizzle({ client: this.rawDb });
@@ -305,31 +312,96 @@ export class LocalBackend implements Backend {
     }
 
     if (extPath !== null) {
+      // An extension path was resolved or supplied. Two distinct failure modes
+      // must be told apart:
+      //
+      //  (A) CLEAN ABSENCE — loadExtension() throws (binary not built for this
+      //      platform, missing .so/.dylib, ABI mismatch at dlopen time). The
+      //      extension never took effect, so the DB is plain SQLite. This is the
+      //      DR-P2-01 graceful-degradation case: degrade to local-only UNLESS the
+      //      caller set crsqliteRequired.
+      //
+      //  (B) DIRTY / PARTIAL ACTIVATION — the extension loaded but CRR did not
+      //      actually activate (crsql_as_crr threw, or crsql_db_version() is
+      //      unavailable afterward). This is the genuinely dangerous "silent
+      //      total loss of sync" state the hardening targets — a half-activated
+      //      CRR layer is NEVER silently accepted; always throw.
+      let loaded = false;
       try {
         this.rawDb.loadExtension(extPath);
+        loaded = true;
         // Extension loaded — activate CRRs on all tables if not yet done.
         // _activateCRRTables() is idempotent: crsql_as_crr() is a no-op for
         // tables that are already CRRs.
         this._activateCRRTables();
-        this.hasCRR = true;
       } catch (err) {
-        // Extension load or CRR activation failed (ABI mismatch, wrong platform,
-        // corrupted binary). Degrade gracefully: log warning, continue without
-        // cr-sqlite. Basic CRUD continues to function normally.
+        if (loaded) {
+          // (B) Loaded but activation failed mid-way: refuse to continue.
+          throw new Error(
+            `[LocalBackend] cr-sqlite extension at "${extPath}" loaded but CRR ` +
+            `activation FAILED. Refusing to open in a half-activated state — ` +
+            `this would be an undetected total loss of sync. Underlying error: ` +
+            `${(err as Error).message}`,
+            { cause: err }
+          );
+        }
+        // (A) Could not load the extension at all.
+        if (this.config.crsqliteRequired) {
+          throw new Error(
+            `[LocalBackend] cr-sqlite extension at "${extPath}" could not be ` +
+            `loaded but crsqliteRequired=true. Refusing to open without sync. ` +
+            `Fix the @vlcn.io/crsqlite build for this platform/ABI. Underlying ` +
+            `error: ${(err as Error).message}`,
+            { cause: err }
+          );
+        }
+        // DR-P2-01 graceful degradation: cr-sqlite unavailable on this platform.
         console.warn(
           '[LocalBackend] Failed to load cr-sqlite extension at path %s — ' +
-          'opening in local-only mode (hasCRR=false). Error: %s',
+          'opening in local-only mode (hasCRR=false). Set crsqliteRequired to ' +
+          'make this fatal. Error: %s',
           extPath,
           (err as Error).message
         );
         this.hasCRR = false;
       }
+
+      if (loaded) {
+        // POSITIVE assertion: confirm CRR is actually live, not merely that the
+        // extension loaded and crsql_as_crr did not throw. crsql_db_version()
+        // only resolves when the cr-sqlite extension is active; a thrown/missing
+        // result means CRR did NOT activate. This is failure mode (B) — throw.
+        let crrActive = false;
+        try {
+          const row = this.rawDb
+            .prepare('SELECT crsql_db_version() AS v')
+            .get() as { v: number | bigint } | undefined;
+          crrActive = row !== undefined && row.v !== null && row.v !== undefined;
+        } catch {
+          crrActive = false;
+        }
+        if (!crrActive) {
+          throw new Error(
+            `[LocalBackend] cr-sqlite extension at "${extPath}" loaded without ` +
+            `error but crsql_db_version() is unavailable — CRR did NOT activate. ` +
+            `Refusing to open in a half-activated state that would silently lose ` +
+            `sync. Verify the @vlcn.io/crsqlite build matches this platform/ABI.`
+          );
+        }
+        this.hasCRR = true;
+      }
+    } else if (this.config.crsqliteRequired) {
+      // Escape hatch closed by the caller: sync is required but the extension is
+      // not installed. Fail loudly rather than silently degrade.
+      const { CrSqliteNotLoadedError } = await import('../crsqlite-loader.js');
+      throw new CrSqliteNotLoadedError();
     } else {
-      // No extension path available — silent local-only mode.
+      // DR-P2-01 documented escape hatch: cr-sqlite is simply not installed, and
+      // the caller has not required it. Degrade gracefully to local-only mode.
       console.warn(
         '[LocalBackend] @vlcn.io/crsqlite not installed and no crsqliteExtPath ' +
         'provided — opening in local-only mode (hasCRR=false). ' +
-        'Install @vlcn.io/crsqlite to enable cr-sqlite sync.'
+        'Install @vlcn.io/crsqlite (or set crsqliteRequired) to enable cr-sqlite sync.'
       );
       this.hasCRR = false;
     }
@@ -360,7 +432,19 @@ export class LocalBackend implements Backend {
    * applyChanges() — LWW on this column is PROHIBITED.
    */
   private _activateCRRTables(): void {
+    // Allowlist guard: crsql_as_crr() takes a bare table name that CANNOT be a
+    // bound parameter, so the name is string-interpolated into SQL below. Every
+    // value MUST therefore be a known member of the hardcoded CRR_TABLES const —
+    // this assertion makes it structurally impossible to interpolate arbitrary
+    // input even if CRR_TABLES is ever widened or fed from elsewhere.
+    const allowed = new Set<string>(CRR_TABLES);
     for (const table of CRR_TABLES) {
+      if (!allowed.has(table)) {
+        throw new Error(
+          `[LocalBackend] refusing to call crsql_as_crr() on non-allowlisted ` +
+          `table "${table}". Only CRR_TABLES members are permitted.`
+        );
+      }
       try {
         this.rawDb.exec(`SELECT crsql_as_crr('${table}')`);
       } catch (err) {

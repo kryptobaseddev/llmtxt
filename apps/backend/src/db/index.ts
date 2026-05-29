@@ -70,10 +70,15 @@ if (DATABASE_PROVIDER === 'postgresql') {
   const dbUrl = _dbUrl || './data.db';
   const sqliteInstance = new Database(dbUrl);
 
-  // Enable WAL mode for better concurrency
+  // Pragma SSoT (match cleocode specs/sqlite-pragmas.json):
+  //  - WAL mode for better read/write concurrency.
+  //  - busy_timeout: block up to 5s on a locked DB instead of failing
+  //    immediately with SQLITE_BUSY.
+  //  - synchronous=NORMAL: durable + fast under WAL (recommended pairing).
+  //  - foreign_keys=ON: enforce referential integrity.
   sqliteInstance.pragma('journal_mode = WAL');
-
-  // Enable foreign keys
+  sqliteInstance.pragma('busy_timeout = 5000');
+  sqliteInstance.pragma('synchronous = NORMAL');
   sqliteInstance.pragma('foreign_keys = ON');
 
   _db = drizzle({ client: sqliteInstance, schema: sqliteSchema });
