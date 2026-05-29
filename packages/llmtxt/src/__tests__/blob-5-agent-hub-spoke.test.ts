@@ -9,7 +9,7 @@
  * Why direct LocalBackend references instead of RemoteBackend + HTTP server?
  *   - The packages/llmtxt unit-test context has no running API server process.
  *   - Direct references to the same hub storagePath simulate hub-spoke semantics
- *     exactly (all reads/writes are serialized by better-sqlite3 synchronous I/O).
+ *     exactly (all reads/writes are serialized by node:sqlite synchronous I/O).
  *   - RemoteBackend integration (actual HTTP) is covered in apps/backend tests.
  *
  * Test cases (matching T465 acceptance criteria):

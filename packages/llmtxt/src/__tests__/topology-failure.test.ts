@@ -337,7 +337,7 @@ describe('Failure mode: standalone WAL recovery after crash', () => {
       versionNum = version.versionNumber;
 
       // Simulate crash: close the SQLite connection forcibly without WAL checkpoint
-      // In better-sqlite3 WAL mode, SQLite guarantees durability even without explicit close.
+      // In node:sqlite WAL mode, SQLite guarantees durability even without explicit close.
       // We call close() here because in Node.js we can't truly kill the process mid-test,
       // but this simulates the WAL durability guarantee.
       await backend.close();

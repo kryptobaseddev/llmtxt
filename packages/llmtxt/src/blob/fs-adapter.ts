@@ -22,7 +22,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { and, eq, isNull } from "drizzle-orm";
-import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import type { NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { nanoid } from "nanoid";
 import * as wasmModule from "../../wasm/llmtxt_core.js";
 import type {
@@ -94,7 +94,7 @@ export class BlobFsAdapter {
 	private readonly maxBlobSizeBytes: number;
 
 	constructor(
-		private readonly db: BetterSQLite3Database<Record<string, never>>,
+		private readonly db: NodeSQLiteDatabase<Record<string, never>>,
 		storagePath: string,
 		maxBlobSizeBytes = DEFAULT_MAX_BLOB_SIZE,
 	) {

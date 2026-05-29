@@ -25,7 +25,7 @@
  */
 
 import { and, eq, isNull } from "drizzle-orm";
-import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import type { NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { nanoid } from "nanoid";
 
 import type { BlobRef } from "../core/backend.js";
@@ -77,7 +77,7 @@ export interface ApplyBlobChangesetResult {
  * @param sinceMs    - Only include blobs with uploadedAt > sinceMs (0 = all)
  */
 export function buildBlobChangeset(
-	db: BetterSQLite3Database<Record<string, never>>,
+	db: NodeSQLiteDatabase<Record<string, never>>,
 	crsqlBytes: Uint8Array,
 	docSlug?: string,
 	sinceMs = 0,
@@ -154,7 +154,7 @@ export function incomingWinsLWW(
  *                         a background pull; receives (docSlug, hash)
  */
 export function applyBlobChangeset(
-	db: BetterSQLite3Database<Record<string, never>>,
+	db: NodeSQLiteDatabase<Record<string, never>>,
 	blobFs: BlobFsAdapter,
 	refs: BlobRef[],
 	pendingFetches: Set<string>,

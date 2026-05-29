@@ -100,13 +100,12 @@ async function runPostgresMigrations() {
 }
 
 async function runSqliteMigrations() {
-  const BetterSqlite3 = (await import('better-sqlite3')).default;
-  const { drizzle } = await import('drizzle-orm/better-sqlite3');
-  const { migrate } = await import('drizzle-orm/better-sqlite3/migrator');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { drizzle } = await import('drizzle-orm/node-sqlite');
+  const { migrate } = await import('drizzle-orm/node-sqlite/migrator');
 
-  const sqlite = new BetterSqlite3(DB_URL);
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('foreign_keys = ON');
+  const sqlite = new DatabaseSync(DB_URL);
+  sqlite.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON');
 
   try {
     const db = drizzle({ client: sqlite });

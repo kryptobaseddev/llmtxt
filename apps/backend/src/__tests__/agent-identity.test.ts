@@ -21,8 +21,8 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
+import { drizzle } from 'drizzle-orm/node-sqlite';
 import * as schema from '../db/schema.js';
 import { eq, isNull } from 'drizzle-orm';
 
@@ -146,12 +146,12 @@ type MockReply = ReturnType<typeof makeReply>;
 
 // ── In-memory SQLite test fixture ─────────────────────────────────────────────
 
-let testSqlite: InstanceType<typeof Database>;
+let testSqlite: DatabaseSync;
 let testDb: ReturnType<typeof drizzle>;
 
 function bootstrapSqlite() {
-  testSqlite = new Database(':memory:');
-  testSqlite.pragma('foreign_keys = ON');
+  testSqlite = new DatabaseSync(':memory:');
+  testSqlite.exec('PRAGMA foreign_keys = ON');
   testSqlite.exec(`
     CREATE TABLE IF NOT EXISTS agent_pubkeys (
       id TEXT PRIMARY KEY,

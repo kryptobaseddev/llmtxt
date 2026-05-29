@@ -26,9 +26,9 @@
  *   1  Any error or count mismatch
  */
 
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import postgres from 'postgres';
-import { drizzle as drizzleSqlite } from 'drizzle-orm/better-sqlite3';
+import { drizzle as drizzleSqlite } from 'drizzle-orm/node-sqlite';
 import { drizzle as drizzlePg } from 'drizzle-orm/postgres-js';
 import * as sqliteSchema from '../src/db/schema.js';
 import * as pgSchema from '../src/db/schema-pg.js';
@@ -64,7 +64,7 @@ if (!PG_URL) {
 
 // ─── Open source (SQLite, read-only) ─────────────────────────────────────────
 
-const sqlite = new Database(SQLITE_PATH, { readonly: true });
+const sqlite = new DatabaseSync(SQLITE_PATH, { readOnly: true });
 const srcDb = drizzleSqlite({ client: sqlite, schema: sqliteSchema });
 
 // ─── Open target (PostgreSQL) ─────────────────────────────────────────────────

@@ -116,7 +116,6 @@
   "peerDependencies": {
     "@cleocode/lafs": ">=2026.3",
     "@vlcn.io/crsqlite": ">=0.16.3",
-    "better-sqlite3": ">=11.0.0",
     "drizzle-orm": ">=1.0.0-beta.21",
     "onnxruntime-node": ">=1.18.0",
     "postgres": ">=3.4.0"
@@ -126,9 +125,6 @@
       "optional": true
     },
     "@vlcn.io/crsqlite": {
-      "optional": true
-    },
-    "better-sqlite3": {
       "optional": true
     },
     "drizzle-orm": {
@@ -150,14 +146,13 @@
     "@forge-ts/doctest": "^0.21.1",
     "@forge-ts/enforcer": "^0.21.1",
     "@forge-ts/gen": "^0.21.1",
-    "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^22.19.15",
+    "@types/node": "^24.0.0",
     "drizzle-kit": "1.0.0-beta.21",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.16"
   },
   "publishConfig": {
     "access": "public",

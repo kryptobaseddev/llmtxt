@@ -2,13 +2,16 @@
  * LocalBackend — embedded SQLite implementation of the Backend interface.
  *
  * Provides the full LLMtxt feature set with zero network dependency.
- * Uses better-sqlite3 (synchronous) via Drizzle ORM. All business logic
+ * Uses node:sqlite (synchronous) via Drizzle ORM. All business logic
  * that was previously in apps/backend/src/routes/ is implemented here.
  *
- * IMPORTANT: better-sqlite3 is SYNCHRONOUS. Transaction callbacks MUST NOT
- * be async. All database calls are synchronous; async methods in this class
- * wrap sync operations with Promise.resolve() only at the boundary, never
- * inside transaction callbacks.
+ * IMPORTANT: node:sqlite's DatabaseSync is SYNCHRONOUS. Transaction callbacks
+ * MUST NOT be async. All database calls are synchronous; async methods in this
+ * class wrap sync operations with Promise.resolve() only at the boundary, never
+ * inside transaction callbacks. Unlike better-sqlite3, DatabaseSync has no
+ * `.transaction()` wrapper or `.pragma()` helper — transactions use explicit
+ * BEGIN/COMMIT/ROLLBACK via exec(), and pragmas use exec() (setters) or
+ * prepare().get() (reads).
  *
  * @example
  * ```ts
@@ -34,9 +37,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { nanoid } from 'nanoid';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { DatabaseSync } from 'node:sqlite';
+import { drizzle } from 'drizzle-orm/node-sqlite';
+import { migrate } from 'drizzle-orm/node-sqlite/migrator';
 import { eq, and, gt, asc, desc, lt, sql } from 'drizzle-orm';
 
 import type {
@@ -225,7 +228,7 @@ export class LocalBackend implements Backend {
   readonly config: BackendConfig;
 
   private db!: ReturnType<typeof drizzle>;
-  private rawDb!: Database.Database;
+  private rawDb!: DatabaseSync;
   private opened = false;
   private blobAdapter!: BlobFsAdapter;
 
@@ -273,19 +276,26 @@ export class LocalBackend implements Backend {
       ? path.join(storagePath, 'llmtxt.db')
       : path.join(storagePath, 'llmtxt.db');
 
-    this.rawDb = new Database(dbPath);
+    // node:sqlite refuses enableLoadExtension(true) unless the database was
+    // opened with allowExtension:true. cr-sqlite is loaded as a SQLite extension
+    // below, so allowExtension MUST be set at open time.
+    this.rawDb = new DatabaseSync(dbPath, { allowExtension: true });
 
-    if (this.config.wal) {
-      this.rawDb.pragma('journal_mode = WAL');
-    }
     // Pragma SSoT (match cleocode specs/sqlite-pragmas.json):
+    //  - WAL mode for better read/write concurrency.
     //  - busy_timeout: block up to 5s on a locked DB instead of failing
     //    immediately with SQLITE_BUSY (WAL still allows reader/writer races).
     //  - synchronous=NORMAL: durable + fast under WAL (the recommended pairing).
     //  - foreign_keys=ON: enforce referential integrity.
-    this.rawDb.pragma('busy_timeout = 5000');
-    this.rawDb.pragma('synchronous = NORMAL');
-    this.rawDb.pragma('foreign_keys = ON');
+    // node:sqlite has no .pragma() helper — pragma setters go through exec().
+    if (this.config.wal) {
+      this.rawDb.exec('PRAGMA journal_mode = WAL');
+    }
+    this.rawDb.exec(
+      'PRAGMA busy_timeout = 5000; ' +
+        'PRAGMA synchronous = NORMAL; ' +
+        'PRAGMA foreign_keys = ON'
+    );
 
     this.db = drizzle({ client: this.rawDb });
 
@@ -328,6 +338,10 @@ export class LocalBackend implements Backend {
       //      CRR layer is NEVER silently accepted; always throw.
       let loaded = false;
       try {
+        // node:sqlite requires explicitly enabling extension loading at runtime
+        // (in addition to allowExtension:true at open). better-sqlite3 enabled
+        // it implicitly; DatabaseSync does not.
+        this.rawDb.enableLoadExtension(true);
         this.rawDb.loadExtension(extPath);
         loaded = true;
         // Extension loaded — activate CRRs on all tables if not yet done.
@@ -409,7 +423,7 @@ export class LocalBackend implements Backend {
 
     // Initialise blob filesystem adapter
     this.blobAdapter = new BlobFsAdapter(
-      this.db as unknown as import('drizzle-orm/better-sqlite3').BetterSQLite3Database<Record<string, never>>,
+      this.db as unknown as import('drizzle-orm/node-sqlite').NodeSQLiteDatabase<Record<string, never>>,
       this.config.storagePath!,
       this.config.maxBlobSizeBytes
     );
@@ -460,9 +474,15 @@ export class LocalBackend implements Backend {
     // Bump user_version to CRR_SCHEMA_VERSION to record successful activation.
     // This allows hasCRR detection on subsequent opens without re-running all
     // crsql_as_crr() calls.
-    const currentVersion = (this.rawDb.pragma('user_version') as Array<{ user_version: number }>)[0]?.user_version ?? 0;
+    // node:sqlite has no .pragma() helper — read via prepare().get() and write
+    // via exec(). user_version takes a literal, never a bound parameter, and
+    // CRR_SCHEMA_VERSION is a hardcoded numeric const so interpolation is safe.
+    const versionRow = this.rawDb
+      .prepare('PRAGMA user_version')
+      .get() as { user_version: number } | undefined;
+    const currentVersion = versionRow?.user_version ?? 0;
     if (currentVersion < CRR_SCHEMA_VERSION) {
-      this.rawDb.pragma(`user_version = ${CRR_SCHEMA_VERSION}`);
+      this.rawDb.exec(`PRAGMA user_version = ${CRR_SCHEMA_VERSION}`);
     }
   }
 
@@ -474,6 +494,17 @@ export class LocalBackend implements Backend {
     this.timers = [];
 
     if (this.rawDb) {
+      // cr-sqlite requires crsql_finalize() before close to flush internal
+      // state and release prepared-statement resources it holds. Skip when CRR
+      // is inactive (plain SQLite) or if finalize fails — close() must remain
+      // best-effort and never throw on teardown.
+      if (this.hasCRR) {
+        try {
+          this.rawDb.prepare('SELECT crsql_finalize()').get();
+        } catch {
+          // Non-fatal: proceed to close regardless.
+        }
+      }
       this.rawDb.close();
     }
     this.opened = false;
@@ -1874,10 +1905,14 @@ export class LocalBackend implements Backend {
       throw new CrSqliteNotLoadedError();
     }
 
-    // better-sqlite3 is synchronous; wrap in resolved Promise at boundary only.
+    // node:sqlite is synchronous; wrap in resolved Promise at boundary only.
+    // node:sqlite's .all() is typed as Record<string, SQLOutputValue>[], whereas
+    // better-sqlite3 returned unknown[]. The crsql_changes wire columns are mapped
+    // onto CrSqliteChangeRow downstream, so bridge through unknown (parity with the
+    // prior cast — no behavioural change).
     const rows = this.rawDb
       .prepare('SELECT * FROM crsql_changes WHERE db_version > ?')
-      .all(dbVersion.toString()) as CrSqliteChangeRow[];
+      .all(dbVersion.toString()) as unknown as CrSqliteChangeRow[];
 
     return serializeChangeset(rows);
   }
@@ -1885,7 +1920,7 @@ export class LocalBackend implements Backend {
   /**
    * Applies a changeset received from a peer.
    *
-   * Steps (all in a single better-sqlite3 transaction — synchronous):
+   * Steps (all in a single synchronous transaction via BEGIN/COMMIT):
    *  1. Deserialize the changeset from Uint8Array wire format.
    *  2. INSERT each row into crsql_changes (cr-sqlite applies LWW for all
    *     relational columns).
@@ -1960,7 +1995,10 @@ export class LocalBackend implements Backend {
     }
 
     // Execute everything in a single synchronous transaction.
-    const applyTx = this.rawDb.transaction(() => {
+    // node:sqlite has no .transaction() wrapper — use explicit BEGIN/COMMIT,
+    // rolling back on any error to preserve the all-or-nothing semantics that
+    // better-sqlite3's .transaction() provided.
+    const applyTx = (): bigint => {
       // Step 2: Insert rows into crsql_changes.
       const insertStmt = this.rawDb.prepare(
         'INSERT INTO crsql_changes ' +
@@ -1984,7 +2022,7 @@ export class LocalBackend implements Backend {
       // Step 3: DR-P2-04 — Loro merge for section_crdt_states.crdt_state.
       if (crdtStateUpdates.length > 0) {
         // Lazy import of crdt_merge_updates (sync function, no await needed).
-        // We require the module synchronously since better-sqlite3 transactions
+        // We require the module synchronously since the BEGIN/COMMIT transaction
         // MUST NOT be async. The module is pre-loaded by the time we reach here
         // because crdt-primitives is a plain CJS-compatible module.
         let mergeFn: ((updates: Buffer[]) => Buffer) | null = null;
@@ -2062,9 +2100,17 @@ export class LocalBackend implements Backend {
         .prepare('SELECT crsql_db_version() AS v')
         .get() as { v: number };
       return BigInt(versionRow.v);
-    });
+    };
 
-    return applyTx() as bigint;
+    this.rawDb.exec('BEGIN');
+    try {
+      const result = applyTx();
+      this.rawDb.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.rawDb.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ── BlobOps ───────────────────────────────────────────────────

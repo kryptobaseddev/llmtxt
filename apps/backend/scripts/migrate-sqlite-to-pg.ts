@@ -15,9 +15,9 @@
  *   DRY_RUN         Set to "1" to skip inserts and only verify row counts
  */
 
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
-import { drizzle as drizzleSqlite } from 'drizzle-orm/better-sqlite3';
+import { drizzle as drizzleSqlite } from 'drizzle-orm/node-sqlite';
 import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import * as sqliteSchema from '../src/db/schema.js';
 import * as pgSchema from '../src/db/schema-pg.js';
@@ -34,7 +34,7 @@ if (!PG_URL) {
 
 // ─── Open source (SQLite) ───────────────────────────────────────────────────
 
-const sqlite = new Database(SQLITE_URL, { readonly: true });
+const sqlite = new DatabaseSync(SQLITE_URL, { readOnly: true });
 const srcDb = drizzleSqlite({ client: sqlite, schema: sqliteSchema });
 
 // ─── Open target (PostgreSQL) ───────────────────────────────────────────────

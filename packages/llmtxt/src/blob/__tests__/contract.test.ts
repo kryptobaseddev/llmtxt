@@ -26,9 +26,9 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import Database from "better-sqlite3";
-import { drizzle } from "drizzle-orm/better-sqlite3";
-import { migrate } from "drizzle-orm/better-sqlite3/migrator";
+import { DatabaseSync } from "node:sqlite";
+import { drizzle } from "drizzle-orm/node-sqlite";
+import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import type {
 	ApplyBlobChangesetResult,
 	AttachBlobParams,
@@ -66,7 +66,7 @@ function sha256hex(data: Buffer | Uint8Array): string {
 }
 
 function makeTestDb(dir: string) {
-	const rawDb = new Database(path.join(dir, "test.db"));
+	const rawDb = new DatabaseSync(path.join(dir, "test.db"));
 	const drizzleDb = drizzle({ client: rawDb });
 	migrate(drizzleDb, { migrationsFolder: MIGRATIONS_PATH });
 	return { rawDb, drizzleDb };

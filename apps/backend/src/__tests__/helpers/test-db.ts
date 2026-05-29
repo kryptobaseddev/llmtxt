@@ -5,7 +5,7 @@
  *   - DATABASE_URL_PG env var is set → open a postgres-js connection to a
  *     unique per-suite schema (test_<random>), run PG migrations, return a
  *     Drizzle PG client + cleanup callback.
- *   - Otherwise → create an in-memory better-sqlite3 database, bootstrap DDL
+ *   - Otherwise → create an in-memory node:sqlite database, bootstrap DDL
  *     from the inline CREATE TABLE statements, return a Drizzle SQLite client.
  *
  * Usage:
@@ -42,7 +42,7 @@ export interface TestDbContext {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   db: any;
   /**
-   * Raw better-sqlite3 Database instance.
+   * Raw node:sqlite DatabaseSync instance.
    * Only populated in SQLite mode; null in PostgreSQL mode.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -58,12 +58,12 @@ export interface TestDbContext {
 // ────────────────────────────────────────────────────────────────────────────
 
 async function createSQLiteTestDb(): Promise<TestDbContext> {
-  const Database = (await import('better-sqlite3')).default;
-  const { drizzle } = await import('drizzle-orm/better-sqlite3');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { drizzle } = await import('drizzle-orm/node-sqlite');
   const schema = await import('../../db/schema.js');
 
-  const sqlite = new Database(':memory:');
-  sqlite.pragma('foreign_keys = ON');
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('PRAGMA foreign_keys = ON');
 
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS users (

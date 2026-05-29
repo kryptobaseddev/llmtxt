@@ -20,9 +20,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { DatabaseSync } from 'node:sqlite';
+import { drizzle } from 'drizzle-orm/node-sqlite';
+import { migrate } from 'drizzle-orm/node-sqlite/migrator';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -57,16 +57,16 @@ describe('BlobFsAdapter', () => {
   let storagePath: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let db: any;
-  let rawDb: Database.Database;
+  let rawDb: DatabaseSync;
   let adapter: BlobFsAdapter;
 
   before(() => {
     tmpDir = makeTempDir();
     storagePath = tmpDir;
 
-    rawDb = new Database(path.join(tmpDir, 'test.db'));
-    rawDb.pragma('journal_mode = WAL');
-    rawDb.pragma('foreign_keys = ON');
+    rawDb = new DatabaseSync(path.join(tmpDir, 'test.db'));
+    rawDb.exec('PRAGMA journal_mode = WAL');
+    rawDb.exec('PRAGMA foreign_keys = ON');
 
     db = drizzle({ client: rawDb });
 

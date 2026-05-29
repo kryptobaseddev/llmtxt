@@ -4,8 +4,8 @@
  * Routing is governed by DATABASE_PROVIDER (explicit) or by inspecting the
  * DATABASE_URL scheme (implicit fallback):
  *
- *   DATABASE_PROVIDER=sqlite      → better-sqlite3 + drizzle-orm/better-sqlite3
- *   DATABASE_PROVIDER=postgresql  → postgres-js    + drizzle-orm/postgres-js
+ *   DATABASE_PROVIDER=sqlite      → node:sqlite  + drizzle-orm/node-sqlite
+ *   DATABASE_PROVIDER=postgresql  → postgres-js  + drizzle-orm/postgres-js
  *
  * Implicit scheme detection (when DATABASE_PROVIDER is unset):
  *   postgres:// or postgresql://  → postgres-js path
@@ -64,11 +64,11 @@ if (DATABASE_PROVIDER === 'postgresql') {
   console.log('[db] driver=postgres-js');
 } else {
   // SQLite path (default)
-  const Database = (await import('better-sqlite3')).default;
-  const { drizzle } = await import('drizzle-orm/better-sqlite3');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { drizzle } = await import('drizzle-orm/node-sqlite');
 
   const dbUrl = _dbUrl || './data.db';
-  const sqliteInstance = new Database(dbUrl);
+  const sqliteInstance = new DatabaseSync(dbUrl);
 
   // Pragma SSoT (match cleocode specs/sqlite-pragmas.json):
   //  - WAL mode for better read/write concurrency.
@@ -76,16 +76,19 @@ if (DATABASE_PROVIDER === 'postgresql') {
   //    immediately with SQLITE_BUSY.
   //  - synchronous=NORMAL: durable + fast under WAL (recommended pairing).
   //  - foreign_keys=ON: enforce referential integrity.
-  sqliteInstance.pragma('journal_mode = WAL');
-  sqliteInstance.pragma('busy_timeout = 5000');
-  sqliteInstance.pragma('synchronous = NORMAL');
-  sqliteInstance.pragma('foreign_keys = ON');
+  // node:sqlite has no .pragma() helper — pragma setters go through exec().
+  sqliteInstance.exec(
+    'PRAGMA journal_mode = WAL; ' +
+      'PRAGMA busy_timeout = 5000; ' +
+      'PRAGMA synchronous = NORMAL; ' +
+      'PRAGMA foreign_keys = ON'
+  );
 
   _db = drizzle({ client: sqliteInstance, schema: sqliteSchema });
   _schema = sqliteSchema;
   _sqlite = sqliteInstance;
 
-  console.log('[db] driver=better-sqlite3');
+  console.log('[db] driver=node:sqlite');
 }
 
 /** Drizzle ORM instance. Type varies by DATABASE_PROVIDER but API is identical. */
@@ -97,9 +100,9 @@ export const db: any = _db;
 export const schema: any = _schema;
 
 /**
- * Raw better-sqlite3 instance. Only available when DATABASE_PROVIDER=sqlite.
- * Use for raw prepared statements where Drizzle ORM is not suitable.
- * Will be null in PostgreSQL mode.
+ * Raw node:sqlite DatabaseSync instance. Only available when
+ * DATABASE_PROVIDER=sqlite. Use for raw prepared statements where Drizzle ORM
+ * is not suitable. Will be null in PostgreSQL mode.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const sqlite: any = _sqlite;

@@ -2,7 +2,7 @@
  * crsqlite-loader.ts
  *
  * Dynamically imports @vlcn.io/crsqlite and returns the resolved extensionPath
- * string that better-sqlite3 can pass to db.loadExtension().
+ * string that node:sqlite's DatabaseSync can pass to db.loadExtension().
  *
  * Design constraints (DR-P2-01, spec §3.1):
  *  - @vlcn.io/crsqlite is an ES module ("type": "module") — require() MUST NOT

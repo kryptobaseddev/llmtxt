@@ -52,15 +52,15 @@
  * ```
  */
 
-// Type-only imports so that `import 'llmtxt'` does NOT trigger better-sqlite3
+// Type-only imports so that `import 'llmtxt'` does NOT trigger node:sqlite
 // / drizzle-orm / postgres module resolution at load time. Actual class
 // construction happens inside createBackend() via dynamic import.
 //
 // Rationale: consumers like CLEO call `await import('llmtxt')` to reach a
 // single utility (generateOverview). Before this patch a top-level
 // `import { LocalBackend }` forced Node to resolve the entire LocalBackend
-// dependency chain (better-sqlite3 native addon, drizzle-orm, etc.) even
-// when createBackend was never called. Since v2026.4.7 moved those deps
+// dependency chain (drizzle-orm, the optional @vlcn.io/crsqlite extension,
+// etc.) even when createBackend was never called. Since v2026.4.7 moved those deps
 // from optionalDependencies to peer-optional, lightweight consumers hit
 // ERR_MODULE_NOT_FOUND on the import itself. Deferring to runtime removes
 // the coupling.
