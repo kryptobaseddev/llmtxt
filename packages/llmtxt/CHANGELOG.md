@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.5.14] - 2026-05-29
+
+### Fixed
+- SQLite robustness: added `PRAGMA busy_timeout = 5000` and `PRAGMA synchronous = NORMAL` to both the embedded (`LocalBackend`) and web backend open paths, alongside the existing WAL + `foreign_keys=ON`. Prevents immediate `SQLITE_BUSY` under concurrent writers and aligns with the consumer pragma SSoT.
+- cr-sqlite activation is now positively asserted via `crsql_db_version()`. A genuinely half-activated CRR layer (extension loads but `crsql_as_crr` did not take) throws loudly instead of silently degrading. Clean extension absence still honors the documented DR-P2-01 graceful-degradation path.
+- Hardened `crsql_as_crr` table activation with a `CRR_TABLES` allowlist assertion (defense-in-depth against string interpolation in `_activateCRRTables`).
+
+### Added
+- `crsqliteRequired?: boolean` backend config — when set, a missing/failed cr-sqlite extension is fatal rather than degrading to local-only mode.
+
+### Removed
+- Loose untracked dev SQLite artifacts (`data.db`, `data.db-wal`, `data.db-shm`) from the repo working tree (gitignored; never committed).
+
 ## [2026.4.13] - 2026-04-21
 
 ### Added
