@@ -474,7 +474,12 @@ async function createPgTestDb(): Promise<TestDbContext> {
     }
   }
 
-  const db = drizzle({ client: suiteSql, schema: pgSchema });
+  // drizzle-orm rc.3 (RQBv2): postgres-js driver config no longer accepts
+  // `schema` (relational queries use `relations` now). The suite only uses the
+  // core query builder, so no relations arg is needed. pgSchema is still used
+  // for table references in the tests themselves.
+  void pgSchema;
+  const db = drizzle({ client: suiteSql });
 
   return {
     db,

@@ -57,8 +57,13 @@ if (DATABASE_PROVIDER === 'postgresql') {
   // prepare:false required for Drizzle ORM usage (avoids named-portal conflicts)
   const sql = postgres(url, { max: 10, prepare: false });
 
+  // drizzle-orm rc.3 (RQBv2): the postgres-js driver config dropped the `schema`
+  // field — relational queries now use `relations` (defineRelations). This
+  // backend uses only the core query builder (db.select().from(table)), never
+  // db.query.<table>, so no `relations` arg is required. pgSchema is still
+  // exported below for table references.
   // TODO(T235): switch schema to pgSchema once schema-pg drift is fixed
-  _db = drizzle({ client: sql, schema: pgSchema });
+  _db = drizzle({ client: sql });
   _schema = pgSchema;
 
   console.log('[db] driver=postgres-js');

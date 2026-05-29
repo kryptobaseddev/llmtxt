@@ -116,7 +116,7 @@
   "peerDependencies": {
     "@cleocode/lafs": ">=2026.3",
     "@vlcn.io/crsqlite": ">=0.16.3",
-    "drizzle-orm": ">=1.0.0-beta.21",
+    "drizzle-orm": ">=1.0.0-rc.3",
     "onnxruntime-node": ">=1.18.0",
     "postgres": ">=3.4.0"
   },
@@ -147,7 +147,7 @@
     "@forge-ts/enforcer": "^0.21.1",
     "@forge-ts/gen": "^0.21.1",
     "@types/node": "^24.0.0",
-    "drizzle-kit": "1.0.0-beta.21",
+    "drizzle-kit": "1.0.0-rc.3",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   },
