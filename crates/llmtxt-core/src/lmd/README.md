@@ -18,8 +18,13 @@ pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
 ) -> Result<Rewrite, EditConflict>
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
-) -> Rewrite
+) -> Result<Rewrite, EditConflict>
 pub fn component_manifest(source: &str) -> ComponentManifest<'_>
+pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, CiteError>
+pub fn check_citations<'a>(source: &'a str, resolver: &'a dyn Resolver)
+    -> impl Iterator<Item = CheckedCitation<'a>>
+pub fn lookup_subject<'a>(records: &[SubjectRecord<'a>], subject: &str, scope: &str)
+    -> SubjectLookup<'a>
 pub fn lint(source: &str) -> Vec<Diagnostic>
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
@@ -48,7 +53,27 @@ The block ID is `b-` followed by its full SHA-256. Repeated identical blocks rec
 
 `edit_block` refuses every duplicate hash ID, including the first occurrence, with `Ambiguous`. Supply a complete current block span to `edit_block_at` to choose a specific copy. Both verify the expected SHA-256.
 
-`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. The two-argument convenience call returns the original text and no changes on rejection. The scoped call reports `InvalidTarget` with the offending source span.
+`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. Both calls report `InvalidTarget` with the offending source span.
+
+### Live block identities
+
+The free `edit_block` takes a scanned block ID and checks the exact block hash. For live IDs, keep a `BlockIdMap` outside the document. Its `base_sha256` is the SHA-256 of the complete base source. Its `blocks` maps opaque caller IDs to `BlockAnchor { span, sha256 }` in that snapshot. The map may be sparse. Its IDs always take precedence over generated IDs, even when the strings coincide.
+
+```rust
+let input = "First\n\nLast";
+let doc = scan(input);
+let ids = BlockIdMap {
+    base_sha256: llmtxt_core::hash_content(input),
+    blocks: [("opaque".into(), BlockAnchor::from(&doc.blocks[0]))].into(),
+};
+let result = ids.edit_block(input, "opaque", "Revised\n", &doc.blocks[0].sha256)?;
+assert_eq!(result.edit.source, "Revised\n\nLast");
+assert_eq!(result.preserved.blocks["opaque"].span, 0..8);
+```
+
+The map methods `edit_block`, `edit_section`, `rewrite_references` and `rewrite_references_in` take the same arguments as their free functions, with a caller ID for `edit_block`. They return `Result<TrackedEdit<SectionEdit>, EditConflict>` or `Result<TrackedEdit<Rewrite>, EditConflict>`. Keep the returned `preserved` map for the new revision, remove `deleted` IDs, and mint IDs for inserts yourself. A stale base, invalid anchor, shared span or failed expected hash aborts the whole edit.
+
+Direct replacements and rewrites project the original boundaries through the edit, so inserting an identical block in a preceding section preserves the original ID. Within a replaced section, unique byte matches follow moves. Unmatched old IDs are deleted and unmatched new blocks need fresh caller IDs, even with exactly one of each. To explicitly retain identity through a content change, call the mapped `edit_block` method. Indistinguishable copies, uncertain splits and merges return `Ambiguous { ids }` without committing any match. Use a narrower edit or provide a fresh mapping after resolving the ambiguity.
 
 `component_manifest` provides the scanner's component declarations, all reference occurrences as `unresolved_references`, and source provenance (`sha256`, `bytes`). It never resolves a target, fetches data or executes a component.
 
@@ -113,11 +138,47 @@ The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTT
 
 `RenderOptions::max_source_bytes` defaults to 5 MiB. Larger sources return empty HTML and a `ByteLimit` diagnostic before scanning. The limit counts UTF-8 source bytes. HTML can be larger, so choose an input limit appropriate to the host. One render and its embedded documents share a cache of up to 1,024 distinct address lookups, including missing targets. Pins are part of the cache key. When the next uncached address would exceed this count, the renderer reports `ResolutionLimit` once, keeps unresolved references visible and continues using cached results.
 
+## Checked citations
+
+Write `[[key@3~start:end:sha256|label]]`. The label is optional. The address remains a regular pinned wikilink, so a reader can identify the record and revision directly. The range selects a passage without a text search or a Markdown parsing dependency on the target. The full lowercase SHA-256 authenticates the exact selected bytes against the fingerprint supplied by the writer. The fingerprint alone proves neither authorship nor the truth of a claim.
+
+```rust
+let target = "hello";
+let link = cite("project:demo/greeting@3", target, 0..5)?;
+assert_eq!(link, "[[project:demo/greeting@3~0:5:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824]]");
+```
+
+Use `block.span.clone()` to cite a complete block with its original line endings. Empty, out-of-bounds and split-codepoint ranges return `CiteError::InvalidSpan`. Invalid addresses and overlong tokens return `InvalidAddress`. Passage ranges are half-open UTF-8 bytes in the target revision. In the citing source, `Reference::passage` exposes `span`, `start_span`, `end_span` and `sha256_span`. Only those source spans change units under `scan_utf16`. The target range `passage.bytes` always counts UTF-8 bytes. A passage takes the place of a fragment.
+
+`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Only a complete AKB pin and a valid passage suffix create a checked passage. Every other address retains the ordinary wikilink grammar. A final name such as `@58e1a`, `@2x` or `@2024-01-01` is an LMD revision. Other at-signs stay in the target. No fallback strips the suffix or tries an unpinned address.
+
+Implement `Resolver::resolve_citation` to check access and return a `CitationTarget` containing the complete pinned text, the revision actually served, and its `RevisionState`. The host owns the version history and identifies a newer version or a superseding address. The default method returns `None`. The engine never consults the ordinary link resolver as a fallback.
+
+For a subject query, supply the authorized snapshot as `SubjectRecord` entries with an exact subject and scope, a revision-specific address and a borrowed `CitationTarget`. The host supplies the revision states. `lookup_subject` filters both keys and returns only the single `Current` record's address, revision and text. Changed and replaced versions cannot answer a subject query, even if their successors are absent. No current match returns `Missing`. Multiple matches return `Conflict` with sorted addresses and no bodies. An explicit checked citation can still quote a historical version.
+
+`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. Both routes call `Resolver::resolve_citation` to obtain the status of the pinned revision, even for a whole document. The engine checks a digest against the returned bytes independently of any host hash. A host without a checked resolver gets `Missing`.
+
+One call allows 1,024 resolver calls including misses. The default passage budget is 5 MiB of distinct cited UTF-8 ranges. Each document is fetched in full, the requested ranges are copied, and the body is released. A passage from a larger document only spends its own length. Repeated ranges reuse their hash and bytes. A newly encountered range in a nested document may require another lookup. Whole-document bodies and resolver metadata have a separate 5 MiB cache budget. Rendering and expansion use their configured byte limit for each budget. Each occurrence gets one status.
+
+| Status | Meaning |
+| --- | --- |
+| `Missing` | Absent, forbidden, or a different revision was served |
+| `ResolutionLimit` | The call would exceed its distinct lookup limit |
+| `ByteLimit` | The fetched content or the passage work exceeds its budget |
+| `DigestMismatch` | The SHA-256 of the returned document differs from its digest pin |
+| `PassageNotFound` | The pinned bytes at this range are absent or have a different digest |
+| `Current` | The pinned passage matches the current version |
+| `Changed` | A newer version exists and the pinned passage still verifies |
+| `Replaced { successor }` | The pinned passage verifies and the host reports its successor |
+
+The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. Quoted bytes remain literal in text expansion, including nested embeds. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each render compares every fingerprint, even when reusing a computed hash for a repeated range. No check, expansion or render shares results with a later call.
+
 ## Expansion and corpus access
 
 ```rust
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+    fn resolve_citation(&self, reference: &Reference<'_>) -> Option<CitationTarget> { None }
 }
 
 pub enum Resolution {

@@ -44,6 +44,12 @@ pub fn scan_utf16(source: &str) -> LmdDoc<'_> {
         optional(&mut r.revision_span);
         optional(&mut r.label_span);
         optional(&mut r.view_span);
+        if let Some(p) = &mut r.passage {
+            convert(&mut p.span);
+            convert(&mut p.start_span);
+            convert(&mut p.end_span);
+            convert(&mut p.sha256_span);
+        }
     }
     for b in &mut doc.block_ids {
         convert(&mut b.span);

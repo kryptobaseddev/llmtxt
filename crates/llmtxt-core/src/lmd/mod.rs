@@ -3,10 +3,12 @@
 
 mod address;
 mod blocks;
+mod citations;
 mod corpus;
 mod edit;
 mod expand;
 mod html;
+mod identity;
 mod offsets;
 mod reference;
 mod scan;
@@ -17,6 +19,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use blocks::{Block, BlockKind, Fence};
+pub use citations::{
+    AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, Passage, RevisionState,
+    SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
+};
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
@@ -25,6 +31,7 @@ pub use edit::{
 };
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
+pub use identity::{BlockAnchor, BlockIdMap, TrackedEdit};
 pub use offsets::scan_utf16;
 pub use scan::scan;
 
@@ -85,6 +92,8 @@ pub struct Reference<'a> {
     /// Local target without the scheme, revision, or mention/tag prefix.
     pub target: &'a str,
     pub revision: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage<'a>>,
     /// Heading or section id, or a block id including its leading caret.
     pub fragment: Option<&'a str>,
     pub label: Option<&'a str>,
@@ -126,6 +135,8 @@ pub struct Component<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticCode {
     Missing,
+    PassageNotFound,
+    DigestMismatch,
     DuplicateBlockId,
     ResolutionLimit,
     UnsafeUrl,
@@ -180,6 +191,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod citation_tests;
 #[cfg(test)]
 mod edit_review;
 #[cfg(test)]

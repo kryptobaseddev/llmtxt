@@ -188,7 +188,7 @@ fn reference_html(
     if let Some(state) = state {
         let failure = if r.kind != ReferenceKind::Embed {
             match state.lookup(r) {
-                Ok(found) if matches!(found.as_ref(), Resolution::Missing) => {
+                Ok(found) if matches!(found.resolved.as_ref(), Resolution::Missing) => {
                     Some(DiagnosticCode::Missing)
                 }
                 Ok(_) => None,
@@ -244,7 +244,11 @@ fn reference_html(
         if let Some(view) = r.view {
             attr(&mut out, "data-view", view);
         }
-        if let Some(template) = options.embed_url_template {
+        if let Some(passage) = &r.passage {
+            attr(&mut out, "data-passage", &passage.to_string());
+        } else if !matches!(r.akb_pin(), Some(super::AkbPin::Digest(_)))
+            && let Some(template) = options.embed_url_template
+        {
             let encoded: String = form_urlencoded::byte_serialize(address.as_bytes()).collect();
             let url = template.replace("{ref}", &encoded.replace('+', "%20"));
             if !dot_segment(&address)
@@ -276,6 +280,9 @@ fn reference_html(
     attr(&mut out, "data-kind", kind);
     attr(&mut out, "data-scheme", r.scheme.unwrap_or_default());
     attr(&mut out, "data-target", r.target);
+    if let Some(passage) = &r.passage {
+        attr(&mut out, "data-passage", &passage.to_string());
+    }
     for (key, value) in [
         ("data-revision", r.revision),
         ("data-fragment", r.fragment),
@@ -365,6 +372,9 @@ fn slots(
                 placement: Placement::Block,
             });
         }
+    }
+    if let Some(state) = state.as_deref_mut() {
+        state.plan(&doc.references);
     }
     for r in &doc.references {
         slots.push(Slot {
