@@ -1,0 +1,56 @@
+name: Pack Public Benchmark
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/llmtxt-core/src/pack/**'
+      - 'crates/llmtxt-core/examples/ltxp.rs'
+      - 'crates/llmtxt-core/examples/pack_bench.rs'
+      - 'bench/**'
+      - '.github/workflows/pack-benchmark.yml'
+
+jobs:
+  pack-benchmark:
+    name: Pack Public & Synthetic Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release ltxp (default zstd-only pack and pack-full) and pack_bench
+        working-directory: crates/llmtxt-core
+        run: |
+          mkdir -p /tmp/bench-bins
+          cargo build --release --no-default-features --features pack --example ltxp --example pack_bench
+          cp target/release/examples/ltxp /tmp/bench-bins/ltxp-zstd
+          cp target/release/examples/pack_bench /tmp/bench-bins/pack_bench
+          cargo build --release --no-default-features --features pack-full --example ltxp
+          cp target/release/examples/ltxp /tmp/bench-bins/ltxp-full
+
+      - name: Shallow-free clone of public kryptobaseddev/cleo repository
+        run: |
+          git clone https://github.com/kryptobaseddev/cleo /tmp/cleo-public
+          git -C /tmp/cleo-public cat-file -e 91df3cd66bd5866ffc904d6a3838b40c77845f74^{commit}
+
+      - name: Run public corpus harness, synthetic workloads, and Atlas token benchmarks
+        run: |
+          python3 bench/compression-challenge/run_public_ci_bench.py \
+            --repo /tmp/cleo-public \
+            --manifest-json bench/compression-challenge/public-cleo-manifest.json \
+            --ltxp-zstd /tmp/bench-bins/ltxp-zstd \
+            --ltxp-full /tmp/bench-bins/ltxp-full \
+            --pack-bench /tmp/bench-bins/pack_bench \
+            --work-dir /tmp/pack-bench-work \
+            --out-dir /tmp/pack-bench-results
+
+      - name: Upload benchmark JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-benchmark-results
+          path: /tmp/pack-bench-results/
+          retention-days: 30
