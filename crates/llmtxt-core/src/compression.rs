@@ -294,7 +294,9 @@ mod tests {
             "test frame must declare a content size"
         );
         let content_size_offset = 5 + usize::from(!single_segment) + dictionary_id_len;
-        compressed[content_size_offset..content_size_offset + content_size_len].fill(0);
+        let declared_size = (input.len() as u64) * 2;
+        compressed[content_size_offset..content_size_offset + content_size_len]
+            .copy_from_slice(&declared_size.to_le_bytes()[..content_size_len]);
 
         let error = zstd_decompress_bounded(&compressed, 16).expect_err("cap must be enforced");
         assert!(error.contains("exceeds 16-byte limit"));

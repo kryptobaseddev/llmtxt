@@ -132,9 +132,9 @@ describe("bounded decompression (T862)", () => {
   });
 
   it("bounds a frame whose declared content size is false", () => {
-    // A single-segment frame declaring zero bytes but containing a four-byte raw block.
+    // A single-segment frame declaring eight bytes but containing a four-byte raw block.
     const lyingFrame = new Uint8Array([
-      0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x08, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]);
     assert.throws(
       () => zstdDecompressBytesBounded(lyingFrame, 3),
