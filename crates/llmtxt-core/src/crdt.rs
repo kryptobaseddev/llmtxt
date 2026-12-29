@@ -142,24 +142,37 @@ pub fn crdt_merge_updates(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
 // Decode overlapping history independently, supplying only the dependencies
 // that precede the submitted spans. Compare operations, not rendered text.
 #[cfg(feature = "crdt")]
-fn verify_history(doc: &LoroDoc, update: &[u8]) -> Result<(), String> {
+fn verify_history(doc: &LoroDoc, update: &[u8], mut deps: loro::Frontiers) -> Result<(), String> {
     const CONFLICT: &str = "Invalid Loro update: conflicting peer history";
-    let independent = LoroDoc::new();
+    let mut independent = LoroDoc::new();
     let status = independent.import(update).map_err(|_| CONFLICT)?;
     let mut spans = status.success;
     if let Some(pending) = status.pending {
         for (&peer, &(start, end)) in pending.iter() {
             spans.extends_to_include_id_span(IdSpan::new(peer, start, end));
         }
-        let mut prefix = doc.oplog_vv();
+        // Removing just the submitted spans from the current VV would keep
+        // descendants without their parents. Reconstruct only causal ancestors.
+        deps.retain(|id| !spans.contains_id(*id));
         for (&peer, &(start, _)) in spans.iter() {
-            prefix.insert(peer, start);
+            if start > 0 {
+                deps.push(loro::ID::new(peer, start - 1));
+            }
         }
-        // Never supply a competing operation to the independent decoder.
-        let deps = doc
-            .export(ExportMode::updates_till(&prefix))
+        let prefix = doc.frontiers_to_vv(&deps).ok_or(CONFLICT)?;
+        for (peer, &(start, _)) in spans.iter() {
+            if prefix.get(peer).copied().unwrap_or(0) > start {
+                return Err(CONFLICT.into());
+            }
+        }
+        let base = doc
+            .export(ExportMode::snapshot_at(&deps))
             .map_err(|e| e.to_string())?;
-        independent.import(&deps).map_err(|_| CONFLICT)?;
+        independent = load_doc(&base).ok_or(CONFLICT)?;
+        let replay = independent.import(update).map_err(|_| CONFLICT)?;
+        if replay.pending.is_some() {
+            return Err(CONFLICT.into());
+        }
     }
     let actual = independent.oplog_vv();
     for (&peer, &(start, end)) in spans.iter() {
@@ -196,7 +209,7 @@ fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("Invalid Loro update: {e}"))?;
         // An earlier pending frame can also be shadowed by a later import.
         if same_peer || status.pending.is_some() {
-            verify.push(update);
+            verify.push((update, meta.start_frontiers));
         }
         required.merge(&meta.partial_end_vv);
         // Later frames can satisfy earlier dependencies. Check all ranges at the end.
@@ -216,8 +229,8 @@ fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     if !exported.includes_vv(&required) {
         return Err("Incomplete Loro merge: missing base or pending updates".into());
     }
-    for update in verify {
-        verify_history(&doc, update)?;
+    for (update, deps) in verify {
+        verify_history(&doc, update, deps)?;
     }
     Ok(snapshot)
 }
@@ -445,6 +458,22 @@ mod tests {
             text, "server content",
             "client should converge to server state"
         );
+    }
+
+    #[test]
+    fn replay_ancestor_after_its_descendant_has_been_applied() {
+        let base = make_state_with_text("base");
+        let append = |state: &[u8], value: &str| {
+            let doc = load_doc(state).unwrap();
+            let from = doc.oplog_vv();
+            doc.get_text("content").push_str(value).unwrap();
+            doc.export(ExportMode::updates(&from)).unwrap()
+        };
+        let parent = append(&base, " parent");
+        let child = append(&crdt_apply_update(&base, &parent).unwrap(), " child");
+        let state = crdt_merge_updates(&[&base, &child, &parent]).unwrap();
+        let again = crdt_apply_update(&state, &parent).unwrap();
+        assert_eq!(crdt_get_text(&again).unwrap(), "base parent child");
     }
 
     #[test]
