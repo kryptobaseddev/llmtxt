@@ -251,12 +251,26 @@ impl PackBuilder {
         self.extra_meta.insert(key.into(), value);
     }
 
+    #[cfg(test)]
+    pub(crate) fn remove_meta(&mut self, key: &str) {
+        self.extra_meta.remove(key);
+    }
+
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
     ///
     /// Enforces both `self.options.limits` and [`Limits::default()`] at write time so the
     /// builder never emits a pack that a default reader could not open and read completely.
     pub fn build_tables(&self) -> Result<(PackTables, PackStats), PackError> {
         let effective_limits = self.options.limits.min_with(&Limits::default());
+        let (tables, stats) = self.build_tables_unchecked(&effective_limits)?;
+        tables.validate_readable_under(&effective_limits)?;
+        Ok((tables, stats))
+    }
+
+    pub(crate) fn build_tables_unchecked(
+        &self,
+        effective_limits: &Limits,
+    ) -> Result<(PackTables, PackStats), PackError> {
         if self.objects.len() > effective_limits.max_objects {
             return Err(PackError::AllocationLimitExceeded("objects"));
         }
@@ -796,7 +810,6 @@ impl PackBuilder {
             references,
             meta,
         };
-        tables.validate_readable_under(&effective_limits)?;
         Ok((tables, stats))
     }
 
@@ -804,8 +817,8 @@ impl PackBuilder {
     ///
     /// Refuses at write time if the output could not be opened and read under default reader limits.
     pub fn build_flat(&self) -> Result<(Vec<u8>, PackStats), PackError> {
-        let (tables, stats) = self.build_tables()?;
         let effective_limits = self.options.limits.min_with(&Limits::default());
+        let (tables, stats) = self.build_tables_unchecked(&effective_limits)?;
         let flat = tables.to_flat_bytes_checked(
             &self.options.meta_codec,
             &self.codecs,

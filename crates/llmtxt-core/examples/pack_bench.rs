@@ -1727,10 +1727,18 @@ fn run_atlas_public_bench(
     let sizes_def_raw = web_def.table_byte_sizes();
     let sizes_full_raw = web_full.table_byte_sizes();
 
-    // Materialize REAL normalized surrogate-key SQLite databases for Default and Full profiles
-    // and verify the real SQLite reader reproduces the exact IndexWeb!
+    // Materialize REAL normalized surrogate-key SQLite databases for Minimal, Default, and Full
+    // profiles and verify the real SQLite reader reproduces the exact IndexWeb!
+    let tmp_min = std::env::temp_dir().join("ltxp_public_minimal.sqlite");
     let tmp_def = std::env::temp_dir().join("ltxp_public_default.sqlite");
     let tmp_full = std::env::temp_dir().join("ltxp_public_full.sqlite");
+    let (sqlite_min_bytes, sqlite_min_dbstat) = write_index_web_sqlite(&web_min, &tmp_min)?;
+    let web_min_from_sqlite =
+        read_index_web_sqlite(&tmp_min, web_min.pack_digest, IndexProfile::Minimal)?;
+    if web_min_from_sqlite != web_min {
+        return Err("Minimal SQLite reader round-trip did not match rebuilt IndexWeb!".into());
+    }
+    let _ = fs::remove_file(&tmp_min);
     let def_sq_path = sqlite_default_out.unwrap_or(&tmp_def);
     let full_sq_path = sqlite_full_out.unwrap_or(&tmp_full);
     let (sqlite_def_bytes, sqlite_def_dbstat) = write_index_web_sqlite(&web_def, def_sq_path)?;
@@ -2239,6 +2247,10 @@ fn run_atlas_public_bench(
         "index_profiles": {
             "minimal": {
                 "raw_row_bytes": sizes_to_json(sizes_min_raw),
+                "sqlite_file_bytes": sqlite_min_bytes,
+                "sqlite_pct_of_pack": round2(sqlite_min_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
+                "sqlite_roundtrip_verified": true,
+                "sqlite_dbstat_bytes": sqlite_min_dbstat,
             },
             "default": {
                 "raw_row_bytes": sizes_to_json(sizes_def_raw),

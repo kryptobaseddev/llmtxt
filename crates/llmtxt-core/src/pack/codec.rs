@@ -7,6 +7,7 @@
 use crate::pack::error::{Limits, PackError};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 /// Standard zstd block codec identifier (required, available on wasm32).
 pub const CODEC_ZSTD_1: &str = "zstd/1";
@@ -193,8 +194,9 @@ impl BlockCodec for XzCodec {
 }
 
 /// Registry mapping versioned ASCII codec identifiers to [`BlockCodec`] implementations.
+#[derive(Clone)]
 pub struct CodecRegistry {
-    codecs: BTreeMap<String, Box<dyn BlockCodec>>,
+    codecs: BTreeMap<String, Arc<dyn BlockCodec>>,
 }
 
 impl Default for CodecRegistry {
@@ -221,7 +223,7 @@ impl CodecRegistry {
 
     /// Register a custom or overriding block codec by its versioned ASCII id.
     pub fn register(&mut self, codec: Box<dyn BlockCodec>) {
-        self.codecs.insert(codec.id().to_string(), codec);
+        self.codecs.insert(codec.id().to_string(), Arc::from(codec));
     }
 
     /// Look up a codec by id; returns [`PackError::UnknownCodec`] if unregistered.

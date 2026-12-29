@@ -207,6 +207,8 @@ def main():
     raw_b = totals["raw_bytes"]
     pack_b = totals["pack_alone_bytes"]
     def_in_pack_b = totals["default_in_pack_index_bytes"]
+    min_sqlite_b = profiles["minimal"].get("sqlite_file_bytes", 0)
+    min_sqlite_pct = profiles["minimal"].get("sqlite_pct_of_pack", 0.0)
     def_sqlite_b = profiles["default"]["sqlite_file_bytes"]
     full_sqlite_b = profiles["full"]["sqlite_file_bytes"]
     sq_def_dbstat = profiles["default"].get("sqlite_dbstat_bytes", {})
@@ -231,7 +233,8 @@ def main():
         f"| **Plain baseline (`zstd-3` per object)** | — | {totals['plain_zstd3_bytes']:,} | {totals['plain_zstd3_ratio']}x |",
         f"| **Pack alone (`ltxp zstd/1`)** | 0 (0.0%) | {pack_b:,} | **{totals['pack_alone_ratio']}x** |",
         f"| **Pack + Default IndexWeb (real written & decoded in-pack `index_web/1`, full columns)** | {def_in_pack_b:,} ({totals['default_in_pack_pct_of_pack']}%) | {totals['pack_plus_default_in_pack_bytes']:,} | **{totals['pack_plus_default_in_pack_ratio']}x** |",
-        f"| **Pack + Default IndexWeb (real normalized SQLite DB)** | {def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
+        f"| **Pack + Minimal IndexWeb (real normalized SQLite DB; `< 15%` target)** | {min_sqlite_b:,} ({min_sqlite_pct}%) | {pack_b + min_sqlite_b:,} | **{fmt_ratio(raw_b, pack_b + min_sqlite_b)}** |",
+        f"| **Pack + Default IndexWeb (real normalized SQLite DB, 94,814 relational HEAD `composition` rows)** | {def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
     ]
     if pg_def_total is not None:
         lines.append(

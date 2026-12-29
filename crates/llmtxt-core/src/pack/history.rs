@@ -14,7 +14,7 @@
 use crate::pack::builder::{PackBuilder, PackOptions, PackStats};
 use crate::pack::chunk::{DocKind, order_by_similarity, simhash64};
 use crate::pack::codec::CodecRegistry;
-use crate::pack::error::{Limits, PackError};
+use crate::pack::error::{Limits, PackError, SharedStr};
 use crate::pack::manifest::{ManifestAlias, ManifestRow};
 use crate::pack::reader::PackReader;
 use crate::pack::stage::{Source, StageRegistry};
@@ -228,47 +228,45 @@ pub(crate) fn plan_history_layout(
     }
 }
 
-/// Pure consolidation helper: loads `existing` plus `loose` objects into a configured [`PackBuilder`].
-fn repack_into_builder(
-    existing: &PackTables,
+/// Pure consolidation helper: streams `existing` through a bounded [`PackReader`] plus `loose`
+/// objects into a configured [`PackBuilder`] without eagerly materializing all `ObjectRow`s.
+fn repack_from_reader(
+    reader: &mut PackReader,
     loose: &[LooseObject],
     options: PackOptions,
     codecs: CodecRegistry,
     source: Option<&dyn Source>,
 ) -> Result<PackBuilder, PackError> {
-    let limits = options.limits;
-    let mut reader = PackReader::from_tables_with(
-        existing.clone(),
-        CodecRegistry::default(),
-        StageRegistry::default(),
-        limits,
-    )?;
-
     let mut builder = PackBuilder::with_codecs(options, codecs);
 
     // Map external object ids so external references stay external if present
-    let ext_by_obj: HashMap<u32, (&str, &[u8])> = existing
+    let ext_by_obj: HashMap<u32, (SharedStr, Vec<u8>)> = reader
         .references
         .iter()
-        .map(|r| (r.obj_id, (r.kind.as_str(), r.locator.as_slice())))
+        .map(|r| (r.obj_id, (r.kind.clone(), r.locator.clone())))
         .collect();
 
-    for obj in &existing.objects {
-        let bytes = reader.get(&obj.sha256, source)?;
-        if let Some(&(kind, loc)) = ext_by_obj.get(&obj.id) {
-            builder.add_external_object(kind, loc.to_vec(), bytes);
+    let n_objs = reader.objects.len();
+    for oid in 0..n_objs {
+        let sha = reader
+            .objects
+            .sha_at(oid)
+            .ok_or(PackError::OutOfRangeOrdinal("repack object ordinal"))?;
+        let bytes = reader.get(&sha, source)?;
+        if let Some((kind, loc)) = ext_by_obj.get(&(oid as u32)) {
+            builder.add_external_object(kind.as_str(), loc.clone(), bytes);
         } else {
             builder.add_object(bytes);
         }
     }
 
-    for m in &existing.manifest {
+    for m in &reader.manifest {
         builder.add_manifest_row(m.clone());
     }
-    for edge in &existing.ref_graph {
+    for edge in &reader.ref_graph {
         builder.add_ref_edge(edge.from_id.clone(), edge.to_id.clone(), edge.kind.as_str());
     }
-    for (k, v) in &existing.meta {
+    for (k, v) in &reader.meta {
         if !matches!(
             k.as_str(),
             "format"
@@ -316,11 +314,21 @@ pub fn repack(
     codecs: CodecRegistry,
     source: Option<&dyn Source>,
 ) -> Result<(PackTables, PackStats), PackError> {
-    let builder = repack_into_builder(existing, loose, options, codecs, source)?;
+    let limits = options.limits;
+    let mut reader = PackReader::from_tables_with(
+        existing.clone(),
+        codecs.clone(),
+        StageRegistry::default(),
+        limits,
+    )?;
+    let builder = repack_from_reader(&mut reader, loose, options, codecs, source)?;
     builder.build_tables()
 }
 
-/// Pure flat-file convenience wrapper around [`repack`].
+/// Pure flat-file consolidation wrapper: reads `existing_flat` through the paged [`PackReader`]
+/// (never eagerly materializing all `ObjectRow`s), merges `loose` objects, and emits a newly
+/// consolidated flat pack. Any pack accepted by [`PackBuilder`] under `read_limits` can be
+/// opened, read, and repacked under the same limits.
 pub fn repack_flat(
     existing_flat: &[u8],
     loose: &[LooseObject],
@@ -329,7 +337,12 @@ pub fn repack_flat(
     source: Option<&dyn Source>,
     read_limits: &Limits,
 ) -> Result<(Vec<u8>, PackStats), PackError> {
-    let tables = PackTables::from_flat_bytes(existing_flat, &codecs, read_limits)?;
-    let builder = repack_into_builder(&tables, loose, options, codecs, source)?;
+    let mut reader = PackReader::from_flat_with(
+        existing_flat,
+        codecs.clone(),
+        StageRegistry::default(),
+        *read_limits,
+    )?;
+    let builder = repack_from_reader(&mut reader, loose, options, codecs, source)?;
     builder.build_flat()
 }
