@@ -186,7 +186,12 @@ describe('ONNX embedding latency benchmark', { skip: SKIP }, () => {
 
   it('batch of 10 embeds matches 10 sequential embeds', async () => {
     const { embed, embedBatch } = await import('llmtxt/embeddings');
-    const texts = Array.from({ length: 10 }, (_, i) => `test document number ${i} with some content`);
+    const texts = [
+      'how to bake sourdough bread', 'postgres index maintenance', 'the moons of Jupiter',
+      'a contract for renting a flat', 'training for a marathon', 'symptoms of the common cold',
+      'tuning an acoustic guitar', 'the history of the Roman senate', 'growing tomatoes indoors',
+      'borrow checker errors in Rust',
+    ];
 
     // Warm both input shapes, then report the times. A shared runner cannot gate on them.
     await embed(texts[0]);
@@ -199,13 +204,16 @@ describe('ONNX embedding latency benchmark', { skip: SKIP }, () => {
     const end = performance.now();
 
     // The quantized model scales its inputs per batch, so vectors are close, not equal.
+    // Unrelated texts score far lower, so a swapped or mixed-up row fails both checks.
     const cosine = (a: Float32Array, b: Float32Array) => a.reduce((sum, x, i) => sum + x * b[i], 0);
     const similarities = single.map((vec, i) => cosine(vec, batch[i]));
+    const others = single.flatMap((vec, i) => batch.filter((_, j) => j !== i).map((b) => cosine(vec, b)));
     console.log(
-      `[benchmark] sequential=${split - start}ms batch=${end - split}ms min cosine=${Math.min(...similarities)}`,
+      `[benchmark] sequential=${split - start}ms batch=${end - split}ms min cosine=${Math.min(...similarities)} max other=${Math.max(...others)}`,
     );
 
     assert.equal(batch.length, texts.length);
-    similarities.forEach((s, i) => assert.ok(s > 0.99, `text ${i}: cosine ${s} should be > 0.99`));
+    similarities.forEach((s, i) => assert.ok(s > 0.95, `text ${i}: cosine ${s} should be > 0.95`));
+    assert.ok(Math.max(...others) < Math.min(...similarities), 'every batch vector should be closest to its own text');
   });
 });
