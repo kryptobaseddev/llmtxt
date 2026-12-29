@@ -222,7 +222,24 @@ v2026.4.6 replaced `yrs` with `loro` 1.0 in `crates/llmtxt-core`. The six WASM f
 
 **Wire protocol change**: 1-byte message prefix `0x01`/`0x02`/`0x03`/`0x04` replaces the y-sync `0x00`/`0x01`/`0x02`/`0x03` framing. Legacy Yjs clients will be rejected.
 
-**Migration**: No data migration path. Drop all `section_crdt_states` and `section_crdt_updates` rows on deploy. See [docs/specs/P1-loro-migration.md](../../docs/specs/P1-loro-migration.md).
+### Writer contract
+
+Save the original update bytes and their base locally until the server confirms application. Check the response status and body on each attempt.
+
+| HTTP | WebSocket `crdt_status` | Required action |
+| --- | --- | --- |
+| 200 | `applied` with `applied: true` and matching SHA-256 `updateHash` | The update is applied. Clear only the confirmed edit. |
+| 202 | `pending_dependencies` | Stored for recovery, still unapplied. Supply missing operations and retry the original bytes. |
+| 429 | `pending_limit` | Refused. Keep the local edit, sync missing history and retry with backoff. |
+| 400 | `invalid_update` | Retain for inspection. Check encoding and peer identity before trying again. |
+
+Use HTTP `stateVectorBase64` or the server's binary SyncStep1 (0x01) payload
+as the remote vector for `crdt_diff_update(localState, vector)`. Send the diff
+as SyncStep2 (0x02) or an HTTP update. Import the server's SyncStep2 and
+Update (0x03) frames. Retry the original edit idempotently after recovery.
+A socket send, disconnect or timeout alone provides no confirmation. A
+subscriber cannot recover lost operations that no replica or backup holds.
+Keep both section tables across upgrades and rollback.
 
 ## Primitives
 

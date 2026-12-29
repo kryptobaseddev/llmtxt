@@ -24,10 +24,15 @@
 
 import {
   crdt_apply_update,
+  crdt_diff_update,
   crdt_make_incremental_update,
   crdt_new_doc,
 } from 'llmtxt/crdt-primitives';
-import { LeaseConflictError } from 'llmtxt';
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { hashBlob, hashContent, LeaseConflictError } from 'llmtxt';
 import { AgentBase } from './shared/base.js';
 
 const AGENT_ID = 'writerbot-demo';
@@ -117,7 +122,7 @@ for await (const evt of watchDocument(apiBase, slug)) {
  * Reconnection: exponential backoff (1s → 2s → 4s → 8s → 16s) on abnormal
  * closure (e.g. 1006 due to network interruption). Stops after maxRetries.
  */
-class CrdtSectionWriter {
+export class CrdtSectionWriter {
   /**
    * @param {string} wsBase     WebSocket base URL (ws:// or wss://)
    * @param {string} slug       Document slug
@@ -125,7 +130,10 @@ class CrdtSectionWriter {
    * @param {string} apiKey     Bearer token — passed as ?token= query param
    * @param {(msg: string) => void} log  Logger function
    */
-  constructor(wsBase, slug, sectionId, apiKey, log) {
+  constructor(wsBase, slug, sectionId, apiKey, log, directory = join(homedir(), '.llmtxt', 'demo-agents')) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this._outbox = join(directory, hashContent(JSON.stringify([wsBase, slug, sectionId, hashContent(apiKey)])) + '.pending');
+    this._pending = null;
     this._wsBase = wsBase;
     this._slug = slug;
     this._sectionId = sectionId;
@@ -142,8 +150,6 @@ class CrdtSectionWriter {
     this._closed = false;
     this._retryCount = 0;
     this._maxRetries = 5;
-    /** Updates queued before the WS connection is OPEN. */
-    this._pendingUpdates = [];
     /**
      * Resolvers for waitUntilOpen() callers; flushed on the 'open' event.
      * @type {Array<() => void>}
@@ -160,10 +166,7 @@ class CrdtSectionWriter {
   /**
    * Open the WebSocket and initiate the loro-sync-v1 handshake.
    *
-   * SyncStep1 (0x01): sends empty VersionVector payload, signalling "I have
-   * nothing — send me everything." The server responds with SyncStep2 (0x02)
-   * carrying the full section state, which we receive but do not need to apply
-   * (writer-bot is only concerned with pushing updates, not reading back state).
+   * Import peer history and answer SyncStep1 with any operations the server lacks.
    */
   connect() {
     if (this._closed) return;
@@ -182,11 +185,7 @@ class CrdtSectionWriter {
       // SyncStep1: empty VersionVector → ask server for full state diff.
       ws.send(framed(MSG_SYNC_STEP_1, new Uint8Array(0)));
 
-      // Flush any updates that were queued before the connection was ready.
-      for (const updateBytes of this._pendingUpdates) {
-        ws.send(framed(MSG_UPDATE, updateBytes));
-      }
-      this._pendingUpdates = [];
+      if (this._pending) ws.send(framed(MSG_UPDATE, this._pending.bytes));
 
       // Notify all waiters (e.g. callers of waitUntilOpen).
       for (const resolve of this._openResolvers) resolve();
@@ -194,20 +193,40 @@ class CrdtSectionWriter {
     });
 
     ws.addEventListener('message', (event) => {
-      const raw = event.data instanceof ArrayBuffer
-        ? new Uint8Array(event.data)
-        : new Uint8Array(event.data);
-      if (raw.length === 0 || raw[0] === 0x00 || raw[0] === 0x7b) return;
-
-      const msgType = raw[0];
-      const payload = raw.subarray(1);
-
-      if (msgType === MSG_SYNC_STEP_2) {
-        // Server diff received — acknowledged; we don't need to import it
-        // because writer-bot only pushes, it doesn't read back state.
-        this._log(`CRDT[${this._sectionId}]: SyncStep2 received (${payload.length} bytes)`);
-      } else if (msgType === MSG_UPDATE) {
-        this._log(`CRDT[${this._sectionId}]: peer Update received (${payload.length} bytes)`);
+      const raw = Buffer.from(event.data);
+      if (!raw.length || this._ws !== ws) return;
+      try {
+        if (raw[0] === 0x7b) {
+          const status = JSON.parse(raw.toString());
+          if (status.type !== 'crdt_status' || !this._pending) return;
+          if (status.applied && status.updateHash === hashBlob(this._pending.bytes)) {
+            unlinkSync(this._outbox);
+            this._pending.finish();
+          } else if (!status.applied) {
+            this._log(`CRDT[${this._sectionId}] ${status.status}, keeping the local edit`);
+            if (!['pending_limit', 'pending_dependencies'].includes(status.status)) {
+              this._pending.finish(new Error(status.status));
+            } else {
+              this._pending.retry = true;
+            }
+          }
+          return;
+        }
+        const payload = raw.subarray(1);
+        if (raw[0] === MSG_SYNC_STEP_1) {
+          const diff = crdt_diff_update(this._localState, payload);
+          if (diff.length) ws.send(framed(MSG_SYNC_STEP_2, diff));
+          if (this._pending?.retry) {
+            this._pending.retry = false;
+            if (++this._pending.attempts > 3) throw new Error('CRDT recovery requires missing history');
+            ws.send(framed(MSG_UPDATE, this._pending.bytes));
+          }
+        } else if (raw[0] === MSG_SYNC_STEP_2 || raw[0] === MSG_UPDATE) {
+          this._localState = crdt_apply_update(this._localState, payload);
+        }
+      } catch (err) {
+        this._log(`CRDT synchronization failed: ${String(err)}`);
+        this._pending?.finish(err);
       }
     });
 
@@ -254,39 +273,36 @@ class CrdtSectionWriter {
   }
 
   /**
-   * Append `text` to this section via a Loro CRDT incremental update.
-   *
-   * Uses crdt_make_incremental_update() from llmtxt/crdt-primitives (SSoT —
-   * no direct loro-crdt import in demo code). The resulting Loro binary update
-   * bytes are sent as a 0x03 MSG_UPDATE frame over the WebSocket.
-   *
-   * If the WS is not yet OPEN, the update is queued and flushed on connect.
-   *
-   * @param {string} text  Text to append to the section's Loro "content" root.
-   * @returns {number}     Number of update bytes sent (or queued).
+   * Persist a single outstanding edit before transmission. Only a matching
+   * applied receipt allows the demo to discard it and transition to review.
    */
-  sendUpdate(text) {
-    // crdt_make_incremental_update produces Loro binary bytes for the delta
-    // operation of appending `text` to the section's "content" LoroText root.
-    // It reads the current content length from this._localState to determine
-    // the insert position, so the local state MUST be current.
-    const updateBuf = crdt_make_incremental_update(this._localState, text);
-
-    // Advance local state: apply the update we just sent so that the next
-    // sendUpdate() call produces a correct delta relative to the new state.
-    // crdt_apply_update merges the update blob into the existing snapshot.
-    this._localState = crdt_apply_update(this._localState, updateBuf);
-
-    const updateBytes = new Uint8Array(updateBuf.buffer, updateBuf.byteOffset, updateBuf.byteLength);
-
-    if (this._ws && this._ws.readyState === globalThis.WebSocket.OPEN) {
-      this._ws.send(framed(MSG_UPDATE, updateBytes));
-      this._log(`CRDT[${this._sectionId}]: sent Update (${updateBytes.length} bytes)`);
-    } else {
-      this._pendingUpdates.push(updateBytes);
-      this._log(`CRDT[${this._sectionId}]: queued Update (${updateBytes.length} bytes — WS not ready)`);
+  async sendUpdate(text) {
+    if (this._pending) throw new Error('Previous section edit is still awaiting confirmation');
+    let bytes;
+    try {
+      const saved = JSON.parse(readFileSync(this._outbox, 'utf8'));
+      if (saved.textHash !== hashContent(text)) throw new Error('Recover the previous section edit first');
+      bytes = Buffer.from(saved.update, 'base64');
+      this._localState = crdt_apply_update(this._localState, Buffer.from(saved.state, 'base64'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      bytes = crdt_make_incremental_update(this._localState, text);
+      this._localState = crdt_apply_update(this._localState, bytes);
+      writeFileSync(this._outbox, JSON.stringify({
+        textHash: hashContent(text), update: bytes.toString('base64'), state: this._localState.toString('base64'),
+      }), { flag: 'wx', mode: 0o600, flush: true });
     }
-    return updateBytes.length;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => finish(new Error('No applied receipt, edit retained on disk')), 30000);
+      const finish = error => {
+        clearTimeout(timeout);
+        this._pending = null;
+        if (error) reject(error);
+        else resolve(bytes.length);
+      };
+      this._pending = { bytes, finish, attempts: 0, retry: false };
+      if (this._ws?.readyState === globalThis.WebSocket.OPEN) this._ws.send(framed(MSG_UPDATE, bytes));
+    });
   }
 
   /** Permanently close the WebSocket connection (no more reconnects). */
@@ -373,7 +389,7 @@ class WriterBot extends AgentBase {
 
         // Build full section text and push as a Loro CRDT update
         const sectionText = `${section.heading}\n\n${section.content}\n\n`;
-        const bytesSent = writer.sendUpdate(sectionText);
+        const bytesSent = await writer.sendUpdate(sectionText);
         this.crdtBytesSent += bytesSent;
         this.log(`Section "${section.id}" written via CRDT WS (${bytesSent} bytes)`);
 
@@ -425,8 +441,9 @@ class WriterBot extends AgentBase {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-const bot = new WriterBot();
-bot.run().catch((err) => {
-  console.error('[writerbot-demo] Fatal error:', err);
-  process.exit(1);
-});
+if (fileURLToPath(import.meta.url) === process.argv[1]) {
+  new WriterBot().run().catch((err) => {
+    console.error('[writerbot-demo] Fatal error:', err);
+    process.exit(1);
+  });
+}

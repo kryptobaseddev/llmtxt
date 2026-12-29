@@ -197,7 +197,9 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
     }
     await Promise.all(burst);
     assert.equal((await read('ws')).text, crdt_get_text(local));
-    assert.equal(frames.slice(start).some(frame => frame[0] === 123), false);
+    const receipts = frames.slice(start).filter(frame => frame[0] === 123).map(frame => JSON.parse(frame.toString()));
+    assert.equal(receipts.length, burst.length);
+    assert.ok(receipts.every(r => r.status === 'applied' && r.applied && r.updateHash.length === 64));
     assert.equal(socket.close.mock.callCount(), 0);
   } finally {
     t.mock.timers.enable({ apis: ['setTimeout'] });

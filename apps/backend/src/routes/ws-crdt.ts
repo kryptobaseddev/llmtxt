@@ -58,6 +58,7 @@
  * WS state machine / auth / upgrade logic is unchanged from T195/T197.
  */
 
+import { hashBlob } from "llmtxt";
 import type { FastifyInstance } from "fastify";
 import { auth } from "../auth.js";
 import { loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
@@ -537,6 +538,11 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 						return;
 					}
 
+					if (msgType === MSG_UPDATE) {
+						socket.send(Buffer.from(JSON.stringify({
+							type: "crdt_status", status: "applied", stored: true, applied: true, updateHash: hashBlob(payload),
+						})));
+					}
 					broadcastLocal(slug, sid, broadcast, user.id);
 
 					// Publish to Redis/EventEmitter for cross-instance delivery (T199)
