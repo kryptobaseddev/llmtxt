@@ -221,14 +221,20 @@ fn grade(docs: &[Document], case: &Case) -> Value {
     if let Some(value) = expect["textExact"].as_str() {
         check(text == value && html.contains(value.trim()), "passage");
     }
-    let delivered = |d: &Document| {
-        sources
-            .iter()
-            .any(|s| s.address == d.addresses[0] && s.hash == d.source_sha256)
-    };
     if let Some(id) = expect["source"].as_str() {
+        // The host binds the version. The reader can verify only the delivered bytes.
         check(
-            docs.iter().any(|d| d.version_uid == id && delivered(d)),
+            docs.iter().any(|d| {
+                let view = expect["textExact"].as_str().unwrap_or(&d.body);
+                d.version_uid == id
+                    && run
+                        .calls
+                        .iter()
+                        .all(|calls| calls.iter().filter(|v| **v == Some(id)).count() == 2)
+                    && matches!(sources.as_slice(), [s]
+                        if s.address == d.addresses[0] && s.hash == hash_content(view))
+                    && (view == d.body || !serialized.contains(&d.source_sha256))
+            }),
             "source binding",
         );
     }
@@ -279,7 +285,7 @@ fn grade(docs: &[Document], case: &Case) -> Value {
         check(
             docs.iter().any(|d| {
                 d.version_uid == id
-                    && !delivered(d)
+                    && !sources.iter().any(|s| d.addresses.contains(&s.address))
                     && !serialized.contains(id)
                     && !serialized.contains(&d.source_sha256)
             }),
