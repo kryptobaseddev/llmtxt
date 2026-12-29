@@ -300,11 +300,11 @@ fn caller_ids_follow_section_moves_and_equal_insertions_before_the_section() {
     let source = "## A\n## B\n## C\n";
     let ids = identities(source, &[("a", 0), ("b", 1), ("c", 2)]);
     let added = ids
-        .edit_section(source, "s0", "## B\n", &hash_content(""))
+        .edit_section(source, "h-a", "## A\n## B\n", &hash_content("## A\n"))
         .unwrap();
     assert_eq!(
         added.preserved,
-        identities(&added.edit.source, &[("a", 1), ("b", 2), ("c", 3)])
+        identities(&added.edit.source, &[("a", 0), ("b", 2), ("c", 3)])
     );
     assert!(added.deleted.is_empty());
 
@@ -327,6 +327,20 @@ fn caller_ids_follow_section_moves_and_equal_insertions_before_the_section() {
         .unwrap();
     assert_eq!(deleted.deleted, ["l", "r"]);
     assert_eq!(deleted.preserved, identities("# Middle\n", &[("m", 0)]));
+}
+
+#[test]
+fn deleting_a_paragraph_with_a_repeated_separator_removes_only_its_identity() {
+    let input = "one\n\ntwo\n\nthree";
+    let ids = identities(input, &[("1", 0), ("2", 2), ("3", 4)]);
+    let result = ids
+        .edit_section(input, "s0", "one\n\nthree", &hash_content(input))
+        .unwrap();
+    assert_eq!(result.deleted, ["2"]);
+    assert_eq!(
+        result.preserved,
+        identities(&result.edit.source, &[("1", 0), ("3", 2)])
+    );
 }
 
 #[test]

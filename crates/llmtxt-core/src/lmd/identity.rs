@@ -242,14 +242,16 @@ fn section_moves<'a>(
     let mut unmatched = Vec::new();
     // Extra copies or a replacement merged across the section boundary may
     // also be the result of an edit to an otherwise unmatched block.
-    let mut uncertain = new.iter().any(|b| {
+    let mut lost_copies = false;
+    let mut extra_candidates = new.iter().any(|b| {
         b.span.start < change.new_span.end
             && change.new_span.start < b.span.end
             && (b.span.start < change.new_span.start || b.span.end > change.new_span.end)
     });
     for (hash, originals) in before {
         if let Some(candidates) = after.remove(hash) {
-            uncertain |= candidates.len() != originals.len();
+            extra_candidates |= candidates.len() > originals.len();
+            lost_copies |= candidates.len() < originals.len();
             let dest = match (originals.as_slice(), candidates.as_slice()) {
                 ([_], [b]) => Destination::Block(b),
                 _ => Destination::Ambiguous,
@@ -263,8 +265,8 @@ fn section_moves<'a>(
     }
     let mut added = after.into_values().flatten();
     let dest = match (unmatched.len(), added.next(), added.next()) {
-        (_, None, _) if !uncertain => Destination::Deleted,
-        (1, Some(block), None) if !uncertain => Destination::Block(block),
+        (_, None, _) if !extra_candidates => Destination::Deleted,
+        (1, Some(block), None) if !extra_candidates && !lost_copies => Destination::Block(block),
         _ => Destination::Ambiguous,
     };
     for block in unmatched {
