@@ -107,6 +107,63 @@ fn fragment_fixture(text: &str) -> (IndexWeb, PackReader) {
 }
 
 #[test]
+fn t903_documented_heading_escapes_preserve_structural_addresses() {
+    let text = "# Top\n## First\nA\n## c0\nB\n## s1\nC\n## b0\nD\n";
+    let (web, mut reader) = fragment_fixture(text);
+    let mut read = |fragment: &str| {
+        let addr = format!("T875/alpha#{fragment}");
+        let res = read_address(
+            &web,
+            &mut reader,
+            &addr,
+            4096,
+            None,
+            None,
+            &Limits::default(),
+        );
+        assert_eq!(res.stop_reason, StopReason::Complete, "{addr}");
+        res.bytes
+    };
+    for (id, structural, heading) in [
+        ("c0", text, "## c0\nB\n"),
+        ("s1", "## First\nA\n", "## s1\nC\n"),
+        ("b0", "# Top\n", "## b0\nD\n"),
+    ] {
+        assert_eq!(read(id), structural.as_bytes());
+        assert_eq!(read(&format!("h-{id}")), heading.as_bytes());
+        assert!(
+            include_str!("INDEX_SCHEMA.md")
+                .lines()
+                .any(|line| line.contains(&format!("`#{id}`"))
+                    && line.contains(&format!("`#h-{id}`"))),
+            "missing documented escape for #{id}"
+        );
+    }
+}
+
+#[test]
+fn t903_maps_reject_another_pack_before_listing_documents() {
+    let (web, _) = fragment_fixture("Private contents.");
+    let (_, reader) = fragment_fixture("Same id in another pack.");
+    assert_ne!(web.pack_digest, reader.pack_digest());
+    let map = corpus_map(&web, 4096, true, None);
+    let ent = entry(&web, 4096, true, None);
+    let page = list(&web, &ListFilter::default(), None, 4096, None);
+    assert_eq!(
+        [map.stop_reason, ent.stop_reason, page.stop_reason],
+        [StopReason::Error; 3]
+    );
+    assert!(map.documents.is_empty() && map.kind_counts.is_empty());
+    assert!(ent.entry_points.is_empty() && ent.recent.is_empty() && ent.kind_counts.is_empty());
+    assert!(page.items.is_empty() && page.next_cursor.is_none());
+    assert_eq!(
+        (map.total_documents, ent.total_versions, page.total_matching),
+        (0, 0, 0)
+    );
+    assert_eq!(reader.blocks_decoded(), 0);
+}
+
+#[test]
 fn t902_c_titles_are_not_chunk_numbers() {
     let expected = "## cache policy\nBody.\n";
     let (web, mut reader) = fragment_fixture(&format!("Intro.\n{expected}## c9999\nTail.\n"));
