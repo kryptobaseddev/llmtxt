@@ -1,10 +1,10 @@
-// wasm-pack's Node target and Loro expose synchronous APIs. Resolve their CJS
-// entry points only on first use, without static edges from browser utilities.
+// Node >=24.16 can synchronously load ESM. Resolve with the consumer's import
+// conditions first so a dual package never selects its separate require build.
 let requireModule: NodeJS.Require | undefined;
 
-function load(id: string) {
+export function load(id: string) {
   requireModule ??= process.getBuiltinModule('module').createRequire(import.meta.url);
-  return requireModule(id);
+  return requireModule(process.getBuiltinModule('url').fileURLToPath(import.meta.resolve(id)));
 }
 
 export function core(): typeof import('../wasm/llmtxt_core.js') {

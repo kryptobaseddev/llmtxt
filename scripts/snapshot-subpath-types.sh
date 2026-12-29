@@ -111,6 +111,9 @@ if [[ "$CHECK_MODE" -eq 1 ]]; then
   else
     echo ""
     echo "All stable subpath types match their snapshots."
+    if [[ -n "${STABLE_BASE_DIST:-}" ]]; then
+      node "$PACKAGE_DIR/scripts/compare-types.mjs" "$STABLE_BASE_DIST" "$DIST_DIR" "${STABLE_SUBPATHS[@]}"
+    fi
   fi
 else
   echo ""

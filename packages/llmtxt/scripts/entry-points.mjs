@@ -1,5 +1,6 @@
 // Exercise package self-references in clean Node processes, including CommonJS requires.
 import assert from 'node:assert/strict';
+import { createHook } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +26,19 @@ if (mode === 'time') {
   const listeners = () => process.eventNames().map(event => [event, process.listenerCount(event)]);
   const original = listeners();
   const registry = globalThis.__zod_globalRegistry;
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  const timers = [];
+  const hook = createHook({ init(_, type) {
+    if (type === 'Timeout' || type === 'Immediate') timers.push(type);
+  } }).enable();
   const api = await import(name);
+  hook.disable();
+  assert.deepEqual(timers, [], name + ' scheduled a timer');
+  const after = Object.getOwnPropertyDescriptors(globalThis);
+  for (const key of new Set([...Reflect.ownKeys(globals), ...Reflect.ownKeys(after)])) {
+    const a = globals[key], b = after[key];
+    assert(a && b && Object.keys(a).every(k => Object.is(a[k], b[k])), name + ' changed global ' + String(key));
+  }
   assert.equal(globalThis.__zod_globalRegistry, registry, name + ' initialized the Zod registry');
   assert.deepEqual(listeners(), original, name + ' registered a process listener');
   const files = [...urls].filter(url => url.startsWith('file:')).map(url => fileURLToPath(url));
@@ -71,10 +84,15 @@ if (mode === 'time') {
     assert.deepEqual(api.topologyConfigSchema.parse({ topology: 'standalone' }), { topology: 'standalone' });
     assert('shape' in api.compressRequestSchema);
     assert(Object.keys(api.compressRequestSchema.shape).includes('content'));
+    const { z } = await import('zod');
+    assert.equal(api.promptV1Schema.constructor, z.ZodObject);
+    assert(api.promptV1Schema instanceof z.ZodObject);
   }
   if (name === 'llmtxt/local') {
+    const { z } = await import('zod');
     assert.equal(api.schema.insertDocumentSchema.safeParse({}).success, false);
     assert('slug' in api.schema.selectDocumentSchema.shape);
+    assert.equal(api.schema.selectDocumentSchema.constructor, z.ZodObject);
   }
   console.log(JSON.stringify({ count: files.length, deps: [...deps].sort(), builtins, core, crdt }));
 } else {
@@ -106,6 +124,8 @@ if (mode === 'time') {
   unsubscribe();
   assert.equal(socket.readyState, 3);
   const { crdt_make_state } = await import('llmtxt/crdt-primitives');
+  const { loro } = await import('../dist/runtime.js');
+  assert.equal(loro().Loro, (await import('loro-crdt')).Loro);
   const stateBase64 = crdt_make_state('hello').toString('base64');
   globalThis.fetch = async () => Response.json({ stateBase64 });
   assert.equal(await root.getSectionText('doc', 'intro'), 'hello');

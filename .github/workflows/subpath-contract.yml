@@ -20,6 +20,8 @@ on:
       - 'packages/llmtxt/src/**'
       - 'packages/llmtxt/package.json'
       - 'packages/llmtxt/tsconfig.json'
+      - 'packages/llmtxt/scripts/compare-types.mjs'
+      - '.github/workflows/subpath-contract.yml'
       - 'packages/llmtxt/.dts-snapshots/**'
       - 'crates/llmtxt-core/src/**'
       - 'scripts/snapshot-subpath-types.sh'
@@ -52,8 +54,30 @@ jobs:
         working-directory: packages/llmtxt
         run: pnpm run build:all
 
-      - name: Compare stable subpath types against snapshots
+      - name: Emit the target branch declarations using the same compiler
+        working-directory: packages/llmtxt
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          mkdir .api-base
+          git -C ../.. archive "$BASE" tsconfig.base.json packages/llmtxt/{src,wasm,package.json,tsconfig.json} | tar -x -C .api-base
+          pnpm exec tsc -p .api-base/packages/llmtxt --emitDeclarationOnly
+
+      - name: Compare stable subpath types against snapshots and resolved base types
+        env:
+          STABLE_BASE_DIST: packages/llmtxt/.api-base/packages/llmtxt/dist
         run: ./scripts/snapshot-subpath-types.sh --check
+
+      - name: Prove an unchanged barrel cannot hide a changed return type
+        working-directory: packages/llmtxt
+        run: |
+          mkdir before after
+          echo 'export { read } from "./impl.js";' | tee before/index.d.ts > after/index.d.ts
+          echo 'export declare function read(): string;' > before/impl.d.ts
+          echo 'export declare function read(): number;' > after/impl.d.ts
+          if node scripts/compare-types.mjs before after index.d.ts 2>error.txt; then exit 1; fi
+          grep 'Changed resolved export index.d.ts read' error.txt
 
       - name: Upload diff artifacts on failure
         if: failure()

@@ -1,3 +1,5 @@
+import { load } from './runtime.js';
+
 // Public schema values must remain synchronous objects. Zod initializes a
 // process-wide registry on import, so build each schema on first inspection.
 export function deferredSchema<T extends object>(build: () => T): T {
@@ -27,5 +29,5 @@ export function deferredSchema<T extends object>(build: () => T): T {
 }
 
 export function zodSchema<T extends object>(build: (z: typeof import('zod').z) => T): T {
-  return deferredSchema(() => build(process.getBuiltinModule('module').createRequire(import.meta.url)('zod').z));
+  return deferredSchema(() => build(load('zod').z));
 }

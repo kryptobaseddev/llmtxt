@@ -27,6 +27,7 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import type { blobAttachments } from '../blob/table.js';
 import { deferredSchema } from '../deferred-schema.js';
+import { load } from '../runtime.js';
 import type { z } from 'zod';
 
 // ────────────────────────────────────────────────────────────────
@@ -462,7 +463,7 @@ export type NewBlobAttachment = typeof blobAttachments.$inferInsert;
 // ────────────────────────────────────────────────────────────────
 
 function drizzleZod(): typeof import('drizzle-orm/zod') {
-  return process.getBuiltinModule('module').createRequire(import.meta.url)('drizzle-orm/zod');
+  return load('drizzle-orm/zod');
 }
 
 export const insertDocumentSchema = deferredSchema(() => drizzleZod().createInsertSchema(documents));
