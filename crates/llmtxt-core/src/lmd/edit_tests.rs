@@ -148,10 +148,10 @@ fn rewrite_changes_only_original_targets_once() {
     assert_eq!(
         result.source,
         format!(
-            "{inert}[[新#Title|old]] [[ project:新@4#^key |old]]\r![[新| summary ]]\nsupersedes:: [[新]]\n@新 #新 [[changed]]"
+            "{inert}[[新#Title|old]] [[ project:old@4#^key |old]]\r![[old| summary ]]\nsupersedes:: [[old]]\n@old #old [[changed]]"
         )
     );
-    assert_eq!(result.changes.len(), 7);
+    assert_eq!(result.changes.len(), 2);
     for change in result.changes {
         assert_eq!(
             &result.source[change.new_span],
@@ -320,8 +320,9 @@ fn caller_ids_follow_section_moves_and_equal_insertions_before_the_section() {
         .unwrap();
     assert_eq!(
         moved.preserved,
-        identities(&moved.edit.source, &[("l", 1), ("m", 2), ("r", 0)])
+        identities(&moved.edit.source, &[("l", 1), ("r", 0)])
     );
+    assert_eq!(moved.deleted, ["m"]);
     let deleted = ids
         .edit_section(input, "s0", "# Middle\n", &hash_content(input))
         .unwrap();
@@ -435,4 +436,58 @@ fn invalid_maps_are_rejected_before_applying_an_edit() {
             .rewrite_references(source, &BTreeMap::from([("a", "b")])),
         Err(EditConflict::InvalidIdentity { .. })
     ));
+}
+
+#[test]
+fn unmatched_section_insert_does_not_inherit_a_deleted_id() {
+    let source = "# A\n# B\n";
+    let ids = identities(source, &[("a", 0), ("b", 1)]);
+    let next = "# B\n# C\n";
+    let edited = ids
+        .edit_section(source, "s0", next, &hash_content(source))
+        .unwrap();
+    assert_eq!(edited.deleted, ["a"]);
+    assert_eq!(edited.preserved, identities(next, &[("b", 0)]));
+}
+
+#[test]
+fn caller_map_wins_over_a_stale_positional_id() {
+    let source = "same\n\nsame\n";
+    let id = &scan(source).blocks[0].id;
+    let sha = hash_content("same\n");
+    let ids = identities(source, &[(id, 2)]);
+    assert!(matches!(
+        edit_block(source, id, "changed\n", &sha),
+        Err(EditConflict::Ambiguous { .. })
+    ));
+    let edited = ids.edit_block(source, id, "changed\n", &sha).unwrap();
+    assert_eq!(edited.edit.source, "same\n\nchanged\n");
+    assert_eq!(
+        edited.preserved,
+        identities(&edited.edit.source, &[(id, 2)])
+    );
+}
+
+#[test]
+fn mapped_edits_use_the_same_namespace_and_section_guards() {
+    let source = "## A\n[[foo]] [[task:foo]] @foo\n## B";
+    let ids = identities(source, &[("body", 1)]);
+    let rename = BTreeMap::from([("foo", "bar")]);
+    let result = ids
+        .rewrite_references_in(source, ReferenceKind::Link, Some("task"), &rename)
+        .unwrap();
+    assert_eq!(result.edit.source, source.replace("task:foo", "task:bar"));
+    assert_eq!(
+        result.preserved,
+        identities(&result.edit.source, &[("body", 1)])
+    );
+    assert_eq!(
+        ids.edit_section(
+            source,
+            "h-a",
+            "## A",
+            &hash_content(source.trim_end_matches("## B"))
+        ),
+        Err(EditConflict::MissingSectionNewline)
+    );
 }

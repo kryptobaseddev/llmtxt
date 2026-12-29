@@ -108,6 +108,9 @@ pub(super) fn references<'a>(
         };
         let (base, revision) = match address.rsplit_once('@') {
             Some((base, rev)) if valid_revision(base, rev) => (base, Some(rev)),
+            Some((base, rev)) if passage.is_none() && super::citations::ordinary_at(base, rev) => {
+                (address, None)
+            }
             Some(_) => continue,
             None => (address, None),
         };

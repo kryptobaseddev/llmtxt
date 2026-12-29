@@ -186,7 +186,8 @@ pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
         });
     }
     let mut offset = 0;
-    for line in lines(source) {
+    // CLEO splits on LF alone. A lone CR remains in the heading for slugging.
+    for line in source.split_inclusive('\n') {
         if let Some(heading) = line.strip_prefix("## ") {
             if let Some(prev) = sections.last_mut() {
                 prev.span.end = offset;
@@ -347,7 +348,7 @@ impl Markdown {
                         md.opaque.push(span);
                     } else if tag == Tag::Paragraph {
                         md.paragraphs.push(span);
-                    } else if !raw.starts_with("<!--") {
+                    } else {
                         md.opaque.push(span);
                     }
                 }
@@ -356,8 +357,7 @@ impl Markdown {
             previous_end = end;
         }
         outer_spans(&mut md.opaque);
-        // Include unclosed comments, and resume immediately after '-->' even
-        // when CommonMark classifies the rest of that line as raw HTML.
+        // Inline comments can be unterminated. Block HTML is already opaque.
         let mut end = body;
         let mut comments = Vec::new();
         for (pos, _) in source[body..].match_indices("<!--") {

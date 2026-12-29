@@ -11,6 +11,11 @@ pub fn edit_section(source: &str, section_id: &str, new_text: &str, expected_sha
     -> Result<SectionEdit, EditConflict>
 pub fn edit_block(source: &str, block_id: &str, new_text: &str, expected_sha256: &str)
     -> Result<SectionEdit, EditConflict>
+pub fn edit_block_at(source: &str, span: Span, new_text: &str, expected_sha256: &str)
+    -> Result<SectionEdit, EditConflict>
+pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
+    source: &str, kind: ReferenceKind, scheme: Option<&str>, mapping: &BTreeMap<K, V>
+) -> Result<Rewrite, EditConflict>
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
 ) -> Rewrite
@@ -26,13 +31,13 @@ pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String
 pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 ```
 
-`scan` returns `frontmatter`, `sections`, `blocks`, `fences`, `headings`, `references`, `block_ids`, `components` and `first_paragraph`. Sections and top-level blocks each partition the entire source. CLEO splits at every literal `## ` line, even inside code. A preamble has ID `s0`. Headings such as `## Plan` yield `h-plan`, then `h-plan~2` on repetition. Each section keeps its trailing newline.
+`scan` returns `frontmatter`, `sections`, `blocks`, `fences`, `headings`, `references`, `block_ids`, `components` and `first_paragraph`. Sections and top-level blocks each partition the entire source. CLEO splits on LF alone, at every literal `## ` line, even inside code. Lone CR stays in the section title used for slugging. Markdown and diagnostic line numbers still recognize lone CR. A preamble has ID `s0`. Headings such as `## Plan` yield `h-plan`, then `h-plan~2` on repetition. Each section keeps its trailing newline.
 
 `lint` reports hidden controls and noninitial BOMs. Each `Diagnostic` carries `code`, `span`, `line` and an optional enclosing document `address`.
 
 ## Editing
 
-`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
+`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
 
 Top-level blocks include paragraphs, headings, lists, tables, block quotes, thematic breaks, frontmatter, HTML, fenced code, components and `cleo-html`. A list or quote owns its children. The `other` kind covers unclassified content such as indented code, standalone separators, a BOM and blank lines. Concatenating all block slices reconstructs the input exactly.
 
@@ -42,13 +47,15 @@ The block ID is `b-` followed by its full SHA-256. Repeated identical blocks rec
 * Each reference has a whole `span`, a local `target_span` and optional `revision_span`, `fragment_span`, `label_span` and `view_span`. They slice to the corresponding values without the surrounding separators. The block fragment retains its caret.
 * Components and code fences expose `opening`, `body` and optional `closing` ranges. The opening line includes the info string or attributes and its line ending. An unclosed fence has no closer. A standalone CleoQuery occupies the opening range and has an empty body.
 
-`edit_section` replaces the entire section, including its heading and line endings, after checking its current SHA-256. Supply the exact replacement bytes as text, including any desired final newline. The result contains `source`, `old_span` and `new_span`. On `UnknownSection` or `HashMismatch { current_sha256 }` no edit is applied.
+`edit_section` replaces the entire section, including its heading and line endings, after checking its current SHA-256. A nonempty replacement before another section must end with LF or CRLF, otherwise the edit returns `MissingSectionNewline`. Deletion and the final section need no terminator. The result contains `source`, `old_span` and `new_span`. On `UnknownSection` or `HashMismatch { current_sha256 }` no edit is applied.
 
-`rewrite_references` uses case-sensitive local targets as keys and replaces only their byte ranges. For example, mapping `old` to `new` updates `[[project:old@3|old]]`, `@old` and `#old` while retaining schemes, prefixes, pins and labels. All replacements happen in one pass over the original references. The returned `changes` pair each `old_span` with a `new_span` in the returned `source`. Use valid target strings for the intended reference kinds.
+`edit_block` refuses every duplicate hash ID, including the first occurrence, with `Ambiguous`. Supply a complete current block span to `edit_block_at` to choose a specific copy. Both verify the expected SHA-256.
+
+`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. The two-argument convenience call returns the original text and no changes on rejection. The scoped call reports `InvalidTarget` with the offending source span.
 
 ### Live block identities
 
-The free `edit_block` takes a scanned block ID and checks the exact block hash. For live IDs, keep a `BlockIdMap` outside the document. Its `base_sha256` is the SHA-256 of the complete base source. Its `blocks` maps opaque caller IDs to `BlockAnchor { span, sha256 }` in that snapshot. The map may be sparse.
+The free `edit_block` takes a scanned block ID and checks the exact block hash. For live IDs, keep a `BlockIdMap` outside the document. Its `base_sha256` is the SHA-256 of the complete base source. Its `blocks` maps opaque caller IDs to `BlockAnchor { span, sha256 }` in that snapshot. The map may be sparse. Its IDs always take precedence over generated IDs, even when the strings coincide.
 
 ```rust
 let input = "First\n\nLast";
@@ -62,9 +69,9 @@ assert_eq!(result.edit.source, "Revised\n\nLast");
 assert_eq!(result.preserved.blocks["opaque"].span, 0..8);
 ```
 
-The map methods `edit_block`, `edit_section` and `rewrite_references` take the same arguments as their free functions, with a caller ID for `edit_block`. They return `Result<TrackedEdit<SectionEdit>, EditConflict>` or `Result<TrackedEdit<Rewrite>, EditConflict>`. Keep the returned `preserved` map for the new revision, remove `deleted` IDs, and mint IDs for inserts yourself. A stale base, invalid anchor, shared span or failed expected hash aborts the whole edit.
+The map methods `edit_block`, `edit_section`, `rewrite_references` and `rewrite_references_in` take the same arguments as their free functions, with a caller ID for `edit_block`. They return `Result<TrackedEdit<SectionEdit>, EditConflict>` or `Result<TrackedEdit<Rewrite>, EditConflict>`. Keep the returned `preserved` map for the new revision, remove `deleted` IDs, and mint IDs for inserts yourself. A stale base, invalid anchor, shared span or failed expected hash aborts the whole edit.
 
-Direct replacements and rewrites project the original boundaries through the edit, so inserting an identical block in a preceding section preserves the original ID. Within a replaced section, unique byte matches follow moves. A single remaining one-to-one replacement inherits its ID. Indistinguishable copies, uncertain splits and merges return `Ambiguous { ids }` without committing any match. Use a narrower edit or provide a fresh mapping after resolving the ambiguity.
+Direct replacements and rewrites project the original boundaries through the edit, so inserting an identical block in a preceding section preserves the original ID. Within a replaced section, unique byte matches follow moves. Unmatched old IDs are deleted and unmatched new blocks need fresh caller IDs, even with exactly one of each. To explicitly retain identity through a content change, call the mapped `edit_block` method. Indistinguishable copies, uncertain splits and merges return `Ambiguous { ids }` without committing any match. Use a narrower edit or provide a fresh mapping after resolving the ambiguity.
 
 `component_manifest` provides the scanner's component declarations, all reference occurrences as `unresolved_references`, and source provenance (`sha256`, `bytes`). It never resolves a target, fetches data or executes a component.
 
@@ -141,21 +148,26 @@ assert_eq!(link, "[[project:demo/greeting@3~0:5:2cf24dba5fb0a30e26e83b2ac5b9e29e
 
 Use `block.span.clone()` to cite a complete block with its original line endings. Empty, out-of-bounds and split-codepoint ranges return `CiteError::InvalidSpan`. Invalid addresses and overlong tokens return `InvalidAddress`. Passage ranges are half-open UTF-8 bytes in the target revision. In the citing source, `Reference::passage` exposes `span`, `start_span`, `end_span` and `sha256_span`. Only those source spans change units under `scan_utf16`. The target range `passage.bytes` always counts UTF-8 bytes. A passage takes the place of a fragment.
 
-`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Plain LMD links can still use symbolic pins such as `@rev`. These cannot supply an AKB checked citation. Malformed numeric pins and fingerprints remain text. The engine never retries a rejected pin as an unpinned address.
+`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Plain LMD links can still use symbolic pins such as `@rev`. These cannot supply an AKB checked citation. Literal at-signs in ordinary links such as `[[user@example.com]]`, `[[@alice]]`, `[[my doc@3]]` and `[[pkg@1.2]]` belong to the target. Malformed numeric pins, reserved namespace pins and fingerprints remain text. The engine never retries a rejected pin as an unpinned address.
 
 Implement `Resolver::resolve_citation` to check access and return a `CitationTarget` containing the complete pinned text, the revision actually served, and its `RevisionState`. The host owns the version history and identifies a newer version or a superseding address. The default method returns `None`. The engine never consults the ordinary link resolver as a fallback.
 
-`check_citations` yields each fingerprinted occurrence in source order. It returns exactly one status per occurrence.
+`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. For a digest without a passage the ordinary resolver supplies the document. In both cases the engine hashes the actual returned bytes and checks the pin independently of any host hash.
+
+One call allows 1,024 distinct lookups, including misses, with separate 5 MiB limits on fetched targets and hashed passage bytes. Checked and ordinary lookups have separate cache keys. Repeated references reuse the same target and passage bytes within a call. Each occurrence gets one status.
 
 | Status | Meaning |
 | --- | --- |
 | `Missing` | Absent, forbidden, or a different revision was served |
+| `ResolutionLimit` | The call would exceed its distinct lookup limit |
+| `ByteLimit` | The fetched content or the passage work exceeds its budget |
+| `DigestMismatch` | The SHA-256 of the returned document differs from its digest pin |
 | `PassageNotFound` | The pinned bytes at this range are absent or have a different digest |
 | `Current` | The pinned passage matches the current version |
 | `Changed` | A newer version exists and the pinned passage still verifies |
 | `Replaced { successor }` | The pinned passage verifies and the host reports its successor |
 
-The last three outcomes include the verified passage in `text`. Prefix a citation with `!` to expand only that passage. Quoted bytes remain literal in text expansion, including nested embeds. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each render checks every passage, even on a per-render cache hit. No check, expansion or render shares results with a later call.
+The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. Quoted bytes remain literal in text expansion, including nested embeds. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each render compares every fingerprint, even when reusing a computed hash for a repeated range. No check, expansion or render shares results with a later call.
 
 ## Expansion and corpus access
 

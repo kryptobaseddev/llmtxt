@@ -32,6 +32,13 @@ impl Resolver for Records {
         let (text, state) = match r.address {
             "A@3" => ("# Rules\r\n\r\nErase the receipt.\r\n\r\nNext", Current),
             "B@3" => (RECORD_B, Current),
+            "large@3" => {
+                return Some(CitationTarget {
+                    revision: "3".into(),
+                    text: format!("{RECORD_B}{}", "x".repeat(2048)),
+                    state: Current,
+                });
+            }
             "project:demo/old@3" => (RECORD_B, Changed),
             "project:demo/old@4" => ("# First\n\n# Moved\n\nStore the receipt.\n", Current),
             "former@2" => (
@@ -200,7 +207,7 @@ fn akb_pins_match_whole_tokens_and_decimal_digests_are_opaque() {
     let citation = rule(&address);
     let checked = check_citations(&citation, &resolver).next().unwrap();
     assert_eq!(checked.address, address);
-    assert_eq!(checked.status, CitationStatus::Current);
+    assert_eq!(checked.status, CitationStatus::DigestMismatch);
     assert_eq!(resolver.checked.get(), 1);
     assert_eq!(resolver.ordinary.get(), 0);
 }
@@ -213,7 +220,7 @@ fn malformed_or_unsafe_pins_never_fall_back_to_unpinned_resolution() {
         "key@".to_string(),
         "key@-2".into(),
         "key@+3".into(),
-        "key@1.2".into(),
+        "project:name/key@1.2".into(),
         "key@2x".into(),
         "key@1e3".into(),
         "key@01".into(),
@@ -285,4 +292,115 @@ fn cite_uses_exact_block_bytes_and_reports_source_spans_in_both_units() {
     for range in [0..0, 1..2, 0..usize::MAX] {
         assert_eq!(cite("B@3", "🦀", range), Err(CiteError::InvalidSpan));
     }
+}
+
+#[test]
+fn ordinary_at_links_survive_scan_graph_rewrite_and_render() {
+    for target in ["user@example.com", "@alice", "my doc@3", "pkg@1.2"] {
+        let input = format!("[[{target}]]");
+        let doc = scan(&input);
+        assert_eq!(doc.references.len(), 1, "{target}");
+        let r = &doc.references[0];
+        assert_eq!(
+            (r.kind, r.target, r.revision),
+            (ReferenceKind::Link, target, None)
+        );
+        assert_eq!(graph(&[("doc", &input)]).edges.len(), 1);
+        assert_eq!(
+            rewrite_references(&input, &BTreeMap::from([(target, "new")])).source,
+            "[[new]]"
+        );
+        assert!(
+            render_html(&input, RenderOptions::default())
+                .html
+                .contains("class=\"lmd-ref\"")
+        );
+    }
+}
+
+#[test]
+fn checks_bound_distinct_lookups_and_share_passages_only_within_one_call() {
+    let resolver = Records::default();
+    let link = rule("B@3");
+    let mut input = link.repeat(10);
+    for i in 0..1024 {
+        input.push_str(&link.replace("B@3", &format!("absent{i}@3")));
+    }
+    input.push_str(&link);
+    let results = check_citations(&input, &resolver).collect::<Vec<_>>();
+    assert_eq!(resolver.checked.get(), 1024);
+    assert_eq!(results.len(), 1035);
+    assert_eq!(results[10].status, CitationStatus::Missing);
+    assert_eq!(results[1033].status, CitationStatus::ResolutionLimit);
+    assert!(std::sync::Arc::ptr_eq(
+        results[0].text.as_ref().unwrap(),
+        results[1034].text.as_ref().unwrap()
+    ));
+    resolver.denied.set(true);
+    assert_eq!(
+        check_citations(&link, &resolver).next().unwrap().status,
+        CitationStatus::Missing
+    );
+    assert_eq!(resolver.checked.get(), 1025);
+}
+
+#[test]
+fn checked_links_charge_a_repeated_target_once_per_render() {
+    let resolver = Records::default();
+    let source = rule("large@3").repeat(10);
+    let rendered = render_html(
+        &source,
+        RenderOptions {
+            max_source_bytes: 4096,
+            resolver: Some(&resolver),
+            ..Default::default()
+        },
+    );
+    assert!(
+        rendered.diagnostics.is_empty(),
+        "{:?}",
+        rendered.diagnostics
+    );
+    assert_eq!(resolver.checked.get(), 1);
+    assert_eq!(rendered.html.matches("data-passage=").count(), 10);
+}
+
+#[test]
+fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
+    struct Echo;
+    impl Resolver for Echo {
+        fn resolve(&self, r: &Reference<'_>) -> Resolution {
+            Resolution::Found {
+                text: "wrong body".into(),
+                address: r.address.into(),
+                hash: r.revision.unwrap().into(),
+            }
+        }
+    }
+    let address = format!("ref:id@{}", hash_content(RECORD_B));
+    let checked = rule(&address);
+    let resolver = Records::default();
+    assert_eq!(
+        check_citations(&checked, &resolver).next().unwrap().status,
+        CitationStatus::Current
+    );
+    let input = format!("![[{address}]]");
+    assert_eq!(
+        check_citations(&input, &Echo).next().unwrap().status,
+        CitationStatus::DigestMismatch
+    );
+    let expanded = expand(&input, &Echo, ExpandOptions::default());
+    assert_eq!(expanded.text, input);
+    assert_eq!(expanded.diagnostics[0].code, DiagnosticCode::DigestMismatch);
+    let rendered = render_html(
+        &input,
+        RenderOptions {
+            resolver: Some(&Echo),
+            embed_url_template: Some("/read/{ref}"),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rendered.diagnostics[0].code, DiagnosticCode::DigestMismatch);
+    assert!(!rendered.html.contains("wrong body"));
+    assert!(!rendered.html.contains("hx-get"));
 }
