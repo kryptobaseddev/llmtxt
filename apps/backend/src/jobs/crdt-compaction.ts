@@ -5,9 +5,7 @@
  * more than 100 rows in section_crdt_updates, or has rows older than 7 days,
  * deletes the older updates keeping only the most recent `KEEP_WINDOW` rows.
  *
- * The consolidated state is always in `section_crdt_states.crdt_state`, so
- * deleting update rows never loses data — updates are ephemeral WAL entries
- * used for debugging and incremental diff. The consolidated state survives.
+ * Verify the consolidated snapshot covers each row before pruning it.
  *
  * Metrics:
  *   - Logs the number of rows deleted per run
@@ -19,8 +17,8 @@
  */
 
 import { db, dbDriver } from '../db/index.js';
-import { pgSchema } from '../db/index.js';
-import { eq, and, lt, sql } from 'drizzle-orm';
+import { compactSection } from '../crdt/compaction.js';
+import { sql } from 'drizzle-orm';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -83,18 +81,7 @@ async function runCompaction(): Promise<void> {
       if (keepFromSeq <= 0n) continue;
 
       try {
-        const deleted = await db
-          .delete(pgSchema.sectionCrdtUpdates)
-          .where(
-            and(
-              eq(pgSchema.sectionCrdtUpdates.documentId, documentId),
-              eq(pgSchema.sectionCrdtUpdates.sectionId, sectionId),
-              lt(pgSchema.sectionCrdtUpdates.seq, keepFromSeq),
-            ),
-          );
-
-        // drizzle returns rowCount on postgres delete
-        const rowsDeleted = (deleted as unknown as { rowCount?: number }).rowCount ?? 0;
+        const rowsDeleted = await compactSection(documentId, sectionId, keepFromSeq);
         totalDeleted += rowsDeleted;
 
         if (rowsDeleted > 0) {

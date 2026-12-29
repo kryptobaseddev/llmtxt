@@ -51,13 +51,13 @@ fn test_crdt_convergence_order_independent() {
     // Order A: 0..9
     let mut state_a = crdt_new_doc();
     for u in &updates {
-        state_a = crdt_apply_update(&state_a, u);
+        state_a = crdt_apply_update(&state_a, u).unwrap();
     }
 
     // Order B: 9..0 (reverse)
     let mut state_b = crdt_new_doc();
     for u in updates.iter().rev() {
-        state_b = crdt_apply_update(&state_b, u);
+        state_b = crdt_apply_update(&state_b, u).unwrap();
     }
 
     let text_a = text_of(&state_a);
@@ -85,8 +85,8 @@ fn test_crdt_merge_commutative() {
     let state_a = make_peer_state("Alpha content from peer A");
     let state_b = make_peer_state("Beta content from peer B");
 
-    let merged_ab = crdt_merge_updates(&[&state_a, &state_b]);
-    let merged_ba = crdt_merge_updates(&[&state_b, &state_a]);
+    let merged_ab = crdt_merge_updates(&[&state_a, &state_b]).unwrap();
+    let merged_ba = crdt_merge_updates(&[&state_b, &state_a]).unwrap();
 
     assert!(
         !merged_ab.is_empty(),
@@ -121,12 +121,12 @@ fn test_crdt_merge_associative() {
     let state_c = make_peer_state("Peer C data — section three");
 
     // Path 1: merge([merge([A,B]), C])
-    let merged_ab = crdt_merge_updates(&[&state_a, &state_b]);
-    let path1 = crdt_merge_updates(&[&merged_ab, &state_c]);
+    let merged_ab = crdt_merge_updates(&[&state_a, &state_b]).unwrap();
+    let path1 = crdt_merge_updates(&[&merged_ab, &state_c]).unwrap();
 
     // Path 2: merge([A, merge([B,C])])
-    let merged_bc = crdt_merge_updates(&[&state_b, &state_c]);
-    let path2 = crdt_merge_updates(&[&state_a, &merged_bc]);
+    let merged_bc = crdt_merge_updates(&[&state_b, &state_c]).unwrap();
+    let path2 = crdt_merge_updates(&[&state_a, &merged_bc]).unwrap();
 
     let text1 = text_of(&path1);
     let text2 = text_of(&path2);
@@ -152,7 +152,7 @@ fn test_crdt_merge_idempotent() {
     let state_a = make_peer_state("Idempotent content — apply once or twice");
 
     // Idempotency via merge
-    let merged_aa = crdt_merge_updates(&[&state_a, &state_a]);
+    let merged_aa = crdt_merge_updates(&[&state_a, &state_a]).unwrap();
 
     let text_once = text_of(&state_a);
     let text_twice = text_of(&merged_aa);
@@ -163,8 +163,8 @@ fn test_crdt_merge_idempotent() {
     );
 
     // Idempotency via apply_update (Loro import is idempotent — spec §3.1)
-    let applied_once = crdt_apply_update(&crdt_new_doc(), &state_a);
-    let applied_twice = crdt_apply_update(&applied_once, &state_a);
+    let applied_once = crdt_apply_update(&crdt_new_doc(), &state_a).unwrap();
+    let applied_twice = crdt_apply_update(&applied_once, &state_a).unwrap();
 
     let text_apply_once = text_of(&applied_once);
     let text_apply_twice = text_of(&applied_twice);
@@ -195,7 +195,7 @@ fn test_crdt_state_vector_monotonic() {
     assert!(!prev_vv.is_empty(), "initial VV must be non-empty bytes");
 
     for (i, peer_update) in peers.iter().enumerate() {
-        current_state = crdt_apply_update(&current_state, peer_update);
+        current_state = crdt_apply_update(&current_state, peer_update).unwrap();
         let new_vv = crdt_state_vector(&current_state);
 
         assert!(
@@ -240,7 +240,7 @@ fn test_crdt_sync_roundtrip() {
     let peer_b = make_peer_state("Server data B");
     let peer_c = make_peer_state("Server data C");
 
-    let server_state = crdt_merge_updates(&[&peer_a, &peer_b, &peer_c]);
+    let server_state = crdt_merge_updates(&[&peer_a, &peer_b, &peer_c]).unwrap();
 
     // Fresh client starts with an empty doc
     let client_snapshot = crdt_new_doc();
@@ -251,7 +251,7 @@ fn test_crdt_sync_roundtrip() {
     assert!(!diff.is_empty(), "diff for fresh client must be non-empty");
 
     // Client applies the diff
-    let client_state = crdt_apply_update(&[], &diff);
+    let client_state = crdt_apply_update(&[], &diff).unwrap();
     let client_text = text_of(&client_state);
     let server_text = text_of(&server_state);
 
@@ -261,12 +261,12 @@ fn test_crdt_sync_roundtrip() {
     );
 
     // Partial sync: client already has peer_a, needs B and C
-    let partial_client = crdt_apply_update(&[], &peer_a);
+    let partial_client = crdt_apply_update(&[], &peer_a).unwrap();
     let partial_vv = crdt_state_vector(&partial_client);
     let partial_diff = crdt_diff_update(&server_state, &partial_vv);
 
     // After applying partial diff, must converge to full server state
-    let converged = crdt_apply_update(&partial_client, &partial_diff);
+    let converged = crdt_apply_update(&partial_client, &partial_diff).unwrap();
     let converged_text = text_of(&converged);
 
     assert_eq!(

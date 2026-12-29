@@ -393,25 +393,22 @@ describe('LocalBackend.applyChanges — crdt_state Loro merge (DR-P2-04)', () =>
       assert.ok(stateBefore !== null, 'Has crdt_state before corrupt apply');
       const localBlob = Buffer.from(stateBefore!.snapshotBase64, 'base64');
 
-      // Build a changeset that has an invalid (garbage) crdt_state blob.
-      // We craft a minimal binary changeset with a crdt_state column value
-      // that will cause the Loro merge to fail.
-      //
-      // The changeset format is our own binary encoding.
-      // For this test we apply an empty changeset (0 rows) to verify no crash.
-      // The real "invalid blob causes fallback" path is tested via unit approach:
-      // the applyChanges code logs a warning and keeps local blob on Loro error.
-      const emptyChangeset = new Uint8Array(4); // 4 bytes = row count 0
-      const newVersion = await backend.applyChanges(emptyChangeset);
+      assert.equal(typeof await backend.applyChanges(new Uint8Array(4)), 'bigint');
 
-      // Must not crash and must return a valid bigint version.
-      assert.ok(typeof newVersion === 'bigint', 'Returns bigint on empty changeset');
+      // Keep the cr-sqlite key and framing intact, corrupt only the Loro payload.
+      const changeset = Buffer.from(await backend.getChangesSince(0n));
+      const column = changeset.indexOf('crdt_state\x04');
+      assert.ok(column >= 0, 'changeset must include the crdt_state blob column');
+      const offset = changeset.indexOf(localBlob, column);
+      assert.ok(offset >= 0, 'changeset must include the saved snapshot');
+      changeset[offset] = 0;
+      await assert.rejects(backend.applyChanges(changeset));
 
       // Local crdt_state must be unchanged.
       const stateAfter = await backend.getCrdtState(docId, 'body');
-      assert.ok(stateAfter !== null, 'crdt_state still exists after empty apply');
+      assert.ok(stateAfter !== null, 'crdt_state still exists after rejected changeset');
       const localBlobAfter = Buffer.from(stateAfter!.snapshotBase64, 'base64');
-      assert.ok(localBlobAfter.equals(localBlob), 'Local crdt_state unchanged after empty apply');
+      assert.ok(localBlobAfter.equals(localBlob), 'Local crdt_state unchanged after rejected changeset');
     } finally {
       await cleanupBackend(backend, dir);
     }

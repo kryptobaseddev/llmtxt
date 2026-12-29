@@ -33,14 +33,14 @@ use wasm_bindgen::prelude::*;
 /// Create a new [`LoroDoc`] with a `"content"` LoroText root.
 ///
 /// If `state` is non-empty it is imported into the doc. Returns `None` when
-/// `state` is non-empty but cannot be decoded (corrupt bytes).
+/// `state` cannot be decoded or depends on missing operations.
 #[cfg(feature = "crdt")]
 fn load_doc(state: &[u8]) -> Option<LoroDoc> {
     let doc = LoroDoc::new();
     // Eagerly create the "content" text container so it is always present.
     let _ = doc.get_text("content");
-    if !state.is_empty() {
-        doc.import(state).ok()?;
+    if !state.is_empty() && doc.import(state).ok()?.pending.is_some() {
+        return None;
     }
     Some(doc)
 }
@@ -109,43 +109,54 @@ pub fn crdt_encode_state_as_update(state: &[u8]) -> Vec<u8> {
 /// * `state`  — current state bytes (may be empty for a new section).
 /// * `update` — incoming Loro update or snapshot bytes from a client.
 ///
-/// # Returns
-/// New snapshot bytes suitable for persisting, or empty vec on decode error.
+/// # Errors
+/// Returns an error for invalid input, missing dependencies or a failed export.
 #[cfg(feature = "crdt")]
 #[cfg_attr(feature = "wasm", wasm_bindgen)]
-pub fn crdt_apply_update(state: &[u8], update: &[u8]) -> Vec<u8> {
-    let doc = match load_doc(state) {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
-    if !update.is_empty() && doc.import(update).is_err() {
-        return Vec::new();
+pub fn crdt_apply_update(state: &[u8], update: &[u8]) -> Result<Vec<u8>, String> {
+    let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
+    if state.is_empty() && update.is_empty() {
+        return doc.export(ExportMode::Snapshot).map_err(|e| e.to_string());
     }
-    export_snapshot(&doc)
+    merge_into(doc, &[update])
 }
 
 // ── 4. crdt_merge_updates ────────────────────────────────────────────────────
 
-/// Merge multiple Loro update/snapshot blobs into a single consolidated snapshot.
+/// Merge a self-contained batch into a consolidated snapshot. For incremental
+/// updates, include their base snapshot as the first element of the batch.
 ///
-/// Used by the compaction job: given many raw update blobs from
-/// `section_crdt_updates`, fold them into one blob for `section_crdt_states`.
-///
-/// Convergence is guaranteed by Loro CRDT invariants — the result is the same
-/// regardless of input order (commutativity property).
-///
-/// # Returns
-/// A single Loro snapshot encoding the merged state, or empty vec on error.
+/// # Errors
+/// Rejects malformed blobs and batches that leave any operation pending.
 #[cfg(feature = "crdt")]
-pub fn crdt_merge_updates(updates: &[&[u8]]) -> Vec<u8> {
+pub fn crdt_merge_updates(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     let doc = LoroDoc::new();
     let _ = doc.get_text("content");
+    merge_into(doc, updates)
+}
+
+#[cfg(feature = "crdt")]
+fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let mut required = doc.oplog_vv();
     for &update in updates {
-        if !update.is_empty() && doc.import(update).is_err() {
-            return Vec::new();
+        let status = doc.import(update).map_err(|e| e.to_string())?;
+        // Later frames can satisfy earlier dependencies. Check all ranges at the end.
+        for range in std::iter::once(status.success).chain(status.pending) {
+            required.extend_to_include_vv(range.iter().map(|(peer, (_, end))| (peer, end)));
         }
     }
-    export_snapshot(&doc)
+
+    // A snapshot can have a valid header and still omit pending operations.
+    let snapshot = doc
+        .export(ExportMode::Snapshot)
+        .map_err(|e| e.to_string())?;
+    let exported = LoroDoc::decode_import_blob_meta(&snapshot, true)
+        .map_err(|e| e.to_string())?
+        .partial_end_vv;
+    if (!updates.is_empty() && exported.is_empty()) || !exported.includes_vv(&required) {
+        return Err("Incomplete Loro merge: missing base or pending updates".into());
+    }
+    Ok(snapshot)
 }
 
 /// WASM-exported variant of [`crdt_merge_updates`].
@@ -157,25 +168,21 @@ pub fn crdt_merge_updates(updates: &[&[u8]]) -> Vec<u8> {
 /// wasm-bindgen-compatible.
 #[cfg(feature = "crdt")]
 #[cfg_attr(feature = "wasm", wasm_bindgen)]
-pub fn crdt_merge_updates_wasm(packed: &[u8]) -> Vec<u8> {
-    let mut updates: Vec<Vec<u8>> = Vec::new();
-    let mut offset = 0usize;
-    while offset + 4 <= packed.len() {
-        let len = u32::from_le_bytes([
-            packed[offset],
-            packed[offset + 1],
-            packed[offset + 2],
-            packed[offset + 3],
-        ]) as usize;
-        offset += 4;
-        if offset + len > packed.len() {
-            break;
+pub fn crdt_merge_updates_wasm(mut packed: &[u8]) -> Result<Vec<u8>, String> {
+    let mut updates = Vec::new();
+    while !packed.is_empty() {
+        let (prefix, rest) = packed
+            .split_first_chunk::<4>()
+            .ok_or("Truncated Loro update length")?;
+        let len = u32::from_le_bytes(*prefix) as usize;
+        let (update, rest) = rest.split_at_checked(len).ok_or("Truncated Loro update")?;
+        if update.is_empty() {
+            return Err("Empty Loro update".into());
         }
-        updates.push(packed[offset..offset + len].to_vec());
-        offset += len;
+        updates.push(update);
+        packed = rest;
     }
-    let refs: Vec<&[u8]> = updates.iter().map(|v| v.as_slice()).collect();
-    crdt_merge_updates(&refs)
+    crdt_merge_updates(&updates)
 }
 
 // ── 5. crdt_state_vector ─────────────────────────────────────────────────────
@@ -278,7 +285,7 @@ mod tests {
             !update.is_empty(),
             "encode_state_as_update should produce bytes"
         );
-        let result_state = crdt_apply_update(&[], &update);
+        let result_state = crdt_apply_update(&[], &update).unwrap();
         let text = crdt_get_text(&result_state).expect("should decode text");
         assert_eq!(text, "hello world");
     }
@@ -287,7 +294,7 @@ mod tests {
     fn test_crdt_apply_update_sequential() {
         let state_a = make_state_with_text("hello");
         let update = crdt_encode_state_as_update(&state_a);
-        let state2 = crdt_apply_update(&[], &update);
+        let state2 = crdt_apply_update(&[], &update).unwrap();
         let text = crdt_get_text(&state2).expect("decode text");
         assert_eq!(text, "hello");
     }
@@ -305,8 +312,8 @@ mod tests {
         doc_b.commit();
         let state_b = export_snapshot(&doc_b);
 
-        let merged_ab = crdt_merge_updates(&[&state_a, &state_b]);
-        let merged_ba = crdt_merge_updates(&[&state_b, &state_a]);
+        let merged_ab = crdt_merge_updates(&[&state_a, &state_b]).unwrap();
+        let merged_ba = crdt_merge_updates(&[&state_b, &state_a]).unwrap();
 
         assert!(!merged_ab.is_empty(), "merged_ab should not be empty");
         assert!(!merged_ba.is_empty(), "merged_ba should not be empty");
@@ -347,7 +354,7 @@ mod tests {
             "diff against empty sv should be non-empty"
         );
 
-        let result = crdt_apply_update(&[], &diff);
+        let result = crdt_apply_update(&[], &diff).unwrap();
         let text = crdt_get_text(&result).expect("should decode text");
         assert_eq!(text, "full content");
     }
@@ -369,12 +376,49 @@ mod tests {
             "diff should be non-empty for fresh client"
         );
 
-        let client_state = crdt_apply_update(&[], &diff);
+        let client_state = crdt_apply_update(&[], &diff).unwrap();
         let text = crdt_get_text(&client_state).expect("should decode text");
         assert_eq!(
             text, "server content",
             "client should converge to server state"
         );
+    }
+
+    #[test]
+    fn concurrent_deltas_need_their_shared_base() {
+        let content = "x".repeat(32 * 1024);
+        let base = make_state_with_text(&content);
+        let edit = |pos, value: &str| {
+            let fork = load_doc(&base).unwrap();
+            let before = fork.oplog_vv();
+            fork.get_text("content").insert(pos, value).unwrap();
+            fork.export(ExportMode::updates(&before)).unwrap()
+        };
+        let a = edit(0, "first ");
+        let b = edit(content.len(), " last");
+
+        // Issue #17: import succeeds without integrating either operation.
+        let empty = LoroDoc::new();
+        assert!(empty.import(&a).unwrap().pending.is_some());
+        assert!(empty.import(&b).unwrap().pending.is_some());
+        assert!(empty.oplog_vv().is_empty());
+        assert!(crdt_merge_updates(&[&a, &b]).is_err());
+        assert!(crdt_apply_update(&[], &a).is_err());
+        assert!(crdt_apply_update(&a, &b).is_err());
+
+        let after_a = crdt_apply_update(&base, &a).unwrap();
+        let sequential = crdt_apply_update(&after_a, &b).unwrap();
+        let expected = load_doc(&sequential).unwrap().oplog_vv();
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let merged = crdt_merge_updates(&[&base, first, second]).unwrap();
+            assert_eq!(
+                crdt_get_text(&merged).unwrap(),
+                format!("first {content} last")
+            );
+            assert_eq!(load_doc(&merged).unwrap().oplog_vv(), expected);
+        }
+
+        assert!(crdt_merge_updates(&[&make_state_with_text("unrelated"), &a]).is_err());
     }
 
     #[test]
@@ -390,19 +434,23 @@ mod tests {
         packed.extend_from_slice(&len2.to_le_bytes());
         packed.extend_from_slice(&update2);
 
-        let merged = crdt_merge_updates_wasm(&packed);
+        let merged = crdt_merge_updates_wasm(&packed).unwrap();
         assert!(!merged.is_empty(), "WASM packed merge should produce bytes");
 
         let text = crdt_get_text(&merged).expect("should decode text");
         assert!(
-            text.contains("part1") || text.contains("part2"),
+            text.contains("part1") && text.contains("part2"),
             "merged text should contain content: got '{text}'"
         );
+        assert!(crdt_merge_updates_wasm(&packed[..packed.len() - 1]).is_err());
+        packed.push(1);
+        assert!(crdt_merge_updates_wasm(&packed).is_err());
+        assert!(crdt_merge_updates_wasm(&u32::MAX.to_le_bytes()).is_err());
     }
 
     #[test]
     fn test_crdt_apply_empty_both() {
-        let result = crdt_apply_update(&[], &[]);
+        let result = crdt_apply_update(&[], &[]).unwrap();
         let sv = crdt_state_vector(&result);
         assert!(!sv.is_empty());
     }
@@ -425,13 +473,13 @@ mod tests {
         let u2 = export_snapshot(&doc2);
 
         // Path A: apply merged
-        let merged = crdt_merge_updates(&[&u1, &u2]);
-        let state_a = crdt_apply_update(&init, &merged);
+        let merged = crdt_merge_updates(&[&u1, &u2]).unwrap();
+        let state_a = crdt_apply_update(&init, &merged).unwrap();
         let text_a = crdt_get_text(&state_a).expect("path A decode");
 
         // Path B: apply sequentially
-        let state_b1 = crdt_apply_update(&init, &u1);
-        let state_b2 = crdt_apply_update(&state_b1, &u2);
+        let state_b1 = crdt_apply_update(&init, &u1).unwrap();
+        let state_b2 = crdt_apply_update(&state_b1, &u2).unwrap();
         let text_b = crdt_get_text(&state_b2).expect("path B decode");
 
         assert_eq!(
@@ -450,8 +498,8 @@ mod tests {
         doc.commit();
         let update = export_snapshot(&doc);
 
-        let state_once = crdt_apply_update(&[], &update);
-        let state_twice = crdt_apply_update(&state_once, &update);
+        let state_once = crdt_apply_update(&[], &update).unwrap();
+        let state_twice = crdt_apply_update(&state_once, &update).unwrap();
 
         let text_once = crdt_get_text(&state_once).expect("once decode");
         let text_twice = crdt_get_text(&state_twice).expect("twice decode");
@@ -475,7 +523,7 @@ mod tests {
         doc_b.commit();
         let update_b = export_snapshot(&doc_b);
 
-        let merged = crdt_merge_updates(&[&update_a, &update_b]);
+        let merged = crdt_merge_updates(&[&update_a, &update_b]).unwrap();
         let text = crdt_get_text(&merged).expect("should decode merged text");
 
         assert!(

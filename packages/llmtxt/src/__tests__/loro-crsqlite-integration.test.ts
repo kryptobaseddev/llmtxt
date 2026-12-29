@@ -200,22 +200,8 @@ describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
       const expectedText = crdt_get_text(expectedMerge);
       const mergedText = crdt_get_text(bBlobAfter);
 
-      // Loro text must contain both agents' contributions.
-      assert.ok(
-        expectedText.includes(TEXT_A) || expectedText.includes(TEXT_B),
-        `Expected Loro merged text to contain at least one agent's contribution; got: "${expectedText}"`
-      );
-
-      // If the backend performed Loro merge (as required), the merged text must
-      // also contain contributions from both agents.
-      if (mergedText.length > 0) {
-        const hasA = mergedText.includes(TEXT_A) || mergedText.includes('Agent A');
-        const hasB = mergedText.includes(TEXT_B) || mergedText.includes('Agent B');
-        assert.ok(
-          hasA || hasB,
-          `DR-P2-04: merged crdt_state text must contain at least one agent's text; got: "${mergedText}"`
-        );
-      }
+      assert.ok(expectedText.includes(TEXT_A) && expectedText.includes(TEXT_B));
+      assert.equal(mergedText, expectedText, 'Both contributions must survive sync');
 
       console.log(
         `[DR-P2-04] aBlobAfter=${aBlobAfter.length}B bBlobAfter=${bBlobAfter.length}B ` +
@@ -277,15 +263,7 @@ describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
     const loroMergeResult = crdt_merge_updates([blobA, blobB]);
     const loroText = crdt_get_text(loroMergeResult);
 
-    // Loro merge MUST contain at least one agent's contribution.
-    // (Both agents' contributions is the ideal; at minimum one must survive.)
-    const loroHasA = loroText.includes(TEXT_A) || loroText.includes('Alpha');
-    const loroHasB = loroText.includes(TEXT_B) || loroText.includes('Beta');
-
-    assert.ok(
-      loroHasA || loroHasB,
-      `Loro merge must preserve at least one agent's text (got: "${loroText}")`
-    );
+    assert.ok(loroText.includes(TEXT_A) && loroText.includes(TEXT_B));
 
     // The critical DR-P2-04 constraint: Loro merge result MUST differ from LWW result.
     // LWW silently loses data; Loro preserves it.

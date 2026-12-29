@@ -25,9 +25,9 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo clippy -- -D warnings
 
-      - name: Run tests
+      - name: Run tests including Loro CRDT regressions
         working-directory: crates/llmtxt-core
-        run: cargo test
+        run: cargo test --features crdt
 
   typescript:
     name: TypeScript (build + typecheck)
@@ -75,6 +75,12 @@ jobs:
       - name: Typecheck
         working-directory: packages/llmtxt
         run: pnpm run typecheck
+
+      - name: CRDT compaction against rebuilt WASM (SQLite and PostgreSQL)
+        working-directory: apps/backend
+        run: |
+          node --import tsx/esm --test src/__tests__/crdt-compaction.test.ts
+          CRDT_PG_TEST_URL="$DATABASE_URL_PG" node --import tsx/esm --test src/__tests__/crdt-compaction.test.ts
 
       - name: SDK contract tests (LocalBackend + PostgresBackend)
         # DATABASE_URL_PG is set above via job-level env so both backends run.
