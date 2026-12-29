@@ -2,6 +2,35 @@ import { core } from './runtime.js';
 
 // ── Knowledge Graph ──────────────────────────────────────────────
 
+/**
+ * Extract @mentions from message content. Returns unique names (excluding @all).
+ *
+ * Delegates to crates/llmtxt-core::graph::extract_mentions_wasm.
+ *
+ * @returns JSON array string of mention strings.
+ */
+export function extractMentions(content: string): string[] {
+  return JSON.parse(core().extract_mentions_wasm(content)) as string[];
+}
+
+/**
+ * Extract #tags from message content. Returns unique tag names.
+ *
+ * Delegates to crates/llmtxt-core::graph::extract_tags_wasm.
+ */
+export function extractTags(content: string): string[] {
+  return JSON.parse(core().extract_tags_wasm(content)) as string[];
+}
+
+/**
+ * Extract /directives from message content. Returns unique directive keywords.
+ *
+ * Delegates to crates/llmtxt-core::graph::extract_directives_wasm.
+ */
+export function extractDirectives(content: string): string[] {
+  return JSON.parse(core().extract_directives_wasm(content)) as string[];
+}
+
 /** A node in the knowledge graph. */
 export interface GraphNode {
   id: string;

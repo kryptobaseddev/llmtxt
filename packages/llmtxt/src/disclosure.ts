@@ -92,9 +92,7 @@ export interface LineRangeResult {
 
 // ── WASM-backed implementations ─────────────────────────────────
 //
-// All logic is in crates/llmtxt-core::disclosure. The wasm.ts module
-// re-exports these with TypeScript-friendly signatures. This file re-exports
-// them under the original names to preserve backward compatibility.
+// Load the core only when a disclosure function is called.
 
 export {
   detectDocumentFormat,
@@ -103,4 +101,4 @@ export {
   searchContent,
   queryJsonPath,
   getSection,
-} from './wasm.js';
+} from './content-tools.js';

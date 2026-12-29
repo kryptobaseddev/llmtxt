@@ -91,5 +91,5 @@ export interface LineRangeResult {
     /** Number of tokens saved by extracting only this range. */
     tokensSaved: number;
 }
-export { detectDocumentFormat, generateOverview, getLineRange, searchContent, queryJsonPath, getSection, } from './wasm.js';
+export { detectDocumentFormat, generateOverview, getLineRange, searchContent, queryJsonPath, getSection, } from './content-tools.js';
 //# sourceMappingURL=disclosure.d.ts.map

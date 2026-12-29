@@ -3,7 +3,7 @@
  *
  * All graph-building primitives are now backed by crates/llmtxt-core via WASM
  * (SSoT enforcement, T111/T122). This file re-exports the WASM-backed
- * implementations from wasm.ts to preserve the public API surface.
+ * implementations from content-tools.ts to preserve the public API surface.
  *
  * @module graph
  */
@@ -14,7 +14,7 @@ export type {
   GraphStats,
   KnowledgeGraph,
   MessageInput,
-} from './wasm.js';
+} from './content-tools.js';
 
 export {
   buildGraph,
@@ -23,4 +23,4 @@ export {
   extractTags,
   topAgents,
   topTopics,
-} from './wasm.js';
+} from './content-tools.js';

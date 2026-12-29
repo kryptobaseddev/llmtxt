@@ -36,6 +36,7 @@ if (mode === 'time') {
   const crdt = files.some(file => /\/dist\/crdt(?:-primitives)?\.js$/.test(file));
   const forbidden = ['zod', 'loro-crdt', 'yjs', 'onnxruntime-node', 'postgres'];
   if (name !== 'llmtxt/local') forbidden.push('drizzle-orm');
+  if (['llmtxt/disclosure', 'llmtxt/graph'].includes(name)) forbidden.push('@noble/hashes');
   assert(!core && !builtins.includes('node:sqlite'), name + ' eagerly loaded the core or SQLite');
   assert(!crdt || ['llmtxt/crdt', 'llmtxt/crdt-primitives'].includes(name), name + ' loaded the CRDT entry');
   for (const pkg of forbidden) assert(!deps.has(pkg), name + ' loaded ' + pkg);
@@ -56,6 +57,11 @@ if (mode === 'time') {
     const identity = await api.identityFromSeed(new Uint8Array(32));
     const message = new Uint8Array([1, 2, 3]);
     assert(await identity.verify(message, await identity.sign(message)));
+  }
+  if (['llmtxt/identity', 'llmtxt/hash', 'llmtxt/similarity'].includes(name)) {
+    for (const url of urls) {
+      assert.doesNotMatch(url, /\/(?:wasm|loro-crdt|yjs|crdt(?:-primitives)?)(?:\/|\.js$)|\.wasm$/);
+    }
   }
   // The original synchronous schema API still works on first access.
   if (name === 'llmtxt') {
