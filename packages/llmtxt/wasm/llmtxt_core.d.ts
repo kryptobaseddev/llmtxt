@@ -379,13 +379,19 @@ export function decode_base62(s: string): bigint;
  * - `0xFD 0x2F 0xB5 0x28` → zstd (RFC 8478)
  * - `0x78 __` (zlib CMF byte) → zlib/deflate (RFC 1950, legacy)
  *
- * This guarantees backward compatibility: all rows written before the zstd
- * migration continue to decode correctly without a schema change.
- *
  * # Errors
  * Returns an error string if decompression or UTF-8 conversion fails.
  */
 export function decompress(data: Uint8Array): string;
+
+/**
+ * Decompress bytes to UTF-8, rejecting output larger than `max_len`.
+ *
+ * # Errors
+ * Returns an error if the output exceeds `max_len`, decompression fails, or
+ * the output is not UTF-8.
+ */
+export function decompress_bounded(data: Uint8Array, max_len: number): string;
 
 /**
  * WASM-exposed default max content bytes.
@@ -986,3 +992,10 @@ export function zstd_compress_bytes(data: Uint8Array): Uint8Array;
  * Accepts a `Uint8Array` from JavaScript.
  */
 export function zstd_decompress_bytes(data: Uint8Array): Uint8Array;
+
+/**
+ * WASM binding: decompress zstd bytes with a maximum output size.
+ *
+ * Accepts a `Uint8Array` from JavaScript and rejects output above `max_len`.
+ */
+export function zstd_decompress_bytes_bounded(data: Uint8Array, max_len: number): Uint8Array;
