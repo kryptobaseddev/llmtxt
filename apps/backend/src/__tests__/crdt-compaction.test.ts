@@ -41,6 +41,8 @@ before(async () => {
       created_at ${pg ? 'timestamptz DEFAULT now()' : 'integer'}
     )`,
   ];
+  statements.push(`INSERT INTO section_crdt_updates(id,document_id,section_id,update_blob,seq,client_id,created_at)
+     VALUES ('00000000-0000-0000-0000-000000000001','doc','legacy',${pg ? "decode('616263','hex')" : "X'616263'"},1,'legacy',${pg ? 'now()' : '0'})`);
   const migration = new URL(`../db/migrations${pg ? '-pg' : ''}/20261228000000_crdt_pending/migration.sql`, import.meta.url);
   statements.push(...readFileSync(migration, 'utf8').split('--> statement-breakpoint'));
   for (const statement of statements) {
@@ -55,6 +57,17 @@ after(async () => {
     await db.$client.end();
   } else {
     sqlite.close();
+  }
+});
+
+it('migrates a populated table without rewriting bytes and leaves a valid partial index', async () => {
+  const [legacy] = await db.select().from(updates).where(eq(updates.sectionId, 'legacy'));
+  assert.equal(legacy.pendingHash, '');
+  assert.equal(Buffer.from(legacy.updateBlob).toString(), 'abc');
+  if (pg) {
+    const [index] = await db.execute(sql`SELECT indisvalid, indpred IS NOT NULL AS partial FROM pg_index
+      WHERE indexrelid = 'section_crdt_updates_pending_idx'::regclass`);
+    assert.ok(index.indisvalid && index.partial);
   }
 });
 

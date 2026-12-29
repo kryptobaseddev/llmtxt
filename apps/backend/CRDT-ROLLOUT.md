@@ -20,3 +20,19 @@ rows. Keep the trigger and column in place across versions.
    engine cannot replay retained history safely. Keep collaboration read-only
    until a verified repair build restores it. Compare row IDs and bytes with
    the backup, then replay pending history with the fixed engine.
+
+## Migration on populated PostgreSQL tables
+
+Use PostgreSQL 11 or newer. The constant empty-string default marks existing
+updates unverified without rewriting their blobs. Treat older rows as an
+uncapped backlog. The deploy runner uses one connection and separate autocommit
+statements. Do not wrap this migration in a transaction. A five-second lock
+timeout bounds lock acquisition for the column, trigger and index. The column
+still needs a brief exclusive lock. The partial index initially covers every
+old row and builds concurrently with ordinary writes. Check free disk space,
+long transactions and the lock queue before starting.
+
+If the build is interrupted, startup fails. Inspect `pg_index.indisvalid`
+and `indisready`. Drop an invalid index with
+`DROP INDEX CONCURRENTLY section_crdt_updates_pending_idx` outside a
+transaction, then retry the migration. Keep the guard trigger installed.
