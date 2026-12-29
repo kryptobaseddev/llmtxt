@@ -1,7 +1,9 @@
 use super::address::fragment_span;
+use super::reference::references;
+use super::scan::{reader, structure};
 use super::{
     AkbPin, CitationStatus, CitationTarget, Diagnostic, DiagnosticCode, DigestTarget, LmdDoc,
-    Reference, ReferenceKind, RevisionState, scan,
+    Reference, ReferenceKind, RevisionState, Span, scan,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -157,13 +159,27 @@ struct Inclusion {
     embed: Option<Embed>,
 }
 
-struct Embed {
-    text: String,
-    index: usize,
-    plan: Plan,
+pub(super) struct Embed {
+    pub text: String,
+    card: Option<Span>,
+    pub index: usize,
+    pub plan: Plan,
 }
 
 impl Occurrence {
+    // Reborrow exactly one original token, never its new neighbours.
+    fn reference<'a>(&self, source: &'a str) -> Reference<'a> {
+        let mut refs = Vec::new();
+        references(
+            source,
+            self.span.clone(),
+            self.span.start,
+            self.line,
+            &mut refs,
+        );
+        refs.pop().expect("planned reference in immutable source")
+    }
+
     fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
         let item = self.result.as_deref().map_err(|code| *code)?;
         if revoked.contains(&item.source.address) {
@@ -200,6 +216,24 @@ impl Plan {
         })
     }
 
+    // Only original, authorized occurrences can supply navigation in a reader view.
+    pub(super) fn project<'a>(
+        &self,
+        original: &'a str,
+        clean: &'a str,
+        revoked: &HashSet<String>,
+    ) -> LmdDoc<'a> {
+        let mut doc = structure(clean);
+        for (item, span) in self.0.iter().zip(self.reader_spans(revoked)) {
+            if let Some(span) = span {
+                let mut r = item.reference(original);
+                r.span = span;
+                doc.references.push(r);
+            }
+        }
+        doc
+    }
+
     fn write(
         &self,
         text: &str,
@@ -213,11 +247,24 @@ impl Plan {
             match item.visible(revoked) {
                 Ok(inclusion) => {
                     if let Some(embed) = &inclusion.embed {
-                        if used.insert(inclusion.source.clone()) {
+                        // A raw source hash would fingerprint redacted bytes.
+                        if embed
+                            .plan
+                            .0
+                            .iter()
+                            .all(|item| item.visible(revoked).is_ok())
+                            && used.insert(inclusion.source.clone())
+                        {
                             out.sources.push(inclusion.source.clone());
                         }
                         let start = out.diagnostics.len();
-                        embed.plan.write(&embed.text, revoked, used, out);
+                        if let Some(card) =
+                            embed.card(&inclusion.source.address, revoked, &mut out.diagnostics)
+                        {
+                            out.text.push_str(&card);
+                        } else {
+                            embed.plan.write(&embed.text, revoked, used, out);
+                        }
                         for issue in &mut out.diagnostics[start..] {
                             issue
                                 .address
@@ -263,10 +310,8 @@ impl Plan {
                         children.insert(
                             start,
                             Child {
-                                text: &embed.text,
+                                embed,
                                 address: &inclusion.source.address,
-                                index: embed.index,
-                                plan: &embed.plan,
                             },
                         );
                     }
@@ -297,10 +342,34 @@ impl Plan {
 }
 
 pub(super) struct Child<'a> {
-    pub text: &'a str,
+    pub embed: &'a Embed,
     pub address: &'a str,
-    pub index: usize,
-    pub plan: &'a Plan,
+}
+
+impl Embed {
+    // A card is derived from the checked document. Its generated address and
+    // byte count are never themselves parsed as references.
+    pub(super) fn card(
+        &self,
+        address: &str,
+        revoked: &HashSet<String>,
+        issues: &mut Vec<Diagnostic>,
+    ) -> Option<String> {
+        let span = self.card.as_ref()?;
+        let (clean, _) = self
+            .plan
+            .redact(&self.text, revoked, issues, &mut Vec::new());
+        let mut bytes = span.len();
+        for item in &self.plan.0 {
+            if span.contains(&item.span.start)
+                && let Err(code) = item.visible(revoked)
+            {
+                bytes = bytes.saturating_sub(item.span.len()) + code.marker().len();
+            }
+        }
+        let title = structure(&clean).title(&clean, address);
+        Some(format!("{title} ({address}, {bytes} bytes)"))
+    }
 }
 
 impl<'a> Expansion<'a> {
@@ -326,10 +395,10 @@ impl<'a> Expansion<'a> {
     }
 
     pub(super) fn checked(&mut self, source: &str) -> Plan {
-        let refs = scan(source).references;
+        let refs = reader(source).references;
         let mut plan = self.prepare(&refs, true);
         self.start_delivery();
-        self.recheck(&refs, &mut plan);
+        self.recheck(source, &mut plan);
         plan
     }
 
@@ -362,16 +431,7 @@ impl<'a> Expansion<'a> {
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
         let embed = if let Some(view) = view {
-            let text = self.select_view(r, &found, view)?;
-            drop(found.body);
-            let index = self.attempts;
-            self.active.push(found.source.address.as_str().into());
-            let plan = self.prepare(
-                &scan(&text).references,
-                view == View::Full && r.passage.is_none(),
-            );
-            self.active.pop();
-            Some(Embed { text, index, plan })
+            Some(self.select_view(r, &found, view)?)
         } else {
             None
         };
@@ -391,12 +451,13 @@ impl<'a> Expansion<'a> {
 
     // No output is committed until all occurrences, including nested ones,
     // have had their delivery check. A late denial invalidates earlier copies.
-    pub(super) fn recheck(&mut self, refs: &[Reference<'_>], plan: &mut Plan) {
-        for (r, item) in refs.iter().zip(&mut plan.0) {
-            let Ok(inclusion) = &mut item.result else {
+    pub(super) fn recheck(&mut self, source: &str, plan: &mut Plan) {
+        for item in &mut plan.0 {
+            let Ok(inclusion) = &item.result else {
                 continue;
             };
-            let fresh = self.resolve_target(r);
+            let r = item.reference(source);
+            let fresh = self.resolve_target(&r);
             let failure = match fresh {
                 Ok(f)
                     if !self.denied_requests.contains(r.address)
@@ -412,10 +473,10 @@ impl<'a> Expansion<'a> {
             if let Some(code) = failure {
                 self.revoked.insert(inclusion.source.address.clone());
                 item.result = Err(code);
-            } else if let Some(embed) = &mut inclusion.embed
-                && !embed.plan.0.is_empty()
+            } else if let Ok(inclusion) = &mut item.result
+                && let Some(embed) = &mut inclusion.embed
             {
-                self.recheck(&scan(&embed.text).references, &mut embed.plan);
+                self.recheck(&embed.text, &mut embed.plan);
             }
         }
     }
@@ -543,16 +604,28 @@ impl<'a> Expansion<'a> {
         r: &Reference<'_>,
         found: &Lookup,
         view: View,
-    ) -> Result<String, DiagnosticCode> {
+    ) -> Result<Embed, DiagnosticCode> {
         let address = &found.source.address;
         let text = &found.body;
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
-        let replacement = if let Some(passage) = found.text.as_deref() {
-            Cow::Borrowed(passage)
+        let mut card = None;
+        let mut nested = None;
+        let replacement = if let Some(passage) = &r.passage {
+            // The fingerprint authenticates the requested bytes. Project whole
+            // nested tokens so neither end of the excerpt can bypass a check.
+            let mut span = passage.bytes.clone();
+            let mut refs = reader(text).references;
+            refs.retain(|r| r.span.start < span.end && r.span.end > span.start);
+            if let (Some(first), Some(last)) = (refs.first(), refs.last()) {
+                span.start = span.start.min(first.span.start);
+                span.end = span.end.max(last.span.end);
+            }
+            nested = Some((span.start, refs));
+            Cow::Borrowed(&text[span])
         } else {
-            select(text, address, r.fragment, view)?
+            select(text, r.fragment, view, &mut card)?
         };
         let base = self.projected.saturating_sub(r.span.len());
         if replacement.len() > self.remaining || base > self.options.max_bytes - replacement.len() {
@@ -560,15 +633,32 @@ impl<'a> Expansion<'a> {
         }
         self.projected = base + replacement.len();
         self.remaining -= replacement.len();
-        Ok(replacement.into_owned())
+        let index = self.attempts;
+        self.active.push(address.as_str().into());
+        let plan = if let Some((start, refs)) = nested {
+            let mut plan = self.prepare(&refs, false);
+            for item in &mut plan.0 {
+                item.span = item.span.start - start..item.span.end - start;
+            }
+            plan
+        } else {
+            self.prepare(&reader(&replacement).references, view == View::Full)
+        };
+        self.active.pop();
+        Ok(Embed {
+            text: replacement.into_owned(),
+            card,
+            index,
+            plan,
+        })
     }
 }
 
 fn select<'a>(
     text: &'a str,
-    address: &str,
     fragment: Option<&str>,
     view: View,
+    card: &mut Option<Span>,
 ) -> Result<Cow<'a, str>, DiagnosticCode> {
     let fragment = fragment.filter(|s| !s.is_empty());
     if view == View::Full && fragment.is_none() {
@@ -603,8 +693,8 @@ fn select<'a>(
             }
         }
         View::Card => {
-            let title = doc.title(text, address);
-            Cow::Owned(format!("{title} ({address}, {} bytes)", selected.len()))
+            *card = Some(span);
+            Cow::Borrowed(text)
         }
     })
 }

@@ -323,7 +323,8 @@ fn cycles_use_canonical_address_and_only_active_ancestors() {
             .iter()
             .all(|d| d.code == DiagnosticCode::Cycle && d.address.as_deref() == Some("b"))
     );
-    assert_eq!(result.sources.len(), 2);
+    // The hash of b would fingerprint the redacted alias.
+    assert!(matches!(result.sources.as_slice(), [source] if source.address == "a"));
 }
 
 #[test]
@@ -468,7 +469,7 @@ fn mutated_inputs_never_panic_or_lose_bytes() {
             }
             let output = expand(&s, &Docs(&[]), ExpandOptions::default());
             let mut expected = s.clone();
-            for r in doc.references.iter().rev() {
+            for r in super::scan::reader(&s).references.iter().rev() {
                 expected.replace_range(r.span.clone(), "…");
             }
             assert_eq!(output.text, expected);

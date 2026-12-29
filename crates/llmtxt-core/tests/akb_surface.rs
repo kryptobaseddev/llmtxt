@@ -316,6 +316,105 @@ fn changed_parent_drops_children_and_their_diagnostics_before_delivery() {
     }
 }
 
+struct Child<'a>(&'a str);
+
+impl Resolver for Child<'_> {
+    fn resolve(&self, r: &Reference<'_>) -> Resolution {
+        if r.address != "child" {
+            return Resolution::Missing;
+        }
+        Resolution::Found {
+            address: "child".into(),
+            text: self.0.into(),
+            hash: hash_content(self.0),
+        }
+    }
+
+    fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+        Some(CitationTarget {
+            text: self.0.into(),
+            revision: r.revision?.into(),
+            state: RevisionState::Current,
+        })
+    }
+}
+
+#[test]
+fn frontmatter_is_checked_in_metadata_and_embedded_views() {
+    let mut control = None;
+    for token in ["[[secretkey@3]]", "[[longer-secret-key@123|label]]"] {
+        let source = format!(
+            "---\ntitle: About {token}\ndescription: 'See {token}'\nother: {token}\n---\nBody"
+        );
+        let host = Child(&source);
+        let page = render(&source, &host);
+        assert_eq!(page.title.as_deref(), Some("About …"));
+        assert_eq!(page.summary.as_deref(), Some("See …"));
+        assert_eq!(page.html, "<p>Body</p>\n");
+        let text = expand(
+            "![[child]] ![[child|card]] ![[child|summary]]",
+            &host,
+            Default::default(),
+        );
+        assert!(text.text.starts_with(&source.replace(token, "…")));
+        assert!(text.text.contains("About … (child,"));
+        assert!(text.text.ends_with("See …"));
+        let view = serde_json::json!([page, text, render("![[child]]", &host)]);
+        assert!(!view.to_string().contains("secret"));
+        assert_eq!(control.get_or_insert_with(|| view.clone()), &view);
+    }
+}
+
+#[test]
+fn frontmatter_offsets_and_attributes_do_not_reveal_refusals() {
+    let source =
+        "---\nsummary: 'By @secret'\n---\n:::note {title=\"See [[secretkey@3]]\"}\n[[child]]\n:::";
+    let host = Child("ok");
+    let page = render(source, &host);
+    assert_eq!(page.summary.as_deref(), Some("By …"));
+    assert!(page.html.contains("data-attr-title=\"See …\""));
+    assert!(page.html.contains("data-target=\"child\""));
+    let graph = reader_graph(&[("root", source)], &host);
+    let projected = source
+        .replace("@secret", "…")
+        .replace("[[secretkey@3]]", "…");
+    assert_eq!(graph.edges.len(), 1);
+    assert_eq!(&projected[graph.edges[0].span.clone()], "[[child]]");
+}
+
+#[test]
+fn passage_edges_cannot_split_a_nested_reference() {
+    let body = "α [[secretref@3]] β";
+    let start = body.find("retref").unwrap();
+    let end = body.find("@3").unwrap();
+    for (range, expected) in [
+        (start..body.len(), "… β"),
+        (0..end, "α …"),
+        (start..end, "…"),
+        (0..body.len(), "α … β"),
+    ] {
+        let quote = format!("!{}", cite("quote@1", body, range).unwrap());
+        let host = Child(body);
+        let text = expand(&quote, &host, Default::default());
+        assert_eq!(text.text, expected);
+        assert_eq!(render(&quote, &host).html, format!("<p>{expected}</p>\n"));
+    }
+}
+
+#[test]
+fn redaction_cannot_create_unchecked_navigation() {
+    let host = Access(Cell::new(0), 0);
+    let source = "@secretuser#secretchannel #secretgroup@other";
+    let page = render(source, &host);
+    assert_eq!(host.0.get(), 2);
+    assert_eq!(page.html, "<p>…#secretchannel …@other</p>\n");
+    assert_eq!(render("![[child]]", &Child(source)).html, page.html);
+    let open = Access(Cell::new(0), 4);
+    let page = render("@open #tag", &open);
+    assert_eq!(open.0.get(), 4);
+    assert_eq!(page.html.matches("data-target=").count(), 2);
+}
+
 #[test]
 fn delivery_revokes_all_aliases_of_the_same_source() {
     struct Aliases(Cell<usize>);
@@ -366,7 +465,110 @@ fn reader_limits_are_explicit_and_distinct_from_denial() {
         assert!(!output.contains("allowed"));
         assert!(output.contains("incomplete"));
     }
-    let exact = "[[ok]] ".repeat(512);
-    let exact = reader_graph(&[("root", &exact)], &host);
-    assert_eq!(serde_json::json!(exact)["truncated"], false);
+    for count in 511..=513 {
+        let links = "[[ok]] ".repeat(count);
+        let exact = reader_graph(&[("root", &links)], &host);
+        assert_eq!(exact.truncated, count > 512);
+        assert_eq!(exact.edges.len(), count.min(512));
+        let text = expand(&links, &host, Default::default());
+        let page = render(&links, &host);
+        assert_eq!(text.text.matches("[[ok]]").count(), count.min(512));
+        assert_eq!(page.html.matches("data-target=").count(), count.min(512));
+        for limit in [text.incomplete, page.incomplete] {
+            assert_eq!(
+                limit,
+                (count > 512).then_some(DiagnosticCode::ResolutionLimit)
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_map_counts_and_hashes_only_the_redacted_document() {
+    let source =
+        "---\ntitle: About [[secretkey@3]]\n---\n## A [[secretkey@3]]\n@user#inert [[child]]";
+    let projected = "---\ntitle: About …\n---\n## A …\n…#inert [[child]]";
+    let out = reader_map(&[("root", source)], usize::MAX, &Child("ok"));
+    let first = format!(
+        "root\tAbout …\t{} B\t{}\tin=0 out=1",
+        projected.len(),
+        &hash_content(projected)[..8]
+    );
+    assert_eq!(out.text.lines().next(), Some(first.as_str()));
+    assert!(out.text.contains("root#h-a\tA …\t"));
+    assert!(!out.text.contains("secret"));
+    assert!(out.incomplete.is_none());
+    let host = Access(Cell::new(0), 3);
+    let docs = [
+        ("a", "---\ntitle: [[hidden]]\n---"),
+        ("b", "---\ntitle: [[hidden]]\n---"),
+    ];
+    let out = reader_map(&docs, usize::MAX, &host);
+    assert_eq!(host.0.get(), 4);
+    assert_eq!(out.text.matches("\t…\t").count(), 2);
+}
+
+#[test]
+fn passage_boundaries_keep_the_original_reference_context() {
+    let host = Child("prefix #first@second and x@literal");
+    let start = host.0.find("@literal").unwrap();
+    let quote = format!("!{}", cite("quote@1", host.0, start..host.0.len()).unwrap());
+    assert_eq!(render(&quote, &host).html, "<p>@literal</p>\n");
+    let host = Child("text     [[secretref@3]]");
+    let quote = format!("!{}", cite("quote@1", host.0, 5..14).unwrap());
+    let text = expand(&quote, &host, Default::default());
+    assert_eq!(text.text, "    …");
+    assert!(!render(&quote, &host).html.contains("secretref"));
+}
+
+#[test]
+fn granted_metadata_and_nested_links_survive_both_checks() {
+    let source = "---\ntitle: See [[child]]\nsummary: Via [[child]]\n---\nBody";
+    let host = Access(Cell::new(0), usize::MAX);
+    let page = render(source, &host);
+    assert_eq!(page.title.as_deref(), Some("See [[child]]"));
+    assert_eq!(page.summary.as_deref(), Some("Via [[child]]"));
+    assert_eq!(host.0.get(), 4);
+    assert_eq!(expand(source, &host, Default::default()).text, source);
+    let out = reader_map(&[("root", source)], usize::MAX, &host);
+    assert!(out.text.contains("See [[child]]"));
+    assert_eq!(host.0.get(), 12);
+    let body = "Read [[child]] next";
+    let quote = format!("!{}", cite("quote@1", body, 8..10).unwrap());
+    let host = Child(body);
+    assert_eq!(expand(&quote, &host, Default::default()).text, "[[child]]");
+    assert!(render(&quote, &host).html.contains("data-target=\"child\""));
+}
+
+#[test]
+fn alias_revocation_is_order_independent_and_local_to_its_source() {
+    struct Changing(Cell<bool>);
+    impl Resolver for Changing {
+        fn resolve(&self, r: &Reference<'_>) -> Resolution {
+            if r.address == "alias" && self.0.replace(true) {
+                return Resolution::Missing;
+            }
+            let address = if r.address == "other" {
+                "other"
+            } else {
+                "base"
+            };
+            Resolution::Found {
+                address: address.into(),
+                text: address.into(),
+                hash: hash_content(address),
+            }
+        }
+    }
+    for pair in ["![[alias]] ![[base]]", "![[base]] ![[alias]]"] {
+        let source = format!("{pair} ![[other]]");
+        let out = expand(&source, &Changing(Cell::new(false)), Default::default());
+        assert_eq!(out.text, "… … other");
+        assert!(matches!(out.sources.as_slice(), [s] if s.address == "other"));
+        let page = render(&source, &Changing(Cell::new(false)));
+        assert!(page.html.contains("other"));
+        assert_eq!(page.html.matches('…').count(), 2);
+        let graph = reader_graph(&[("root", &source)], &Changing(Cell::new(false)));
+        assert!(matches!(graph.edges.as_slice(), [e] if e.to == "other"));
+    }
 }

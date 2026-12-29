@@ -94,8 +94,11 @@ fn document(
         Some((plan, revoked)) => plan.redact(source, revoked, &mut diagnostics, &mut offsets),
         None => (Cow::Borrowed(source), HashMap::new()),
     };
+    let original = match checked {
+        Some((plan, revoked)) => plan.project(source, &clean, revoked),
+        None => scan(source),
+    };
     let source = clean.as_ref();
-    let original = scan(source);
     let mut result = Rendered {
         html: String::new(),
         toc: Vec::new(),
@@ -349,19 +352,41 @@ fn slots(
             });
         }
     }
+    let mut openings = doc.components.iter().peekable();
     for r in &doc.references {
-        let html = if let (Some(embed), Some(revoked)) = (children.get(&r.span.start), revoked) {
-            let mut child = document(
-                embed.text,
-                options,
-                Some((embed.plan, revoked)),
-                &format!("lmd-e{}-", embed.index),
-            );
-            for d in &mut child.diagnostics {
-                d.address.get_or_insert_with(|| embed.address.into());
+        while openings
+            .next_if(|c| c.opening.end <= r.span.start)
+            .is_some()
+        {}
+        if doc
+            .frontmatter
+            .as_ref()
+            .is_some_and(|s| s.contains(&r.span.start))
+            || openings
+                .peek()
+                .is_some_and(|c| c.opening.contains(&r.span.start))
+        {
+            continue;
+        }
+        let html = if let (Some(child), Some(revoked)) = (children.get(&r.span.start), revoked) {
+            let embed = child.embed;
+            let start = diagnostics.len();
+            let html = if let Some(card) = embed.card(child.address, revoked, diagnostics) {
+                format!("<p>{}</p>\n", escaped(&card))
+            } else {
+                let page = document(
+                    &embed.text,
+                    options,
+                    Some((&embed.plan, revoked)),
+                    &format!("lmd-e{}-", embed.index),
+                );
+                diagnostics.extend(page.diagnostics);
+                page.html
+            };
+            for d in &mut diagnostics[start..] {
+                d.address.get_or_insert_with(|| child.address.into());
             }
-            diagnostics.extend(child.diagnostics);
-            child.html
+            html
         } else {
             reference_html(r, options, diagnostics)
         };

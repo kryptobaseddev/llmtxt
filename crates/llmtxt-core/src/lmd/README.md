@@ -31,6 +31,7 @@ pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
 pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a>
 pub fn reader_graph<'a>(docs: &[(&'a str, &'a str)], resolver: &dyn Resolver) -> LinkGraph<'a>
 pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String
+pub fn reader_map(docs: &[(&str, &str)], token_budget: usize, resolver: &dyn Resolver) -> Expanded
 pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 ```
 
@@ -127,13 +128,13 @@ assert_eq!(page.toc[0].id, "lmd-h-notes");
 assert!(page.html.contains("hx-get=\"https://example.org/fragment?ref=guide\""));
 ```
 
-`Rendered` contains the HTML fragment, diagnostics, the original frontmatter span, title and summary. The title falls back to the first heading and the summary to the description field. **The host must escape `title`, `summary` and every `toc[].title` before placing them in HTML.** They are plain text. With `include_toc`, the separate `toc` vector lists the host document's heading levels, titles and HTML IDs in document order.
+`Rendered` contains the HTML fragment, diagnostics, the frontmatter span, title and summary. Reader spans refer to the redacted text. The title falls back to the first heading and the summary to the description field. **The host must escape `title`, `summary` and every `toc[].title` before placing them in HTML.** They are plain text. With `include_toc`, the separate `toc` vector lists the host document's heading levels, titles and HTML IDs in document order.
 
 The renderer reserves the `lmd-` ID prefix. Only the literal `## ` heading opening a section receives its section ID, so `h-notes` becomes `lmd-h-notes` in HTML. Other headings use their level and slug, such as `lmd-h2-notes` for a Setext heading. Repeated slugs at that level use `~2`, `~3` and so on. A block marker `^intro` becomes `lmd-b-intro` and the footnote `[^app]` becomes `lmd-fn-app`. Repeated block markers get `~2`, `~3` and a `DuplicateBlockId` diagnostic. Local links such as `#^intro` and footnote references point to the first occurrence. Each embedded document has its own ID prefix such as `lmd-e1-` and its own Markdown definitions and fences.
 
 Fenced component attributes live under `data-attr-*`. For example, `:::note {title="Read me"}` produces `data-block="note"` and `data-attr-title="Read me"`. The standalone `CleoQuery` syntax uses `data-q`. Treat these values as untrusted text when upgrading components.
 
-For reader output pass `resolver: Some(&resolver)`. Authorized embeds are inlined. Every refused reference becomes the same `…` marker before Markdown parsing, including in heading titles, IDs and the TOC. Frontmatter stays out of the HTML, including in expanded documents. Without a resolver this is an authoring view that retains the original addresses for host handling. For an unexpanded embed, the optional host template substitutes a percent-encoded address for `{ref}` and enables HTMX loading on reveal.
+For reader output pass `resolver: Some(&resolver)`. Authorized embeds are inlined. Reader checks include frontmatter, component attributes, mentions and tags. Every refused reference becomes the same `…` marker before Markdown parsing, including in heading titles, IDs and the TOC. Only checked occurrences can become navigation. A word boundary created by redaction cannot create a new link. Frontmatter stays out of the HTML, including in expanded documents. Without a resolver this is an authoring view that retains the original addresses for host handling. For an unexpanded embed, the optional host template substitutes a percent-encoded address for `{ref}` and enables HTMX loading on reveal.
 
 The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTTP, HTTPS, mailto, relative paths and fragments. An HTTP(S) `base_url` resolves relative links and images. Unsafe URLs produce an `UnsafeUrl` diagnostic and leave the label or alt text visible. The renderer omits `hx-get` for addresses containing a `.` or `..` path segment, including percent-encoded dots and separators.
 
@@ -174,7 +175,7 @@ Section pins cover the UTF-8 bytes of compact JSON in the exact order `{"id":"a"
 | `Changed` | A newer version exists and the pinned passage still verifies |
 | `Replaced { successor }` | The pinned passage verifies and the host reports its successor |
 
-The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. Nested references in a quote still require authorization. Their embeds are never expanded recursively. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each occurrence verifies its own fingerprint.
+The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. The fingerprint covers the original range. If a boundary splits a nested reference, the reader projection widens to include that whole token and checks it in its original context. Their embeds are never expanded recursively. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each occurrence verifies its own fingerprint.
 
 ## Expansion and corpus access
 
@@ -193,13 +194,13 @@ pub enum Resolution {
 }
 ```
 
-The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. Refuse stale or ambiguous requests at the host boundary. Authorized navigation stays intact in expanded text. Each withheld reference becomes `…` in text and HTML, including on cycles, unknown views and exhausted limits. The authored source never changes.
+The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. Refuse stale or ambiguous requests at the host boundary. Authorized navigation stays intact in expanded text. Each withheld reference becomes `…` in text and HTML, including on cycles and unknown views. A resource limit instead yields `⟨incomplete⟩` and the serialized `incomplete` field names the first limit (for example, `resolutionLimit`). Oversized HTML input has an empty body and `byteLimit`. The authored source never changes.
 
-`expand`, resolver-backed `render_html` and `reader_graph` check each occurrence at load and check successful inclusions again before delivery. Two identical authorized references take four calls. Two refusals take two. A denial or changed binding at delivery suppresses all affected copies and their provenance. An earlier grant never authorizes another occurrence. `Expanded.sources` lists unique delivered embeds. The Rust `diagnostics` fields include reasons, source spans and enclosing addresses for authorized editors only. Both result types omit diagnostics from serialization.
+`expand`, resolver-backed `render_html`, `reader_map` and `reader_graph` check each occurrence at load and check successful inclusions again before delivery. Two identical authorized references take four calls. Two refusals take two. A denial or changed binding at delivery suppresses all affected copies and their provenance across aliases of the same canonical address. An earlier grant never authorizes another occurrence. `Expanded.sources` lists unique delivered embeds. A source with a redacted reference omits its raw provenance to avoid fingerprinting the withheld token. Card byte counts use projected text. The Rust `diagnostics` fields include reasons, source spans and enclosing addresses for authorized editors only. Both result types omit diagnostics from serialization.
 
 `ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. One operation allows 256 embed attempts and 1,024 resolver calls across the document and its children, including misses and reserved delivery checks. Separate byte limits cover selected views and projected Markdown size. Each pass has the configured byte limit for whole targets and another for passages, plus 5 MiB for resolver metadata. A card or fragment charges the entire fetched document.
 
-Supply unique `(address, source)` pairs. Use `reader_graph` with authorized source documents and the reader’s resolver. It omits withheld edges, backlinks and dangling targets. Its offsets count the marker in place of the original token. Raw `graph`, `map` and `read` operate on the unfiltered authoring corpus. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
+Supply unique `(address, source)` pairs. Use `reader_graph` with authorized source documents and the reader’s resolver. It omits withheld edges, backlinks and dangling targets. Its offsets count the marker in place of the original token. Check `truncated` before treating the graph as complete. Use `reader_map` for the same access checks on map entries. Its `text` contains titles, IDs, lengths, hashes and counts derived from the reader projection. Raw `graph`, `map` and `read` operate on the unfiltered authoring corpus. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
 
 T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
 
