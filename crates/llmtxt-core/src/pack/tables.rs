@@ -36,19 +36,14 @@ pub(crate) const OBJECT_PAGE_SIZE: usize = 256;
 /// directly, while native hosts (e.g. `examples/ltxp.rs`) may wrap a `std::fs::File`.
 pub trait PackByteSource: Send + Sync {
     /// Total byte length of the underlying flat pack.
-    fn len(&self) -> u64;
-
-    /// Returns true if the underlying flat pack is empty.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    fn byte_len(&self) -> u64;
 
     /// Fill `buf` with exact bytes starting at `offset`.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PackError>;
 }
 
 impl PackByteSource for Arc<[u8]> {
-    fn len(&self) -> u64 {
+    fn byte_len(&self) -> u64 {
         <[u8]>::len(self) as u64
     }
 
@@ -62,7 +57,7 @@ impl PackByteSource for Arc<[u8]> {
 }
 
 impl PackByteSource for Vec<u8> {
-    fn len(&self) -> u64 {
+    fn byte_len(&self) -> u64 {
         self.len() as u64
     }
 
@@ -286,7 +281,7 @@ pub(crate) fn parse_flat_source(
     codecs: &CodecRegistry,
     limits: &Limits,
 ) -> Result<ParsedFlatPack, PackError> {
-    let total_len = source.len();
+    let total_len = source.byte_len();
     let header_len = (FLAT_HEADER_MAGIC.len() + 4) as u64;
     if total_len < header_len + FLAT_FOOTER_LEN as u64 {
         return Err(PackError::Truncated);

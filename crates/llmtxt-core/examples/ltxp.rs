@@ -43,7 +43,7 @@ impl FileByteSource {
 }
 
 impl PackByteSource for FileByteSource {
-    fn len(&self) -> u64 {
+    fn byte_len(&self) -> u64 {
         self.len
     }
 
