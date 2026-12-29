@@ -1,0 +1,150 @@
+//! Linked Markdown v1. Spans are half-open UTF-8 byte ranges in the original
+//! source. Lines are one-based. Malformed extensions remain ordinary Markdown.
+
+mod address;
+mod corpus;
+mod expand;
+mod scan;
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+pub use corpus::{Edge, LinkGraph, graph, map, read};
+pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
+pub use scan::scan;
+
+pub type Span = Range<usize>;
+
+/// Sections partition the input, including line endings. Other nodes may overlap.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmdDoc<'a> {
+    pub frontmatter: Option<Span>,
+    pub sections: Vec<Section<'a>>,
+    pub headings: Vec<Heading<'a>>,
+    pub references: Vec<Reference<'a>>,
+    pub block_ids: Vec<BlockId<'a>>,
+    pub components: Vec<Component<'a>>,
+    pub first_paragraph: Option<Span>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Section<'a> {
+    pub id: Arc<str>,
+    pub title: &'a str,
+    pub span: Span,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heading<'a> {
+    pub title: &'a str,
+    pub level: u8,
+    pub section_id: Arc<str>,
+    pub span: Span,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceKind {
+    Link,
+    Embed,
+    Relation,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Reference<'a> {
+    pub kind: ReferenceKind,
+    /// Includes any scheme and revision, without fragment or label.
+    pub address: &'a str,
+    pub scheme: Option<&'a str>,
+    pub target: &'a str,
+    pub revision: Option<&'a str>,
+    /// Heading or section id, or a block id including its leading caret.
+    pub fragment: Option<&'a str>,
+    pub label: Option<&'a str>,
+    pub view: Option<&'a str>,
+    pub relation: Option<&'a str>,
+    pub span: Span,
+    pub line: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlockId<'a> {
+    pub id: &'a str,
+    /// The marker, including its caret.
+    pub span: Span,
+    /// The addressed text, without the marker.
+    pub block: Span,
+    pub line: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Component<'a> {
+    pub name: &'a str,
+    pub attributes: BTreeMap<&'a str, String>,
+    /// Index in the document's component list, in opening-fence order.
+    pub parent: Option<usize>,
+    pub span: Span,
+    pub body: Span,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiagnosticCode {
+    Missing,
+    Cycle,
+    DepthLimit,
+    ByteLimit,
+    UnknownView,
+    ZeroWidth,
+    BidiControl,
+    UnexpectedBom,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Diagnostic {
+    pub code: DiagnosticCode,
+    /// Canonical address for diagnostics inside expanded documents.
+    pub address: Option<Arc<str>>,
+    pub span: Span,
+    pub line: usize,
+}
+
+/// Report hidden characters anywhere in the source without rewriting it.
+pub fn lint(source: &str) -> Vec<Diagnostic> {
+    let mut line = 1;
+    let mut diagnostics = Vec::new();
+    for (start, c) in source.char_indices() {
+        let code = match c {
+            '\n' => {
+                line += 1;
+                continue;
+            }
+            '\u{feff}' if start != 0 => DiagnosticCode::UnexpectedBom,
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => DiagnosticCode::BidiControl,
+            '\u{034f}' | '\u{180e}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' => {
+                DiagnosticCode::ZeroWidth
+            }
+            _ => continue,
+        };
+        diagnostics.push(Diagnostic {
+            code,
+            address: None,
+            span: start..start + c.len_utf8(),
+            line,
+        });
+    }
+    diagnostics
+}
+
+#[cfg(test)]
+mod tests;
