@@ -1,6 +1,6 @@
 use super::{
     Step,
-    host::{Host, Request, Store},
+    host::{Grant, Host, Request, Store},
 };
 use llmtxt_core::{hash_content, lmd::*};
 use serde_json::{Value, json};
@@ -34,27 +34,22 @@ struct Recorder<'a> {
 impl Resolver for Recorder<'_> {
     fn resolve(&self, r: &Reference<'_>) -> Resolution {
         self.record(r, "resolve")
+            .map_or(Resolution::Missing, |g| g.resolution())
     }
 
-    fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
-        let Resolution::Found { text, .. } = self.record(r, "resolve_citation") else {
-            return None;
-        };
-        // The scripted host has verified the complete section object, but
-        // the field being delivered is only its text. Do not alter either pin.
-        let AkbPin::Digest(revision) = r.akb_pin()? else {
-            return None;
-        };
-        Some(CitationTarget {
-            text,
-            revision: revision.into(),
+    fn resolve_digest(&self, r: &Reference<'_>) -> Option<DigestTarget> {
+        let grant = self.record(r, "resolve_digest")?;
+        Some(DigestTarget::Section {
+            id: r.target.into(),
+            text: grant.text,
+            title: grant.title,
             state: RevisionState::Current,
         })
     }
 }
 
 impl Recorder<'_> {
-    fn record(&self, r: &Reference<'_>, method: &str) -> Resolution {
+    fn record(&self, r: &Reference<'_>, method: &str) -> Option<Grant> {
         let mut calls = self.calls.borrow_mut();
         let request_number = self.reader.sequence.get() + 1;
         self.reader.sequence.set(request_number);
@@ -75,7 +70,7 @@ impl Recorder<'_> {
         let result = match grant {
             Err(reason) => {
                 event["refused"] = json!(reason);
-                Resolution::Missing
+                None
             }
             Ok(grant) => {
                 *self.loaded.borrow_mut() = Some(grant.text.clone());
@@ -88,10 +83,10 @@ impl Recorder<'_> {
                 if delivery == "allow" {
                     event["versionUid"] = grant.binding["versionUid"].clone();
                     *self.binding.borrow_mut() = Some(grant.binding.clone());
-                    grant.resolution()
+                    Some(grant)
                 } else {
                     event["refused"] = json!("before return");
-                    Resolution::Missing
+                    None
                 }
             }
         };

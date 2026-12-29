@@ -145,6 +145,67 @@ pub struct CitationTarget {
     pub state: RevisionState,
 }
 
+/// The host selects the digest domain from the record type, never by
+/// retrying a failed digest in another domain.
+#[derive(Debug)]
+pub enum DigestTarget {
+    Document(CitationTarget),
+    Section {
+        id: String,
+        text: String,
+        title: Option<String>,
+        state: RevisionState,
+    },
+}
+
+/// AKB section pins hash compact UTF-8 JSON in key order id, text, title.
+/// An absent title is omitted. No trailing newline or text normalization.
+fn section_digest(id: &str, text: &str, title: Option<&str>) -> String {
+    let mut section = serde_json::json!({ "id": id, "text": text });
+    if let Some(title) = title {
+        section["title"] = title.into();
+    }
+    hash_content(&section.to_string())
+}
+
+impl DigestTarget {
+    pub(super) fn verify(
+        self,
+        r: &Reference<'_>,
+        pin: &str,
+    ) -> Result<(CitationTarget, String), DiagnosticCode> {
+        match self {
+            Self::Document(doc) => {
+                if doc.revision != pin {
+                    return Err(DiagnosticCode::Missing);
+                }
+                if hash_content(&doc.text) != pin {
+                    return Err(DiagnosticCode::DigestMismatch);
+                }
+                Ok((doc, r.address.to_owned()))
+            }
+            Self::Section {
+                id,
+                text,
+                title,
+                state,
+            } => {
+                if id != r.target || section_digest(&id, &text, title.as_deref()) != pin {
+                    return Err(DiagnosticCode::DigestMismatch);
+                }
+                Ok((
+                    CitationTarget {
+                        revision: pin.into(),
+                        text,
+                        state,
+                    },
+                    format!("{id}@{pin}"),
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RevisionState {
     Current,

@@ -101,6 +101,7 @@ impl Document {
 
 pub struct Grant {
     pub text: String,
+    pub title: Option<String>,
     pub address: String,
     pub binding: Value,
 }
@@ -196,7 +197,7 @@ impl Store {
         let mut binding = json!({
             "versionUid": doc.version_uid, "docUid": doc.doc_uid, "docVersion": doc.doc_version
         });
-        let (address, text) = match (r.scheme, r.akb_pin()) {
+        let (address, text, title) = match (r.scheme, r.akb_pin()) {
             (Some("ref"), Some(AkbPin::Digest(pin))) => {
                 if req.field != "text" || req.purpose != "current" {
                     return Err("field or purpose");
@@ -213,6 +214,7 @@ impl Store {
                 (
                     format!("{}@{pin}", r.target),
                     section["text"].as_str().ok_or("missing text")?,
+                    section["title"].as_str().map(str::to_owned),
                 )
             }
             (Some("project"), Some(AkbPin::Revision(_))) => {
@@ -247,7 +249,7 @@ impl Store {
                     .as_ref()
                     .and_then(|v| v[&req.field].as_str())
                     .ok_or("missing field")?;
-                (doc.citation().ok_or("missing citation")?, text)
+                (doc.citation().ok_or("missing citation")?, text, None)
             }
             _ => return Err("invalid pin"),
         };
@@ -255,6 +257,7 @@ impl Store {
         Ok(Grant {
             address,
             text: text.into(),
+            title,
             binding,
         })
     }

@@ -1,7 +1,7 @@
 use super::address::fragment_span;
 use super::{
-    AkbPin, CitationStatus, CitationTarget, Diagnostic, DiagnosticCode, LmdDoc, Reference,
-    ReferenceKind, RevisionState, scan,
+    AkbPin, CitationStatus, CitationTarget, Diagnostic, DiagnosticCode, DigestTarget, LmdDoc,
+    Reference, ReferenceKind, RevisionState, scan,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -18,6 +18,12 @@ pub trait Resolver {
     /// or forbidden. Existing resolvers fail closed for checked citations.
     fn resolve_citation(&self, _reference: &Reference<'_>) -> Option<CitationTarget> {
         None
+    }
+
+    /// For a section pin, supply the complete authorized section object.
+    /// Existing whole-document resolvers keep their exact-byte contract.
+    fn resolve_digest(&self, reference: &Reference<'_>) -> Option<DigestTarget> {
+        self.resolve_citation(reference).map(DigestTarget::Document)
     }
 }
 
@@ -279,8 +285,16 @@ impl<'a> Expansion<'a> {
         let missing = || Ok((Rc::new(Resolution::Missing), CitationStatus::Missing));
         let digest = matches!(r.akb_pin(), Some(AkbPin::Digest(_)));
         let (mut text, address, mut hash, status) = if r.passage.is_some() || digest {
-            let Some(doc) = self.resolver.resolve_citation(r) else {
-                return missing();
+            let (doc, address) = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
+                let Some(target) = self.resolver.resolve_digest(r) else {
+                    return missing();
+                };
+                target.verify(r, pin)?
+            } else {
+                let Some(doc) = self.resolver.resolve_citation(r) else {
+                    return missing();
+                };
+                (doc, r.address.to_owned())
             };
             if Some(doc.revision.as_str()) != r.revision {
                 return missing();
@@ -292,7 +306,7 @@ impl<'a> Expansion<'a> {
                     successor: successor.into(),
                 },
             };
-            (doc.text, r.address.to_owned(), String::new(), status)
+            (doc.text, address, String::new(), status)
         } else {
             let Resolution::Found {
                 text,
@@ -319,12 +333,7 @@ impl<'a> Expansion<'a> {
             return Err(DiagnosticCode::ByteLimit);
         }
         self.cache_remaining -= cost;
-        if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
-            hash = crate::hash_content(&text);
-            if hash != pin {
-                return Err(DiagnosticCode::DigestMismatch);
-            }
-        } else if r.passage.is_some() {
+        if digest || r.passage.is_some() {
             hash = crate::hash_content(&text);
         }
         if r.passage.is_some() {

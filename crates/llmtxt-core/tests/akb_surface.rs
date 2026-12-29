@@ -61,3 +61,42 @@ fn duplicate_project_embeds_record_each_text_expansion() {
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::Missing);
     assert_eq!(result.text.matches("blue").count(), 1);
 }
+
+#[test]
+fn section_pins_bind_identity_text_and_optional_title() {
+    struct Ink(Option<&'static str>);
+    impl Resolver for Ink {
+        fn resolve(&self, _: &Reference<'_>) -> Resolution {
+            panic!("unchecked section")
+        }
+
+        fn resolve_digest(&self, _: &Reference<'_>) -> Option<DigestTarget> {
+            Some(DigestTarget::Section {
+                id: "ink".into(),
+                text: "blå\n".into(),
+                title: self.0.map(str::to_owned),
+                state: RevisionState::Current,
+            })
+        }
+    }
+    for (title, canonical) in [
+        (None, r#"{"id":"ink","text":"blå\n"}"#),
+        (Some("A"), r#"{"id":"ink","text":"blå\n","title":"A"}"#),
+    ] {
+        let pin = hash_content(canonical);
+        let embed = format!("![[ref:ink@{pin}]]");
+        let ok = expand(&embed, &Ink(title), Default::default());
+        assert_eq!(ok.text, "blå\n");
+        assert_eq!(ok.sources[0].address, format!("ink@{pin}"));
+        assert_eq!(ok.sources[0].hash, hash_content("blå\n"));
+        for bad in [
+            embed.replace("ink@", "other@"),
+            embed.replace(&pin, &hash_content("blå\n")),
+            embed.clone(),
+        ] {
+            let host = Ink(if bad == embed { Some("B") } else { title });
+            let checked = check_citations(&bad, &host).next().unwrap();
+            assert_eq!(checked.status, CitationStatus::DigestMismatch);
+        }
+    }
+}
