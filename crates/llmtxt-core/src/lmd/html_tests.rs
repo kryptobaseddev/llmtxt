@@ -354,6 +354,7 @@ fn assert_safe(output: &str) {
                         | "data-scheme"
                         | "data-target"
                         | "data-revision"
+                        | "data-passage"
                         | "data-relation"
                         | "data-fragment"
                         | "data-ref"

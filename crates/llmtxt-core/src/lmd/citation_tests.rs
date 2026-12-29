@@ -1,0 +1,288 @@
+use super::*;
+use crate::hash_content;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+const RULE: &str = "Store the receipt.";
+const RECORD_B: &str = "# Rules\r\n\r\nStore the receipt.\r\n\r\nNext";
+
+#[derive(Default)]
+struct Records {
+    ordinary: Cell<usize>,
+    checked: Cell<usize>,
+    denied: Cell<bool>,
+}
+
+impl Resolver for Records {
+    fn resolve(&self, r: &Reference<'_>) -> Resolution {
+        self.ordinary.set(self.ordinary.get() + 1);
+        Resolution::Found {
+            text: "latest, never quote this".into(),
+            address: r.address.to_string(),
+            hash: "latest".into(),
+        }
+    }
+
+    fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+        self.checked.set(self.checked.get() + 1);
+        if self.denied.get() {
+            return None;
+        }
+        use RevisionState::*;
+        let (text, state) = match r.address {
+            "A@3" => ("# Rules\r\n\r\nErase the receipt.\r\n\r\nNext", Current),
+            "B@3" => (RECORD_B, Current),
+            "project:demo/old@3" => (RECORD_B, Changed),
+            "project:demo/old@4" => ("# First\n\n# Moved\n\nStore the receipt.\n", Current),
+            "former@2" => (
+                RECORD_B,
+                Replaced {
+                    successor: "B@3".into(),
+                },
+            ),
+            "wrong@3" => {
+                return Some(CitationTarget {
+                    revision: "4".into(),
+                    text: RECORD_B.into(),
+                    state: Changed,
+                });
+            }
+            _ if matches!(r.akb_pin(), Some(AkbPin::Digest(_))) => (RECORD_B, Current),
+            _ => return None,
+        };
+        Some(CitationTarget {
+            revision: r.revision?.to_owned(),
+            text: text.into(),
+            state,
+        })
+    }
+}
+
+fn rule(address: &str) -> String {
+    let start = RECORD_B.find(RULE).unwrap();
+    cite(address, RECORD_B, start..start + RULE.len()).unwrap()
+}
+
+#[test]
+fn record_a_does_not_contain_record_bs_rule() {
+    let resolver = Records::default();
+    let good = rule("B@3");
+    let wrong = good.replace("B@3", "A@3");
+    let input = format!("Code: `{good}`\n\n{wrong} {good} [[B@3]]");
+    let checks = check_citations(&input, &resolver).collect::<Vec<_>>();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].status, CitationStatus::PassageNotFound);
+    assert_eq!(&input[checks[0].span.clone()], wrong);
+    assert_eq!(checks[0].text, None);
+    assert_eq!(checks[1].status, CitationStatus::Current);
+    assert_eq!(checks[1].text.as_deref(), Some(RULE));
+    let embed = format!("!{wrong}");
+    let result = expand(&embed, &resolver, ExpandOptions::default());
+    assert_eq!(result.text, embed);
+    assert_eq!(result.diagnostics[0].code, DiagnosticCode::PassageNotFound);
+    assert!(result.sources.is_empty());
+    assert_eq!(resolver.ordinary.get(), 0);
+}
+
+#[test]
+fn moved_passage_is_verified_only_in_the_pinned_revision() {
+    let resolver = Records::default();
+    let old = rule("project:demo/old@3");
+    let updated = old.replace("@3", "@4");
+    let input = format!("{old} {updated}");
+    let mut results = check_citations(&input, &resolver);
+    let original = results.next().unwrap();
+    assert_eq!(original.status, CitationStatus::Changed);
+    assert_eq!(original.text.as_deref(), Some(RULE));
+    assert_eq!(
+        results.next().unwrap().status,
+        CitationStatus::PassageNotFound
+    );
+    let result = expand(&format!("!{old}"), &resolver, ExpandOptions::default());
+    assert_eq!(result.text, RULE);
+    assert_eq!(result.sources[0].address, "project:demo/old@3");
+    assert_eq!(result.sources[0].hash, hash_content(RECORD_B));
+    assert_eq!(resolver.ordinary.get(), 0);
+}
+
+#[test]
+fn supersession_missing_denial_and_wrong_revision_are_distinct_from_drift() {
+    let resolver = Records::default();
+    let input = format!(
+        "{} {} {}",
+        rule("former@2"),
+        rule("absent@1"),
+        rule("wrong@3")
+    );
+    let checks = check_citations(&input, &resolver).collect::<Vec<_>>();
+    assert_eq!(
+        checks[0].status,
+        CitationStatus::Replaced {
+            successor: "B@3".into()
+        }
+    );
+    assert_eq!(checks[0].text.as_deref(), Some(RULE));
+    assert_eq!(checks[1].status, CitationStatus::Missing);
+    assert_eq!(checks[2].status, CitationStatus::Missing);
+    assert!(checks[2].text.is_none());
+    resolver.denied.set(true);
+    assert!(
+        check_citations(&input, &resolver)
+            .all(|c| c.status == CitationStatus::Missing && c.text.is_none())
+    );
+    assert_eq!(resolver.checked.get(), 6);
+    assert_eq!(resolver.ordinary.get(), 0);
+}
+
+#[test]
+fn every_expansion_checks_permissions_and_digest_including_html_cache_hits() {
+    let resolver = Records::default();
+    let link = rule("B@3");
+    let embed = format!("!{link}");
+    let wrong = cite("B@3", "other", 0..5).unwrap();
+    let source = format!("[[B@3]]\n\n{embed}\n\n!{wrong}");
+    let options = || RenderOptions {
+        resolver: Some(&resolver),
+        embed_url_template: Some("/read/{ref}"),
+        ..Default::default()
+    };
+    let rendered = render_html(&source, options());
+    assert!(rendered.html.contains(RULE));
+    assert!(!rendered.html.contains("latest, never quote this"));
+    assert!(!rendered.html.contains("hx-get"));
+    assert!(rendered.html.contains("data-passage="));
+    assert_eq!(
+        rendered.diagnostics[0].code,
+        DiagnosticCode::PassageNotFound
+    );
+    assert_eq!(resolver.checked.get(), 1);
+    assert_eq!(resolver.ordinary.get(), 1);
+    assert_eq!(
+        expand(&embed, &resolver, ExpandOptions::default()).text,
+        RULE
+    );
+    resolver.denied.set(true);
+    assert_eq!(
+        expand(&embed, &resolver, ExpandOptions::default()).text,
+        embed
+    );
+    let denied = render_html(&embed, options());
+    assert_eq!(denied.diagnostics[0].code, DiagnosticCode::Missing);
+    assert!(!denied.html.contains(RULE));
+    assert!(!denied.html.contains("hx-get"));
+    assert_eq!(resolver.checked.get(), 4);
+}
+
+#[test]
+fn akb_pins_match_whole_tokens_and_decimal_digests_are_opaque() {
+    let digits = "1".repeat(64);
+    let hex = "fa".repeat(32);
+    let input = format!(
+        "[[project:name/key@3]] [[key@3]] [[ref:id@{digits}]] [[ref:id@{hex}]] [[key@9007199254740991]]"
+    );
+    let doc = scan(&input);
+    use AkbPin::*;
+    assert_eq!(
+        doc.references
+            .iter()
+            .filter_map(Reference::akb_pin)
+            .collect::<Vec<_>>(),
+        [
+            Revision(3),
+            Revision(3),
+            Digest(&digits),
+            Digest(&hex),
+            Revision(9_007_199_254_740_991)
+        ]
+    );
+    let address = format!("ref:id@{digits}");
+    let resolver = Records::default();
+    let citation = rule(&address);
+    let checked = check_citations(&citation, &resolver).next().unwrap();
+    assert_eq!(checked.address, address);
+    assert_eq!(checked.status, CitationStatus::Current);
+    assert_eq!(resolver.checked.get(), 1);
+    assert_eq!(resolver.ordinary.get(), 0);
+}
+
+#[test]
+fn malformed_or_unsafe_pins_never_fall_back_to_unpinned_resolution() {
+    let resolver = Records::default();
+    let digits = "1".repeat(64);
+    let invalid = [
+        "key@".to_string(),
+        "key@-2".into(),
+        "key@+3".into(),
+        "key@1.2".into(),
+        "key@2x".into(),
+        "key@1e3".into(),
+        "key@01".into(),
+        "key@0".into(),
+        "key@3@4".into(),
+        "key@9007199254740992".into(),
+        "project:name/key@3/extra".into(),
+        format!("key@{digits}"),
+        format!("ref:id@{digits}x"),
+        format!("ref:id@{}", "A".repeat(64)),
+        "ref:id@3".into(),
+        "key@3~0:1:bad".into(),
+        format!("key~0:1:{digits}"),
+        format!("key@3~0:1:{digits}x"),
+        format!("key@3~5:2:{digits}"),
+        format!("key@3~0:{}:{digits}", "9".repeat(45)),
+        format!("key@bad~0:1:{digits}"),
+        format!("project:bad/extra/key@3~0:1:{digits}"),
+    ];
+    for address in invalid {
+        let input = format!("![[{address}]]");
+        assert!(scan(&input).references.is_empty(), "{address}");
+        assert_eq!(
+            expand(&input, &resolver, ExpandOptions::default()).text,
+            input
+        );
+        assert_eq!(cite(&address, "ok", 0..2), Err(CiteError::InvalidAddress));
+    }
+    assert_eq!((resolver.ordinary.get(), resolver.checked.get()), (0, 0));
+}
+
+#[test]
+fn cite_uses_exact_block_bytes_and_reports_source_spans_in_both_units() {
+    let block = scan(RECORD_B)
+        .blocks
+        .into_iter()
+        .find(|b| b.kind == BlockKind::Paragraph)
+        .unwrap();
+    let link = cite("B@3", RECORD_B, block.span.clone()).unwrap();
+    let source = format!("🦀 {}", link.replace("]]", "|label]]"));
+    let doc = scan(&source);
+    let r = &doc.references[0];
+    let p = r.passage.as_ref().unwrap();
+    assert_eq!(p.bytes, block.span);
+    assert_eq!(p.sha256, block.sha256);
+    assert_eq!(&source[p.span.clone()], p.to_string());
+    assert_eq!(&source[p.sha256_span.clone()], p.sha256);
+    assert_eq!(&source[p.start_span.clone()], p.bytes.start.to_string());
+    assert_eq!(&source[p.end_span.clone()], p.bytes.end.to_string());
+    assert_eq!(&source[r.revision_span.clone().unwrap()], "3");
+    assert_eq!(&source[r.target_span.clone()], "B");
+    let utf16 = scan_utf16(&source);
+    let units = source.encode_utf16().collect::<Vec<_>>();
+    let u = utf16.references[0].passage.as_ref().unwrap();
+    assert_eq!(u.bytes, p.bytes);
+    for (a, b) in [
+        (&p.span, &u.span),
+        (&p.start_span, &u.start_span),
+        (&p.end_span, &u.end_span),
+        (&p.sha256_span, &u.sha256_span),
+    ] {
+        assert_eq!(
+            &source[a.clone()],
+            String::from_utf16(&units[b.clone()]).unwrap()
+        );
+    }
+    let renamed = rewrite_references(&source, &BTreeMap::from([("B", "A")]));
+    assert_eq!(renamed.source, source.replace("B@3", "A@3"));
+    for range in [0..0, 1..2, 0..usize::MAX] {
+        assert_eq!(cite("B@3", "🦀", range), Err(CiteError::InvalidSpan));
+    }
+}

@@ -244,7 +244,9 @@ fn reference_html(
         if let Some(view) = r.view {
             attr(&mut out, "data-view", view);
         }
-        if let Some(template) = options.embed_url_template {
+        if let Some(passage) = &r.passage {
+            attr(&mut out, "data-passage", &passage.to_string());
+        } else if let Some(template) = options.embed_url_template {
             let encoded: String = form_urlencoded::byte_serialize(address.as_bytes()).collect();
             let url = template.replace("{ref}", &encoded.replace('+', "%20"));
             if !dot_segment(&address)
@@ -276,6 +278,9 @@ fn reference_html(
     attr(&mut out, "data-kind", kind);
     attr(&mut out, "data-scheme", r.scheme.unwrap_or_default());
     attr(&mut out, "data-target", r.target);
+    if let Some(passage) = &r.passage {
+        attr(&mut out, "data-passage", &passage.to_string());
+    }
     for (key, value) in [
         ("data-revision", r.revision),
         ("data-fragment", r.fragment),

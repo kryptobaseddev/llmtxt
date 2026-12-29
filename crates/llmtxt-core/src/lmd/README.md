@@ -15,6 +15,9 @@ pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
 ) -> Rewrite
 pub fn component_manifest(source: &str) -> ComponentManifest<'_>
+pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, CiteError>
+pub fn check_citations<'a>(source: &'a str, resolver: &'a dyn Resolver)
+    -> impl Iterator<Item = CheckedCitation<'a>>
 pub fn lint(source: &str) -> Vec<Diagnostic>
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
@@ -126,11 +129,40 @@ The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTT
 
 `RenderOptions::max_source_bytes` defaults to 5 MiB. Larger sources return empty HTML and a `ByteLimit` diagnostic before scanning. The limit counts UTF-8 source bytes. HTML can be larger, so choose an input limit appropriate to the host. One render and its embedded documents share a cache of up to 1,024 distinct address lookups, including missing targets. Pins are part of the cache key. When the next uncached address would exceed this count, the renderer reports `ResolutionLimit` once, keeps unresolved references visible and continues using cached results.
 
+## Checked citations
+
+Write `[[key@3~start:end:sha256|label]]`. The label is optional. The address remains a regular pinned wikilink, so a reader can identify the record and revision directly. The range selects a passage without a text search or a Markdown parsing dependency on the target. The full lowercase SHA-256 authenticates the exact selected bytes against the fingerprint supplied by the writer. The fingerprint alone proves neither authorship nor the truth of a claim.
+
+```rust
+let target = "hello";
+let link = cite("project:demo/greeting@3", target, 0..5)?;
+assert_eq!(link, "[[project:demo/greeting@3~0:5:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824]]");
+```
+
+Use `block.span.clone()` to cite a complete block with its original line endings. Empty, out-of-bounds and split-codepoint ranges return `CiteError::InvalidSpan`. Invalid addresses and overlong tokens return `InvalidAddress`. Passage ranges are half-open UTF-8 bytes in the target revision. In the citing source, `Reference::passage` exposes `span`, `start_span`, `end_span` and `sha256_span`. Only those source spans change units under `scan_utf16`. The target range `passage.bytes` always counts UTF-8 bytes. A passage takes the place of a fragment.
+
+`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Plain LMD links can still use symbolic pins such as `@rev`. These cannot supply an AKB checked citation. Malformed numeric pins and fingerprints remain text. The engine never retries a rejected pin as an unpinned address.
+
+Implement `Resolver::resolve_citation` to check access and return a `CitationTarget` containing the complete pinned text, the revision actually served, and its `RevisionState`. The host owns the version history and identifies a newer version or a superseding address. The default method returns `None`. The engine never consults the ordinary link resolver as a fallback.
+
+`check_citations` yields each fingerprinted occurrence in source order. It returns exactly one status per occurrence.
+
+| Status | Meaning |
+| --- | --- |
+| `Missing` | Absent, forbidden, or a different revision was served |
+| `PassageNotFound` | The pinned bytes at this range are absent or have a different digest |
+| `Current` | The pinned passage matches the current version |
+| `Changed` | A newer version exists and the pinned passage still verifies |
+| `Replaced { successor }` | The pinned passage verifies and the host reports its successor |
+
+The last three outcomes include the verified passage in `text`. Prefix a citation with `!` to expand only that passage. Quoted bytes remain literal in text expansion, including nested embeds. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each render checks every passage, even on a per-render cache hit. No check, expansion or render shares results with a later call.
+
 ## Expansion and corpus access
 
 ```rust
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+    fn resolve_citation(&self, reference: &Reference<'_>) -> Option<CitationTarget> { None }
 }
 
 pub enum Resolution {

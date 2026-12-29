@@ -1,5 +1,5 @@
 use super::address::fragment_span;
-use super::{Diagnostic, DiagnosticCode, LmdDoc, Reference, ReferenceKind, scan};
+use super::{CitationTarget, Diagnostic, DiagnosticCode, LmdDoc, Reference, ReferenceKind, scan};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -10,6 +10,12 @@ use std::sync::Arc;
 /// entire document at the requested revision. LMD selects the fragment and view.
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+
+    /// Return the requested revision and its standing, or None for missing
+    /// or forbidden. Existing resolvers fail closed for checked citations.
+    fn resolve_citation(&self, _reference: &Reference<'_>) -> Option<CitationTarget> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -87,7 +93,7 @@ pub(super) struct Expansion<'a> {
     scan_remaining: usize,
     attempts: usize,
     pub(super) active: Vec<Arc<str>>,
-    cache: Option<HashMap<String, Rc<Resolution>>>,
+    cache: Option<HashMap<(bool, String), Rc<Resolution>>>,
     cache_remaining: usize,
     pub(super) resolution_limit_reported: bool,
 }
@@ -158,10 +164,52 @@ impl<'a> Expansion<'a> {
     // A render may need the same revision first as a link, then as an embed.
     // Keep only a bounded amount of resolver-owned content for this render.
     pub(super) fn lookup(&mut self, r: &Reference<'_>) -> Result<Rc<Resolution>, DiagnosticCode> {
-        let Some(cache) = &mut self.cache else {
-            return Ok(Rc::new(self.resolver.resolve(r)));
+        let resolved = self.fetch(r)?;
+        if let Resolution::Found { text, .. } = resolved.as_ref()
+            && (r.kind == ReferenceKind::Embed || r.passage.is_some())
+        {
+            if text.len() > self.scan_remaining {
+                self.scan_remaining = 0;
+                return Err(DiagnosticCode::ByteLimit);
+            }
+            self.scan_remaining -= text.len();
+            // Different passages can share a pinned body in this render.
+            if let Some(passage) = &r.passage {
+                passage
+                    .verify(text)
+                    .ok_or(DiagnosticCode::PassageNotFound)?;
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn fetch(&mut self, r: &Reference<'_>) -> Result<Rc<Resolution>, DiagnosticCode> {
+        let mut resolve = || {
+            if r.passage.is_none() {
+                return Ok(self.resolver.resolve(r));
+            }
+            if self.scan_remaining == 0 {
+                return Err(DiagnosticCode::ByteLimit);
+            }
+            let Some(doc) = super::citations::target(self.resolver, r) else {
+                return Ok(Resolution::Missing);
+            };
+            if doc.text.len() > self.scan_remaining {
+                self.scan_remaining = 0;
+                return Err(DiagnosticCode::ByteLimit);
+            }
+            Ok(Resolution::Found {
+                address: r.address.to_owned(),
+                hash: crate::hash_content(&doc.text),
+                text: doc.text,
+            })
         };
-        if let Some(found) = cache.get(r.address) {
+        let Some(cache) = &mut self.cache else {
+            return resolve().map(Rc::new);
+        };
+        // A normal link must never satisfy a checked lookup of the same pin.
+        let key = (r.passage.is_some(), r.address.to_owned());
+        if let Some(found) = cache.get(&key) {
             return Ok(Rc::clone(found));
         }
         // Count distinct misses too. Already cached revisions remain usable.
@@ -171,7 +219,7 @@ impl<'a> Expansion<'a> {
         if self.cache_remaining == 0 {
             return Err(DiagnosticCode::ByteLimit);
         }
-        let found = Rc::new(self.resolver.resolve(r));
+        let found = Rc::new(resolve()?);
         if let Resolution::Found {
             text,
             address,
@@ -188,7 +236,7 @@ impl<'a> Expansion<'a> {
             }
             self.cache_remaining -= bytes;
         }
-        cache.insert(r.address.into(), Rc::clone(&found));
+        cache.insert(key, Rc::clone(&found));
         Ok(found)
     }
 
@@ -201,6 +249,8 @@ impl<'a> Expansion<'a> {
         }
         self.attempts += 1;
         let view = match r.view {
+            None | Some("" | "full") if r.passage.is_some() => View::Full,
+            _ if r.passage.is_some() => return Err(DiagnosticCode::UnknownView),
             None | Some("") => self.options.default_view,
             Some("full") => View::Full,
             Some("outline") => View::Outline,
@@ -220,15 +270,17 @@ impl<'a> Expansion<'a> {
         else {
             return Err(DiagnosticCode::Missing);
         };
-        if text.len() > self.scan_remaining {
-            self.scan_remaining = 0;
-            return Err(DiagnosticCode::ByteLimit);
-        }
-        self.scan_remaining -= text.len();
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
-        let replacement = select(text, address, r.fragment, view)?;
+        let replacement = if let Some(passage) = &r.passage {
+            Cow::Borrowed(
+                text.get(passage.bytes.clone())
+                    .ok_or(DiagnosticCode::PassageNotFound)?,
+            )
+        } else {
+            select(text, address, r.fragment, view)?
+        };
         let base = self.projected.saturating_sub(r.span.len());
         if replacement.len() > self.remaining || base > self.options.max_bytes - replacement.len() {
             return Err(DiagnosticCode::ByteLimit);
@@ -241,7 +293,7 @@ impl<'a> Expansion<'a> {
                 address: address.clone(),
                 hash: hash.clone(),
             },
-            full: view == View::Full,
+            full: view == View::Full && r.passage.is_none(),
             index: self.attempts,
         })
     }

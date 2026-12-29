@@ -1,4 +1,5 @@
 use super::scan::{letter_or_number, name};
+use super::{Passage, citations::valid_revision};
 use super::{Reference, ReferenceKind, Span};
 
 fn escaped(before: &str) -> bool {
@@ -49,6 +50,7 @@ pub(super) fn references<'a>(
                 target: &source[open + 1..pos],
                 scheme: None,
                 revision: None,
+                passage: None,
                 fragment: None,
                 relation: None,
                 target_span: open + 1..pos,
@@ -94,10 +96,21 @@ pub(super) fn references<'a>(
             continue;
         }
         pos = inner + end + 2;
-        let (base, revision) = address
-            .rsplit_once('@')
-            .filter(|(t, r)| !t.is_empty() && name(r))
-            .map_or((address, None), |(t, r)| (t, Some(r)));
+        let (address, passage) = match address.split_once('~') {
+            Some((pin, raw)) if pin.contains('@') => {
+                let Some(passage) = Passage::parse(raw, address_start + pin.len() + 1) else {
+                    continue;
+                };
+                (pin, Some(passage))
+            }
+            Some((_, raw)) if raw.matches(':').count() >= 2 => continue,
+            _ => (address, None),
+        };
+        let (base, revision) = match address.rsplit_once('@') {
+            Some((base, rev)) if valid_revision(base, rev) => (base, Some(rev)),
+            Some(_) => continue,
+            None => (address, None),
+        };
         let (scheme, target) = base
             .split_once(':')
             .filter(|(s, t)| name(s) && !t.is_empty())
@@ -123,12 +136,13 @@ pub(super) fn references<'a>(
         };
         let label = if embed { None } else { suffix };
         let view = if embed { suffix } else { None };
-        refs.push(Reference {
+        let reference = Reference {
             kind,
             address,
             scheme,
             target,
             revision,
+            passage,
             fragment: fragment.map(str::trim),
             relation,
             label,
@@ -141,6 +155,10 @@ pub(super) fn references<'a>(
             view_span: view.map(|v| trimmed_span(v, inner + raw.len())),
             span: start..pos,
             line,
-        });
+        };
+        if reference.passage.is_some() && (reference.akb_pin().is_none() || fragment.is_some()) {
+            continue;
+        }
+        refs.push(reference);
     }
 }
