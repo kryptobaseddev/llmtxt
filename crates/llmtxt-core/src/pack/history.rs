@@ -87,7 +87,7 @@ pub(crate) fn plan_history_layout(
     // For each document family, walk newest-to-oldest along parent pointers.
     // A version is a HEAD if no other version in the same family cites it as `parent_version_uid`.
     let mut family_chains: Vec<Vec<usize>> = Vec::with_capacity(families.len());
-    for (_fam_key, rows) in &families {
+    for rows in families.values() {
         let mut parents_cited: HashSet<&str> = HashSet::with_capacity(rows.len());
         let mut by_ver: HashMap<&str, &ManifestRow> = HashMap::with_capacity(rows.len());
         for &r in rows {

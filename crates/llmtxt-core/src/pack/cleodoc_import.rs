@@ -228,10 +228,10 @@ pub fn parse_cleodoc1(bytes: &[u8], limits: &Limits) -> Result<CleoDocImport, Pa
             )));
         }
 
-        if !seen_bodies.contains_key(&actual_sha) {
+        if let std::collections::hash_map::Entry::Vacant(e) = seen_bodies.entry(actual_sha) {
             let body = frame_cache.get(&(off, flen)).unwrap().1.clone();
             let idx = bodies.len();
-            seen_bodies.insert(actual_sha, idx);
+            e.insert(idx);
             bodies.push((actual_sha, body));
         }
 
