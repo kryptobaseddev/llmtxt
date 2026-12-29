@@ -1,7 +1,7 @@
 // Exercise package self-references in clean Node processes, including CommonJS requires.
 import assert from 'node:assert/strict';
 import { createHook } from 'node:async_hooks';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import manifest from '../package.json' with { type: 'json' };
@@ -102,6 +102,16 @@ if (mode === 'time') {
   console.log(JSON.stringify({ count: files.length, deps: [...deps].sort(), builtins, core, crdt }));
 } else {
   console.log('Node', process.version, process.platform, process.arch);
+  // A cleared timer must still fail even though it leaves no active handle.
+  for (const [source, failure] of [
+    ['clearTimeout(setTimeout(() => {}, 10))', /scheduled a timer/],
+    ['globalThis.__entryPointProbe = 1', /changed global __entryPointProbe/],
+  ]) {
+    const url = 'data:text/javascript,' + encodeURIComponent(source);
+    const result = spawnSync(process.execPath, [script, 'graph', url], { encoding: 'utf8' });
+    assert.equal(result.status, 1, source);
+    assert.match(result.stderr, failure);
+  }
   for (const required of ['transport', 'embeddings', 'disclosure', 'crdt', 'crdt-primitives', 'identity', 'similarity', 'hash']) {
     assert(Object.hasOwn(manifest.exports, './' + required), 'Missing llmtxt/' + required);
   }
