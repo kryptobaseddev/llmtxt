@@ -132,6 +132,28 @@ impl PagedObjectTable {
         page_id: usize,
         limits: &Limits,
     ) -> Result<(Vec<ObjectRow>, usize), PackError> {
+        let start_idx = page_id * OBJECT_PAGE_SIZE;
+        let count = self.n_objs.saturating_sub(start_idx).min(OBJECT_PAGE_SIZE);
+        let mut page_budget = AllocBudget::new(limits.max_total_alloc);
+        let mut rows = Vec::with_capacity(count);
+        self.decode_page_into(page_id, limits, &mut page_budget, true, &mut rows)?;
+        let est_bytes = page_budget.used();
+        Ok((rows, est_bytes))
+    }
+
+    /// Decode a single page (`<= OBJECT_PAGE_SIZE` objects) into `out`, charging every allocated
+    /// vector and unwrap tree against the caller-supplied cumulative `budget`.
+    ///
+    /// When `charge_row_structs` is `true`, charges `count * size_of::<ObjectRow>()` for this page;
+    /// eager callers that pre-charged `n_objs * size_of::<ObjectRow>()` upfront pass `false`.
+    pub(crate) fn decode_page_into(
+        &self,
+        page_id: usize,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+        charge_row_structs: bool,
+        out: &mut Vec<ObjectRow>,
+    ) -> Result<(), PackError> {
         let cp = *self
             .checkpoints
             .get(page_id)
@@ -152,10 +174,10 @@ impl PagedObjectTable {
         r_stg.set_pos(cp.stages_off)?;
         r_slc.set_pos(cp.slices_off)?;
 
-        let mut page_budget = AllocBudget::new(limits.max_total_alloc);
-        page_budget.charge_vec::<ObjectRow>(count, "object page")?;
+        if charge_row_structs {
+            budget.charge_vec::<ObjectRow>(count, "object page")?;
+        }
 
-        let mut rows = Vec::with_capacity(count);
         for local_i in 0..count {
             let oid = start_idx + local_i;
             let sha256 = self
@@ -167,7 +189,7 @@ impl PagedObjectTable {
             let len = r_len.read_varint_u32()?;
 
             let sc = r_stg.read_varint_u32()? as usize;
-            page_budget.charge_vec::<SharedStr>(sc, "object stages")?;
+            budget.charge_vec::<SharedStr>(sc, "object stages")?;
             let mut stages = checked_vec_capacity(sc, 64, r_stg.remaining(), 1, "object stages")?;
             for _ in 0..sc {
                 let si = r_stg.read_varint_u32()? as usize;
@@ -182,7 +204,7 @@ impl PagedObjectTable {
             if n_sl > limits.max_slices_per_object {
                 return Err(PackError::AllocationLimitExceeded("slices per object"));
             }
-            page_budget.charge_vec::<Vec<ChunkRef>>(n_sl, "object slices")?;
+            budget.charge_vec::<Vec<ChunkRef>>(n_sl, "object slices")?;
             let mut slice_chunks = checked_vec_capacity(
                 n_sl,
                 limits.max_slices_per_object,
@@ -192,7 +214,7 @@ impl PagedObjectTable {
             )?;
             for _ in 0..n_sl {
                 let n_cr = r_slc.read_varint_u32()? as usize;
-                page_budget.charge_vec::<ChunkRef>(n_cr, "slice chunks")?;
+                budget.charge_vec::<ChunkRef>(n_cr, "slice chunks")?;
                 let mut crs = checked_vec_capacity(
                     n_cr,
                     limits.max_chunks,
@@ -232,17 +254,12 @@ impl PagedObjectTable {
 
             let unwrap_tree = if let Some(&(us, ue)) = self.unwrap_tree_spans.get(&(oid as u32)) {
                 let mut r_u = CursorReader::new(&self.tables_raw[us..ue]);
-                Some(StoredUnwrapTree::decode(
-                    &mut r_u,
-                    limits,
-                    0,
-                    &mut page_budget,
-                )?)
+                Some(StoredUnwrapTree::decode(&mut r_u, limits, 0, budget)?)
             } else {
                 None
             };
 
-            rows.push(ObjectRow {
+            out.push(ObjectRow {
                 id: oid as u32,
                 sha256,
                 raw_len,
@@ -255,8 +272,32 @@ impl PagedObjectTable {
             });
         }
 
-        let est_bytes = page_budget.used();
-        Ok((rows, est_bytes))
+        Ok(())
+    }
+
+    /// Materialize all object pages eagerly under one cumulative `budget`.
+    ///
+    /// Any allocation-limit error encountered while materializing pages after open validation
+    /// succeeded is surfaced as [`PackError::TooLargeForEagerDecode`] so callers know the pack
+    /// is readable through the paged [`crate::pack::PackReader`] rather than corrupt.
+    pub(crate) fn materialize_all_with_budget(
+        &self,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<ObjectRow>, PackError> {
+        let map_eager = |e: PackError| match e {
+            PackError::AllocationLimitExceeded(what) => PackError::TooLargeForEagerDecode(what),
+            other => other,
+        };
+        budget
+            .charge_vec::<ObjectRow>(self.n_objs, "objects")
+            .map_err(map_eager)?;
+        let mut objects = Vec::with_capacity(self.n_objs);
+        for page_id in 0..self.checkpoints.len() {
+            self.decode_page_into(page_id, limits, budget, false, &mut objects)
+                .map_err(map_eager)?;
+        }
+        Ok(objects)
     }
 }
 
@@ -306,7 +347,7 @@ fn open_flat_sections_inner<'a, const VALIDATE_ONLY: bool, F>(
     index_off: u64,
     limits: &Limits,
     load_tables_raw: F,
-) -> Result<(Option<ParsedFlatPack>, usize), PackError>
+) -> Result<(Option<ParsedFlatPack>, AllocBudget), PackError>
 where
     F: FnOnce(&SharedStr, u64, usize, usize, [u8; 32]) -> Result<TablesRawBuf<'a>, PackError>,
 {
@@ -338,7 +379,7 @@ where
         limits,
         &mut budget,
     )?;
-    Ok((parsed, budget.peak()))
+    Ok((parsed, budget))
 }
 
 fn validate_flat_open_sections(
@@ -348,14 +389,14 @@ fn validate_flat_open_sections(
     tables_raw: &[u8],
     limits: &Limits,
 ) -> Result<usize, PackError> {
-    let (_parsed, peak) = open_flat_sections_inner::<true, _>(
+    let (_parsed, budget) = open_flat_sections_inner::<true, _>(
         index_buf,
         header_len,
         index_off,
         limits,
         |_codec, _off, _comp_len, _raw_len, _sha| Ok(TablesRawBuf::Borrowed(tables_raw)),
     )?;
-    Ok(peak)
+    Ok(budget.peak())
 }
 
 /// Parse and verify a flat pack from any [`PackByteSource`] without copying blocks or eagerly
@@ -410,7 +451,7 @@ pub(crate) fn parse_flat_source(
         return Err(PackError::FooterDigestMismatch);
     }
 
-    let (parsed, _peak) = open_flat_sections_inner::<false, _>(
+    let (parsed, _budget) = open_flat_sections_inner::<false, _>(
         &index_buf,
         header_len,
         index_off,
@@ -1457,7 +1498,12 @@ impl PackTables {
     }
 
     /// Decode logical tables blob safely with interned strings and cumulative allocation checks,
-    /// using the exact same shared accounting and paged object validation as [`parse_flat_source`].
+    /// charging both open-time sections and every materialized `ObjectRow` page against one
+    /// single [`Limits::max_total_alloc`] budget.
+    ///
+    /// Returns [`PackError::TooLargeForEagerDecode`] if the pack passes open validation but
+    /// materializing all object rows at once exceeds `limits.max_total_alloc`; use
+    /// [`crate::pack::PackReader`] for streaming/paged access to arbitrarily large packs.
     pub fn decode_tables_blob(
         data: &[u8],
         blocks: Vec<BlockRow>,
@@ -1489,11 +1535,13 @@ impl PackTables {
         )?
         .expect("VALIDATE_ONLY=false always returns Some");
 
-        let mut objects = Vec::with_capacity(parsed.objects.len());
-        for page_id in 0..parsed.objects.checkpoints.len() {
-            let (mut page_rows, _) = parsed.objects.decode_page(page_id, limits)?;
-            objects.append(&mut page_rows);
-        }
+        let n_objs = parsed.objects.len();
+        drop(parsed.sha_to_obj);
+        budget.release(n_objs.saturating_mul(48));
+
+        let objects = parsed
+            .objects
+            .materialize_all_with_budget(limits, &mut budget)?;
 
         Ok(Self {
             blocks,
@@ -1620,12 +1668,14 @@ impl PackTables {
         Ok(out)
     }
 
-    /// Parse and verify an LTXP v2 flat-file byte buffer into materialized [`PackTables`].
+    /// Parse and verify an LTXP v2 flat-file byte buffer into eagerly materialized [`PackTables`].
     ///
-    /// Uses the exact same open-time validation and `AllocBudget` accounting as
-    /// [`crate::pack::PackReader::from_flat_source_with`] and [`crate::pack::PackBuilder`],
-    /// then materializes object pages via [`PagedObjectTable::decode_page`], so every pack
-    /// accepted by the writer is decodable and repackable under the same limits.
+    /// Charges BOTH open-time tables AND every materialized `ObjectRow` page (including stages,
+    /// slice recipes, and unwrap trees) cumulatively against one single `limits.max_total_alloc`
+    /// budget. If a valid pack passes open validation but is too large to materialize all object
+    /// rows at once under `limits.max_total_alloc`, returns [`PackError::TooLargeForEagerDecode`];
+    /// use [`crate::pack::PackReader::from_flat_source`] or [`crate::pack::PackReader::from_flat_owned`]
+    /// (and [`crate::pack::repack_flat`]) for bounded-RAM streaming/paged access.
     pub fn from_flat_bytes(
         bytes: &[u8],
         codecs: &CodecRegistry,
@@ -1669,7 +1719,7 @@ impl PackTables {
             return Err(PackError::FooterDigestMismatch);
         }
 
-        let (parsed_opt, _peak) = open_flat_sections_inner::<false, _>(
+        let (parsed_opt, mut budget) = open_flat_sections_inner::<false, _>(
             index_slice,
             header_len,
             index_off,
@@ -1692,6 +1742,14 @@ impl PackTables {
         )?;
         let parsed = parsed_opt.expect("VALIDATE_ONLY=false always returns Some");
 
+        let n_objs = parsed.objects.len();
+        drop(parsed.sha_to_obj);
+        budget.release(n_objs.saturating_mul(48));
+
+        let objects = parsed
+            .objects
+            .materialize_all_with_budget(limits, &mut budget)?;
+
         // Block regions are strictly disjoint inside header_len..tables_off.
         let mut blocks = Vec::with_capacity(parsed.blocks.len());
         for m in parsed.blocks {
@@ -1704,12 +1762,6 @@ impl PackTables {
                 sha256: m.sha256,
                 data: bytes[s..e].to_vec(),
             });
-        }
-
-        let mut objects = Vec::with_capacity(parsed.objects.len());
-        for page_id in 0..parsed.objects.checkpoints.len() {
-            let (mut page_rows, _) = parsed.objects.decode_page(page_id, limits)?;
-            objects.append(&mut page_rows);
         }
 
         Ok(Self {

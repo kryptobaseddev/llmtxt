@@ -960,30 +960,43 @@ fn property_builder_output_always_readable_by_default_reader() {
             }
             Ok((flat, _)) => {
                 ok_cases += 1;
-                // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept every builder output.
-                let tables = PackTables::from_flat_bytes(&flat, &codecs, &effective_limits)
-                    .unwrap_or_else(|e| {
-                        panic!("PackTables::from_flat_bytes failed on seed=0x{seed:016x}: {e}")
-                    });
-                assert_eq!(tables.objects.len(), expected.len());
-                if case_idx >= 48 {
-                    let peak = tables
-                        .flat_open_peak_alloc_bytes(&opts.meta_codec, &codecs)
-                        .unwrap();
-                    assert!(
-                        peak <= effective_limits.max_total_alloc,
-                        "builder produced peak {peak} > effective max_total_alloc {} on seed=0x{seed:016x}",
-                        effective_limits.max_total_alloc
-                    );
-                    if peak >= effective_limits.max_total_alloc * 75 / 100 {
-                        reached_alloc_limit_ok += 1;
+                // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept small packs and on
+                //    limit-reaching packs either succeed or return TooLargeForEagerDecode (never
+                //    exceeding effective_limits.max_total_alloc).
+                match PackTables::from_flat_bytes(&flat, &codecs, &effective_limits) {
+                    Ok(tables) => {
+                        assert_eq!(tables.objects.len(), expected.len());
+                        if case_idx >= 48 {
+                            let peak = tables
+                                .flat_open_peak_alloc_bytes(&opts.meta_codec, &codecs)
+                                .unwrap();
+                            assert!(
+                                peak <= effective_limits.max_total_alloc,
+                                "builder produced peak {peak} > effective max_total_alloc {} on seed=0x{seed:016x}",
+                                effective_limits.max_total_alloc
+                            );
+                            if peak >= effective_limits.max_total_alloc * 75 / 100 {
+                                reached_alloc_limit_ok += 1;
+                            }
+                            #[cfg(feature = "pack-xz")]
+                            if is_default_limit_scale {
+                                reached_default_alloc_ok += 1;
+                            }
+                        }
                     }
-                    #[cfg(feature = "pack-xz")]
-                    if is_default_limit_scale {
-                        reached_default_alloc_ok += 1;
+                    Err(PackError::TooLargeForEagerDecode(_)) if case_idx >= 48 => {
+                        // Valid near-limit pack fits paged open budget; eager materialization
+                        // exceeded max_total_alloc and refused cleanly.
+                        reached_alloc_limit_ok += 1;
+                        #[cfg(feature = "pack-xz")]
+                        if is_default_limit_scale {
+                            reached_default_alloc_ok += 1;
+                        }
+                    }
+                    Err(e) => {
+                        panic!("PackTables::from_flat_bytes failed on seed=0x{seed:016x}: {e}");
                     }
                 }
-                drop(tables);
 
                 // 2. Repack (repack_flat) MUST succeed on limit-reaching packs under effective_limits.
                 if case_idx >= 48 {
@@ -1278,29 +1291,25 @@ fn run_exact_boundary_suite(
 
     let verify_all_decoders = |flat: Vec<u8>,
                                want_versions: usize,
-                               want_peak: Option<usize>,
                                s_first: &([u8; 32], Vec<u8>),
                                s_mid: &([u8; 32], Vec<u8>),
                                s_last: &([u8; 32], Vec<u8>),
                                check_repack: bool| {
         let want_objs = expected_objects(want_versions);
-        // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept under the same limits.
-        let tables = PackTables::from_flat_bytes(&flat, &codecs, &test_limits)
-            .expect("PackTables::from_flat_bytes must decode pack accepted by builder");
-        assert_eq!(tables.manifest.len(), want_versions);
-        assert_eq!(tables.objects.len(), want_objs);
-        if let Some(expected_peak) = want_peak {
-            assert_eq!(
-                tables
-                    .flat_open_peak_alloc_bytes(meta_codec, &codecs)
-                    .unwrap(),
-                expected_peak,
-                "decoded PackTables must match exact open-time peak"
-            );
+        // 1. Eager decoder (PackTables::from_flat_bytes) MUST never exceed max_total_alloc:
+        //    at exact paged boundary it returns either Ok or TooLargeForEagerDecode.
+        match PackTables::from_flat_bytes(&flat, &codecs, &test_limits) {
+            Ok(tables) => {
+                assert_eq!(tables.manifest.len(), want_versions);
+                assert_eq!(tables.objects.len(), want_objs);
+            }
+            Err(PackError::TooLargeForEagerDecode(_)) => {}
+            Err(other) => {
+                panic!("PackTables::from_flat_bytes returned unexpected error: {other}");
+            }
         }
-        drop(tables);
 
-        // 2. Repack (repack_flat -> PackTables::from_flat_bytes -> PackBuilder) MUST succeed
+        // 2. Paged repack (`repack_flat` -> paged `PackReader` -> `PackBuilder`) MUST succeed
         //    under the same limits and remain readable bit-for-bit.
         if check_repack {
             let (repacked, _) = repack_flat(
@@ -1354,13 +1363,13 @@ fn run_exact_boundary_suite(
     // 2. Byte-exact boundary: limit - 1 (under), limit (at), limit + 1 (over)
     let gap = limit - base_peak;
     set_exact_pad(&mut builder, gap - 1);
+    assert_eq!(measure_peak(&builder), limit - 1);
     let (flat_under_1b, _) = builder
         .build_flat()
         .expect("peak == limit - 1 must build under test limits");
     verify_all_decoders(
         flat_under_1b,
         count,
-        Some(limit - 1),
         &s_first,
         &s_mid,
         &s_last_base,
@@ -1368,20 +1377,64 @@ fn run_exact_boundary_suite(
     );
 
     set_exact_pad(&mut builder, gap);
+    assert_eq!(measure_peak(&builder), limit);
     let (flat_at_exact, _) = builder
         .build_flat()
         .expect("peak == limit (exact boundary) must build under test limits");
-    verify_all_decoders(
-        flat_at_exact,
-        count,
-        Some(limit),
-        &s_first,
-        &s_mid,
-        &s_last_base,
-        repack_all_ok,
+
+    // Repack OVER-limit checks:
+    // (a) reading exact-limit pack under tighter read_limits (limit - 1) must be refused
+    let tighter_read = Limits {
+        max_total_alloc: limit - 1,
+        ..test_limits
+    };
+    let res_repack_over_read = repack_flat(
+        &flat_at_exact,
+        &[],
+        make_opts(),
+        CodecRegistry::with_defaults(1, 1, false),
+        None,
+        &tighter_read,
+    );
+    assert!(
+        matches!(
+            res_repack_over_read,
+            Err(PackError::AllocationLimitExceeded(_))
+        ),
+        "repack_flat with read_limits == limit - 1 on peak == limit pack must fail, got {:?}",
+        res_repack_over_read.err()
+    );
+    // (b) repacking exact-limit pack + 1 loose object must be refused at write time (peak > limit)
+    let res_repack_over_write = repack_flat(
+        &flat_at_exact,
+        &[LooseObject {
+            bytes: b"one-extra-loose-object-over-limit".to_vec(),
+            aliases: vec![ManifestAlias {
+                task: "T853".to_string(),
+                slug: "boundary".to_string(),
+                version_uid: "v_over_limit".to_string(),
+                parent_version_uid: None,
+                mime: "text/plain".to_string(),
+            }],
+        }],
+        make_opts(),
+        CodecRegistry::with_defaults(1, 1, false),
+        None,
+        &test_limits,
+    );
+    assert!(
+        matches!(
+            res_repack_over_write,
+            Err(PackError::AllocationLimitExceeded(_))
+        ),
+        "repack_flat pushing peak over limit with 1 loose object must fail, got {:?}",
+        res_repack_over_write.err()
     );
 
+    verify_all_decoders(flat_at_exact, count, &s_first, &s_mid, &s_last_base, true);
+
     set_exact_pad(&mut builder, gap + 1);
+    assert_eq!(measure_peak(&builder), limit + 1);
     let res_over_1b = builder.build_flat();
     assert!(
         matches!(res_over_1b, Err(PackError::AllocationLimitExceeded(_))),
@@ -1444,13 +1497,12 @@ fn run_exact_boundary_suite(
     verify_all_decoders(
         flat_under_row,
         n_under,
-        None,
         &s_first,
         &s_mid,
         &sample_under,
-        repack_all_ok,
+        true,
     );
-    verify_all_decoders(flat_at_row, n_at, None, &s_first, &s_mid, &sample_at, true);
+    verify_all_decoders(flat_at_row, n_at, &s_first, &s_mid, &sample_at, true);
 }
 
 /// Fast exact boundary test (4 MiB, `zstd/1`, runs under every feature set):
@@ -1643,4 +1695,283 @@ fn hostile_object_stage_string_clone_bomb_rejected_at_small_bound() {
     assert_eq!(r0.stages.len(), 64);
     assert!(r0.stages[0].ptr_eq(&r0.stages[63]));
     assert!(r0.stages[0].ptr_eq(&r1.stages[0]));
+}
+
+#[cfg(feature = "pack-xz")]
+fn proc_status_kb(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field)
+            && let Some(num) = rest.split_whitespace().next()
+        {
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// AC2: Hostile stage-reference bomb with 20,000 objects x 64 stage references (79 pages, well
+/// above one 256-object page) MUST be refused cumulatively by BOTH `PackTables::from_flat_bytes`
+/// and `PackTables::decode_tables_blob` under 4 MiB and 8 MiB bounds with `TooLargeForEagerDecode`,
+/// while paged `PackReader::from_flat_with` opens cleanly under 8 MiB.
+#[test]
+fn hostile_eager_stage_bomb_20k_refused_above_single_page_bound() {
+    let b = PackBuilder::new(PackOptions::live());
+    let (mut tables, _) = b.build_tables().unwrap();
+
+    let stage_id: SharedStr = "chunk/1".into();
+    let stages_64 = vec![stage_id; 64];
+    tables.objects = (0..20_000u32)
+        .map(|i| {
+            let mut sha = [0u8; 32];
+            sha[0..4].copy_from_slice(&i.to_le_bytes());
+            ObjectRow {
+                id: i,
+                sha256: sha,
+                raw_len: 0,
+                block: 0,
+                start: 0,
+                len: 0,
+                stages: stages_64.clone(),
+                slice_chunks: Vec::new(),
+                unwrap_tree: None,
+            }
+        })
+        .collect();
+
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let tables_raw = tables.encode_tables_blob();
+    let blocks = tables.blocks.clone();
+    let flat = tables.to_flat_bytes(CODEC_ZSTD_1, &codecs).unwrap();
+    drop(tables);
+
+    // 1. 4 MiB bound (well above one 256-object page): both eager entry points MUST refuse!
+    let limits_4m = Limits {
+        max_total_alloc: 4 * 1024 * 1024,
+        ..Default::default()
+    };
+    let r_flat_4m = PackTables::from_flat_bytes(&flat, &codecs, &limits_4m);
+    assert!(
+        matches!(r_flat_4m, Err(PackError::TooLargeForEagerDecode(_))),
+        "20k x 64 stage bomb at 4 MiB must fail from_flat_bytes with TooLargeForEagerDecode, got {:?}",
+        r_flat_4m.err()
+    );
+    let r_blob_4m = PackTables::decode_tables_blob(&tables_raw, blocks.clone(), &limits_4m);
+    assert!(
+        matches!(r_blob_4m, Err(PackError::TooLargeForEagerDecode(_))),
+        "20k x 64 stage bomb at 4 MiB must fail decode_tables_blob with TooLargeForEagerDecode, got {:?}",
+        r_blob_4m.err()
+    );
+
+    // 2. 8 MiB bound (tables_raw + Vec<ObjectRow> fits, so refusal proves cumulative charging
+    //    across >10 materialized 256-object pages!): both eager entry points MUST refuse!
+    let limits_8m = Limits {
+        max_total_alloc: 8 * 1024 * 1024,
+        ..Default::default()
+    };
+    let r_flat_8m = PackTables::from_flat_bytes(&flat, &codecs, &limits_8m);
+    assert!(
+        matches!(
+            r_flat_8m,
+            Err(PackError::TooLargeForEagerDecode("object stages"))
+        ),
+        "20k x 64 stage bomb at 8 MiB must fail mid-page-loop on object stages, got {:?}",
+        r_flat_8m.err()
+    );
+    let r_blob_8m = PackTables::decode_tables_blob(&tables_raw, blocks, &limits_8m);
+    assert!(
+        matches!(
+            r_blob_8m,
+            Err(PackError::TooLargeForEagerDecode("object stages"))
+        ),
+        "20k x 64 stage bomb at 8 MiB must fail decode_tables_blob on object stages, got {:?}",
+        r_blob_8m.err()
+    );
+
+    // 3. Paged PackReader opens the exact same pack cleanly under 8 MiB!
+    let reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        limits_8m,
+    )
+    .expect("paged PackReader must open 20k x 64 pack cleanly under 8 MiB");
+    assert_eq!(reader.object_count(), 20_000);
+}
+
+/// AC2: Reviewer's exact 542 KB hostile pack (500,000 objects x 64 stage references each)
+/// MUST be refused cumulatively by `PackTables::from_flat_bytes` under `Limits::default()`
+/// (256 MiB) with `TooLargeForEagerDecode`, while paged `PackReader` opens cleanly.
+#[cfg(feature = "pack-xz")]
+#[test]
+fn hostile_eager_stage_bomb_500k_refused_at_default_limits() {
+    let b = PackBuilder::new(PackOptions::live());
+    let (mut tables, _) = b.build_tables().unwrap();
+
+    let stage_id: SharedStr = "chunk/1".into();
+    let stages_64 = vec![stage_id; 64];
+    tables.objects = (0..500_000u32)
+        .map(|i| {
+            let mut sha = [0u8; 32];
+            sha[0..4].copy_from_slice(&i.to_le_bytes());
+            ObjectRow {
+                id: i,
+                sha256: sha,
+                raw_len: 0,
+                block: 0,
+                start: 0,
+                len: 0,
+                stages: stages_64.clone(),
+                slice_chunks: Vec::new(),
+                unwrap_tree: None,
+            }
+        })
+        .collect();
+
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let flat = tables.to_flat_bytes(CODEC_ZSTD_1, &codecs).unwrap();
+    drop(tables);
+    assert!(
+        flat.len() < 1024 * 1024,
+        "500k x 64 hostile flat pack should compress under 1 MiB, got {} bytes",
+        flat.len()
+    );
+
+    let rss_before = proc_status_kb("VmRSS:").unwrap_or(0);
+    let res = PackTables::from_flat_bytes(&flat, &codecs, &Limits::default());
+    let rss_after = proc_status_kb("VmRSS:").unwrap_or(0);
+    let hwm = proc_status_kb("VmHWM:").unwrap_or(0);
+    eprintln!(
+        "[T853 hostile_500k_x_64] flat_bytes={} rss_before_kb={} rss_after_kb={} rss_delta_kb={} vmhwm_kb={} err={:?}",
+        flat.len(),
+        rss_before,
+        rss_after,
+        rss_after.saturating_sub(rss_before),
+        hwm,
+        res.as_ref().err()
+    );
+    assert!(
+        matches!(res, Err(PackError::TooLargeForEagerDecode("object stages"))),
+        "500k x 64 hostile pack at default limits must fail with TooLargeForEagerDecode(object stages), got {:?}",
+        res.err()
+    );
+
+    // Paged PackReader opens the same pack cleanly under Limits::default().
+    let reader = PackReader::from_flat_owned(flat)
+        .expect("paged PackReader must open 500k x 64 pack cleanly under default limits");
+    assert_eq!(reader.object_count(), 500_000);
+}
+
+/// Option A parity regression: 870,000 distinct small versions MUST build under `Limits::default()`,
+/// open and read bit-for-bit via paged `PackReader`, repack cleanly via paged `repack_flat`, and
+/// return `PackError::TooLargeForEagerDecode` (without exceeding the 256 MiB budget) when passed
+/// to eager `PackTables::from_flat_bytes`.
+#[cfg(feature = "pack-xz")]
+#[test]
+fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
+    let default_limits = Limits::default();
+    let make_opts = || {
+        let mut opts = PackOptions::live();
+        opts.block_codec = CODEC_RAW_1.to_string();
+        opts.meta_codec = CODEC_RAW_1.to_string();
+        opts.enable_unwrap = false;
+        opts.enable_chunk = false;
+        opts.enable_objref = false;
+        opts.enable_ids = false;
+        opts.enable_wrt = false;
+        opts.pack_search = SearchIndexConfig::disabled();
+        opts.external_search = SearchIndexConfig::disabled();
+        opts
+    };
+
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let mut builder = PackBuilder::with_codecs(make_opts(), codecs.clone());
+    let mut first_sample = None;
+    let mut mid_sample = None;
+    let mut last_sample = None;
+
+    for i in 0..870_000usize {
+        let mut body = [0u8; 16];
+        body[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        body[8..16]
+            .copy_from_slice(&((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+        let body_vec = body.to_vec();
+        let sha = builder.add_version(
+            "T853",
+            "repack870k",
+            format!("v{i}"),
+            None,
+            "text/plain",
+            body_vec.clone(),
+        );
+        if i == 0 {
+            first_sample = Some((sha, body_vec));
+        } else if i == 435_000 {
+            mid_sample = Some((sha, body_vec));
+        } else if i == 869_999 {
+            last_sample = Some((sha, body_vec));
+        }
+    }
+
+    let (flat, _) = builder
+        .build_flat()
+        .expect("870,000 small versions must build under Limits::default()");
+    drop(builder);
+
+    let s_first = first_sample.unwrap();
+    let s_mid = mid_sample.unwrap();
+    let s_last = last_sample.unwrap();
+
+    // 1. Paged PackReader opens and reads samples bit-for-bit under Limits::default().
+    {
+        let mut reader = PackReader::from_flat_with(
+            &flat,
+            codecs.clone(),
+            StageRegistry::default(),
+            default_limits,
+        )
+        .expect("paged PackReader must open 870k-version pack under default limits");
+        assert_eq!(reader.list_manifest().len(), 870_000);
+        assert_eq!(reader.object_count(), 870_000);
+        for (sha, want) in [&s_first, &s_mid, &s_last] {
+            assert_eq!(
+                reader.read(sha, None, &default_limits),
+                ReadOutcome::Found(want.clone())
+            );
+        }
+    }
+
+    // 2. Eager PackTables::from_flat_bytes refuses cleanly with TooLargeForEagerDecode
+    //    (cannot materialize 870k ObjectRows + 870k ManifestRows within 256 MiB).
+    let rss_before = proc_status_kb("VmRSS:").unwrap_or(0);
+    let eager_res = PackTables::from_flat_bytes(&flat, &codecs, &default_limits);
+    let rss_after = proc_status_kb("VmRSS:").unwrap_or(0);
+    eprintln!(
+        "[T853 eager_870k] rss_before_kb={} rss_after_kb={} rss_delta_kb={} err={:?}",
+        rss_before,
+        rss_after,
+        rss_after.saturating_sub(rss_before),
+        eager_res.as_ref().err()
+    );
+    assert!(
+        matches!(eager_res, Err(PackError::TooLargeForEagerDecode(_))),
+        "870k-version pack must return TooLargeForEagerDecode in eager from_flat_bytes, got {:?}",
+        eager_res.err()
+    );
+
+    // 3. Paged repack_flat succeeds under Limits::default() and remains readable bit-for-bit!
+    let (repacked, _) = repack_flat(&flat, &[], make_opts(), codecs, None, &default_limits)
+        .expect("repack_flat must succeed on 870k-version pack under Limits::default()");
+    drop(flat);
+
+    let mut repacked_reader = PackReader::from_flat_owned(repacked)
+        .expect("paged PackReader must open repacked 870k-version pack under default limits");
+    assert_eq!(repacked_reader.list_manifest().len(), 870_000);
+    assert_eq!(repacked_reader.object_count(), 870_000);
+    for (sha, want) in [&s_first, &s_mid, &s_last] {
+        assert_eq!(
+            repacked_reader.read(sha, None, &default_limits),
+            ReadOutcome::Found(want.clone())
+        );
+    }
 }

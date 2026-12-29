@@ -224,6 +224,10 @@ pub enum PackError {
     OutOfRangeOrdinal(&'static str),
     /// A declared length or count exceeded [`Limits`], preventing memory exhaustion.
     AllocationLimitExceeded(&'static str),
+    /// Pack opened cleanly under paged [`Limits`], but eagerly materializing all object rows at
+    /// once in [`crate::pack::PackTables::from_flat_bytes`] or `decode_tables_blob` exceeded
+    /// `Limits::max_total_alloc`; use the paged [`crate::pack::PackReader`] instead.
+    TooLargeForEagerDecode(&'static str),
     /// Malformed LEB128 varint (overflow or truncated).
     InvalidVarint,
     /// Malformed UTF-8 string in metadata or stage/codec id.
@@ -269,6 +273,10 @@ impl fmt::Display for PackError {
             PackError::AllocationLimitExceeded(what) => {
                 write!(f, "allocation limit exceeded: {what}")
             }
+            PackError::TooLargeForEagerDecode(what) => write!(
+                f,
+                "pack too large for eager PackTables materialization ({what}); use the paged PackReader (PackReader::from_flat_source or PackReader::from_flat_owned)"
+            ),
             PackError::InvalidVarint => write!(f, "invalid LEB128 varint"),
             PackError::InvalidUtf8 => write!(f, "invalid UTF-8 in LTXP metadata"),
             PackError::StageDecodeFailed(msg) => write!(f, "stage decode failed: {msg}"),
