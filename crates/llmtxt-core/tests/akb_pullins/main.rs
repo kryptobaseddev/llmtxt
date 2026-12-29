@@ -128,19 +128,31 @@ fn main() -> Result<(), &'static str> {
     }
     let count = |result| receipts.iter().filter(|s| s["result"] == result).count();
     let (pass, fail, unsupported) = (count("pass"), count("fail"), count("unsupported"));
-    if pass + fail + unsupported != 46 {
+    // Host-only steps still have a graded renderer projection.
+    let projected = |matches: bool| {
+        receipts
+            .iter()
+            .filter(|s| s["observed"]["projectionMatches"] == matches)
+            .count()
+    };
+    let (render_pass, render_fail) = (projected(true), projected(false));
+    if pass + fail + unsupported != 46 || render_pass + render_fail != 46 {
         return Err("missing step receipt");
     }
     let report = json!({
         "moduleRevision": module, "testRevision": harness, "fixtureSha256": DIGEST,
         "inputControls": { "wrongDigestRejected": wrong_digest, "malformedFixtureRejected": malformed },
-        "surface": "pure module", "summary": { "pass":pass, "fail":fail, "unsupported":unsupported },
+        "surface": "pure module",
+        "summary": {
+            "pass":pass, "fail":fail, "unsupported":unsupported,
+            "rendererOnly": { "pass":render_pass, "fail":render_fail, "unsupported":0 }
+        },
         "steps":receipts,
     });
     serde_json::to_writer_pretty(io::stdout().lock(), &report)
         .map_err(|_| "receipt write failed")?;
     println!();
-    if fail != 0 {
+    if fail != 0 || render_fail != 0 {
         return Err("pull-in assertions failed, inspect the private step receipts");
     }
     Ok(())
