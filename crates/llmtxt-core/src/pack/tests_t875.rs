@@ -1244,3 +1244,356 @@ fn atlas_read_address_resolves_document_section_heading_and_block_with_sha256() 
     assert_eq!(r_br.bytes, b"# Architecture Overview");
     assert_eq!(r_br.sha256, Some(sha256_bytes(b"# Architecture Overview")));
 }
+
+/// Fault A regression test (fails before fix):
+/// - `pack_digest` must cover what the index indexes so embedding `index_web/1` does not
+///   invalidate its own stamped digest.
+/// - `repack_flat` must drop or rebuild `index_web/1` (never copy a stale index whose object
+///   ordinals now point to different documents).
+/// - Looking up every document after build + repack must return the exact right bytes.
+#[test]
+fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document() {
+    let mut b = PackBuilder::new(PackOptions::live());
+    let mut expected_bodies: Vec<(String, String, Vec<u8>)> = Vec::new();
+    for i in 0..10usize {
+        let slug = format!("doc-{i}");
+        let body = format!("# Document {i}\nOriginal v1 content for T1/{slug}.\n").into_bytes();
+        b.add_version(
+            "T1",
+            slug.clone(),
+            "v1",
+            None,
+            "text/markdown",
+            body.clone(),
+        );
+        expected_bodies.push((format!("T1/{slug}"), "v1".to_string(), body));
+    }
+    let (tables, _) = b.build_tables().expect("build initial tables");
+    let web = IndexWeb::rebuild_strict(
+        &tables,
+        &[],
+        None,
+        &Limits::default(),
+        IndexProfile::Default,
+    )
+    .expect("build initial IndexWeb");
+
+    let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
+    let embedded = web
+        .encode_compact(Some(&pack_shas))
+        .expect("encode compact");
+    let mut tables_with_idx = tables.clone();
+    tables_with_idx
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), embedded));
+
+    // Stamped digest must match the pack that actually holds the index.
+    assert_eq!(
+        pack_digest(&tables_with_idx),
+        web.pack_digest,
+        "stamped pack_digest must match the pack that holds index_web/1"
+    );
+
+    let flat_with_idx = tables_with_idx
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .expect("serialize flat pack with index");
+
+    // Repack with a new version of T1/doc-0 plus a new document T1/doc-10 so object ordinals shift.
+    let doc0_v2 = b"# Document 0\nUpdated v2 content for T1/doc-0 after repack.\n".to_vec();
+    let doc10_v1 = b"# Document 10\nNewly added document T1/doc-10 after repack.\n".to_vec();
+    expected_bodies[0] = ("T1/doc-0".to_string(), "v2".to_string(), doc0_v2.clone());
+    expected_bodies.push(("T1/doc-10".to_string(), "v1".to_string(), doc10_v1.clone()));
+
+    let loose = vec![
+        LooseObject {
+            bytes: doc0_v2,
+            aliases: vec![ManifestAlias {
+                task: "T1".to_string(),
+                slug: "doc-0".to_string(),
+                version_uid: "v2".to_string(),
+                parent_version_uid: Some("v1".to_string()),
+                mime: "text/markdown".to_string(),
+                cold: false,
+            }],
+        },
+        LooseObject {
+            bytes: doc10_v1,
+            aliases: vec![ManifestAlias {
+                task: "T1".to_string(),
+                slug: "doc-10".to_string(),
+                version_uid: "v1".to_string(),
+                parent_version_uid: None,
+                mime: "text/markdown".to_string(),
+                cold: false,
+            }],
+        },
+    ];
+
+    let (repacked_flat, _) = repack_flat(
+        &flat_with_idx,
+        &loose,
+        PackOptions::live(),
+        CodecRegistry::default(),
+        None,
+        &Limits::default(),
+    )
+    .expect("repack_flat");
+
+    let mut repacked_reader =
+        PackReader::from_flat_owned(repacked_flat.clone()).expect("open repacked flat");
+    let repacked_web = if let Some(blob) = repacked_reader.meta_get(INDEX_WEB_META_KEY) {
+        IndexWeb::decode_compact(
+            blob,
+            Some(&repacked_reader.list_objects()),
+            &Limits::default(),
+        )
+        .expect("if repack retains index_web/1, it must be freshly rebuilt and valid")
+    } else {
+        let repacked_tables = PackTables::from_flat_bytes(
+            &repacked_flat,
+            &CodecRegistry::default(),
+            &Limits::default(),
+        )
+        .expect("reopen repacked tables");
+        IndexWeb::rebuild_strict(
+            &repacked_tables,
+            &[],
+            None,
+            &Limits::default(),
+            IndexProfile::Default,
+        )
+        .expect("rebuild after repack dropped stale index")
+    };
+
+    for (doc_id, expected_ver, expected_body) in &expected_bodies {
+        let lk = lookup(
+            &repacked_web,
+            &mut repacked_reader,
+            doc_id,
+            8192,
+            None,
+            None,
+            &Limits::default(),
+        );
+        assert_eq!(
+            lk.stop_reason,
+            StopReason::Complete,
+            "lookup {doc_id} after repack failed: {:?}",
+            lk.error
+        );
+        assert_eq!(
+            lk.version_uid.as_deref(),
+            Some(expected_ver.as_str()),
+            "lookup {doc_id} returned wrong version"
+        );
+        assert_eq!(
+            lk.body, *expected_body,
+            "lookup {doc_id} returned wrong document bytes after repack"
+        );
+    }
+}
+
+/// Fault B regression test (fails before fix):
+/// `read_address` on LMD section IDs must follow `crate::lmd::scan(text).sections` rules
+/// (LF-only splitting, `~n` duplicate suffixes, `# ` headings inside `## ` sections, `## ` lines
+/// inside code fences, and Unicode `\p{L}\p{N}` slugging).
+#[test]
+fn atlas_read_address_matches_lmd_sections_including_duplicates_h1_fences_and_lf_rules() {
+    let tricky_doc = concat!(
+        "# Top Title\n\n",
+        "Preamble text.\n\n",
+        "## Notes\nFirst notes body.\n\n",
+        "## Notes\nSecond duplicate notes body.\n\n",
+        "## Notes\nThird duplicate notes body.\n\n",
+        "## Before H1\nText before an H1.\n\n",
+        "# Mid-Document H1\nStill inside h-before-h1 per lmd::sections().\n\n",
+        "## Fenced Example\n```markdown\n## Inside Fence\nCode body.\n```\n\n",
+        "## Cafe\u{0301} & Lone\rCR\nUnicode combining mark and lone CR in heading.\n",
+    );
+    let direct_h2_doc = "## Direct Start\nNo s0 preamble here.\n\n## Second\nTail.\n";
+
+    let mut b = PackBuilder::new(PackOptions::live());
+    b.add_version(
+        "T876",
+        "tricky",
+        "v1",
+        None,
+        "text/markdown",
+        tricky_doc.as_bytes().to_vec(),
+    );
+    b.add_version(
+        "T876",
+        "direct",
+        "v1",
+        None,
+        "text/markdown",
+        direct_h2_doc.as_bytes().to_vec(),
+    );
+    let (tables, _) = b.build_tables().unwrap();
+    let web = IndexWeb::rebuild(&tables, &[], None, &Limits::default()).unwrap();
+    let mut reader = PackReader::from_tables(tables).unwrap();
+
+    for (doc_id, text) in [("T876/tricky", tricky_doc), ("T876/direct", direct_h2_doc)] {
+        let scanned = crate::lmd::scan(text);
+        assert!(!scanned.sections.is_empty());
+        for sec in &scanned.sections {
+            let addr = format!("{doc_id}#{}", sec.id);
+            let res = read_address(
+                &web,
+                &mut reader,
+                &addr,
+                65_536,
+                None,
+                None,
+                &Limits::default(),
+            );
+            let expected = &text.as_bytes()[sec.span.clone()];
+            assert_eq!(
+                res.stop_reason,
+                StopReason::Complete,
+                "section {addr} must return Complete, got {:?}",
+                res.stop_reason
+            );
+            assert_eq!(
+                res.bytes, expected,
+                "section {addr} bytes must match lmd::scan().sections span exactly"
+            );
+            assert_eq!(
+                res.sha256,
+                Some(sha256_bytes(expected)),
+                "section {addr} sha256 mismatch"
+            );
+        }
+    }
+
+    // Document starting directly with `## ` has no `s0` preamble section.
+    let missing_s0 = read_address(
+        &web,
+        &mut reader,
+        "T876/direct#s0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(missing_s0.stop_reason, StopReason::NotFound);
+}
+
+/// Fault F regression test (fails before fix):
+/// A tiny hostile compact index blob (~162 bytes compressed) that clones a 4 KiB doc_id across
+/// tens of thousands of `refs` edges must be charged against `Limits::max_total_alloc` and
+/// rejected with `PackError::AllocationLimitExceeded`.
+#[test]
+fn index_web_decode_compact_rejects_hostile_ref_amplification_bomb() {
+    use crate::pack::error::{encode_len_prefixed, encode_varint_u32, encode_varint_u64};
+    use std::io::Cursor;
+
+    let mut payload = Vec::new();
+    // 0. skipped = 0
+    encode_varint_u32(0, &mut payload);
+    // 1. extra_shas = 1, str_dict = 1 ("x")
+    encode_varint_u32(1, &mut payload);
+    payload.extend_from_slice(&[0x11; 32]);
+    encode_varint_u32(1, &mut payload);
+    encode_len_prefixed(b"x", &mut payload);
+    // 2. documents = 1 with a 4096-byte doc_id
+    let big_doc_id = vec![b'a'; 4096];
+    encode_varint_u32(1, &mut payload);
+    encode_len_prefixed(&big_doc_id, &mut payload);
+    encode_varint_u32(0, &mut payload); // task idx
+    payload.push(1); // non-canonical slug
+    encode_len_prefixed(b"s", &mut payload);
+    encode_varint_u32(0, &mut payload); // kind idx
+    encode_varint_u32(0, &mut payload); // mime idx
+    encode_len_prefixed(b"v1", &mut payload);
+    encode_varint_u32(0, &mut payload); // head_sha idx
+    encode_varint_u64(1, &mut payload); // head_size
+    encode_varint_u32(1, &mut payload); // version_count
+    payload.push(0); // cold
+    encode_varint_u32(0, &mut payload); // links_in
+    encode_varint_u32(0, &mut payload); // links_out
+    encode_varint_u32(0, &mut payload); // updated_rank
+    // extra_docs = 0
+    encode_varint_u32(0, &mut payload);
+    // 3. versions = 0
+    encode_varint_u32(0, &mut payload);
+    // 4. composition = 0
+    encode_varint_u32(0, &mut payload);
+    // 5. version_changes = 0
+    encode_varint_u32(0, &mut payload);
+    // 6. blocks = 0
+    encode_varint_u32(0, &mut payload);
+    // 7. refs = 80_000 edges cloning big_doc_id twice per edge (~655 MB of String clones!)
+    let n_refs = 80_000u32;
+    encode_varint_u32(n_refs, &mut payload);
+    for _ in 0..n_refs {
+        encode_varint_u32(0, &mut payload); // from delta = 0 -> doc 0
+        encode_varint_u32(0, &mut payload); // to = doc 0
+        encode_varint_u32(0, &mut payload); // kind = str 0
+    }
+    // 8. identifiers = 0, 9. ident_refs = 0, 10. search_index = 0
+    encode_varint_u32(0, &mut payload);
+    encode_varint_u32(0, &mut payload);
+    encode_varint_u32(0, &mut payload);
+
+    let compressed = zstd::encode_all(Cursor::new(&payload), 19).expect("compress hostile bomb");
+    let digest = [0x42u8; 32];
+    let mut blob = Vec::with_capacity(46 + compressed.len());
+    blob.extend_from_slice(b"LTXIDX1\0");
+    blob.extend_from_slice(&digest);
+    blob.push(1); // Default profile
+    blob.push(1); // complete = true
+    blob.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&compressed);
+
+    assert!(
+        blob.len() < 512,
+        "hostile index bomb should compress under 512 bytes, got {}",
+        blob.len()
+    );
+
+    let tight_limits = Limits {
+        max_total_alloc: 4 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let res_tight = IndexWeb::decode_compact(&blob, None, &tight_limits);
+    assert!(
+        matches!(res_tight, Err(PackError::AllocationLimitExceeded(_))),
+        "hostile ref bomb must be rejected under tight max_total_alloc, got {:?}",
+        res_tight.err()
+    );
+
+    let res_default = IndexWeb::decode_compact(&blob, None, &Limits::default());
+    assert!(
+        matches!(res_default, Err(PackError::AllocationLimitExceeded(_))),
+        "hostile 655 MB ref bomb must be rejected under Limits::default(), got {:?}",
+        res_default.err()
+    );
+}
+
+/// Fault G regression test (fails before fix):
+/// `links` and `backlinks` of a nonexistent (or unauthorized) document must return
+/// `StopReason::NotFound`, never `StopReason::Complete` with 0 items.
+#[test]
+fn atlas_links_and_backlinks_of_nonexistent_document_return_not_found() {
+    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+
+    let missing_out = links(&web, "T875/nonexistent-doc", None, None, 4096, None);
+    assert_eq!(missing_out.stop_reason, StopReason::NotFound);
+    assert_eq!(missing_out.total_matching, 0);
+    assert!(missing_out.items.is_empty());
+
+    let missing_in = backlinks(&web, "T875/nonexistent-doc", None, None, 4096, None);
+    assert_eq!(missing_in.stop_reason, StopReason::NotFound);
+    assert_eq!(missing_in.total_matching, 0);
+    assert!(missing_in.items.is_empty());
+
+    // Unauthorized document must also return NotFound (never Complete with 0)
+    let mut allowed = HashSet::new();
+    allowed.insert("T875/alpha".to_string());
+    let unauth_out = links(&web, "SECRET/private", None, None, 4096, Some(&allowed));
+    assert_eq!(unauth_out.stop_reason, StopReason::NotFound);
+    let unauth_in = backlinks(&web, "SECRET/private", None, None, 4096, Some(&allowed));
+    assert_eq!(unauth_in.stop_reason, StopReason::NotFound);
+}
