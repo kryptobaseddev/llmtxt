@@ -711,8 +711,8 @@ exports.cosine_similarity_wasm = cosine_similarity_wasm;
  * * `state`  — current state bytes (may be empty for a new section).
  * * `update` — incoming Loro update or snapshot bytes from a client.
  *
- * # Returns
- * New snapshot bytes suitable for persisting, or empty vec on decode error.
+ * # Errors
+ * Returns an error for invalid input, missing dependencies or a failed export.
  * @param {Uint8Array} state
  * @param {Uint8Array} update
  * @returns {Uint8Array}
@@ -723,6 +723,9 @@ function crdt_apply_update(state, update) {
     const ptr1 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
     const len1 = WASM_VECTOR_LEN;
     const ret = wasm.crdt_apply_update(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
     var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v3;
@@ -800,6 +803,9 @@ function crdt_merge_updates_wasm(packed) {
     const ptr0 = passArray8ToWasm0(packed, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.crdt_merge_updates_wasm(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
     var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v2;

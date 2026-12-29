@@ -284,8 +284,8 @@ export function cosine_similarity_wasm(a_json: string, b_json: string): number;
  * * `state`  — current state bytes (may be empty for a new section).
  * * `update` — incoming Loro update or snapshot bytes from a client.
  *
- * # Returns
- * New snapshot bytes suitable for persisting, or empty vec on decode error.
+ * # Errors
+ * Returns an error for invalid input, missing dependencies or a failed export.
  */
 export function crdt_apply_update(state: Uint8Array, update: Uint8Array): Uint8Array;
 
