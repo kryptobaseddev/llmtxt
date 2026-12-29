@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -80,6 +80,15 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+        ports:
+          - 6379:6379
     env:
       DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_test
     steps:
@@ -119,6 +128,19 @@ jobs:
       - name: Lint (backend)
         working-directory: apps/backend
         run: pnpm run lint
+
+      - name: Backend tests
+        working-directory: apps/backend
+        timeout-minutes: 10
+        env:
+          NODE_ENV: test
+          DATABASE_URL: ${{ env.DATABASE_URL_PG }}
+          SEMANTIC_BACKEND: pgvector
+          REDIS_TEST_URL: redis://localhost:6379
+          # observability-smoke.test.ts requires the deployed Railway stack.
+        run: |
+          pnpm run db:migrate
+          pnpm run test
 
       # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
       # Re-enable after April 2026 when the version aligns with the calendar again

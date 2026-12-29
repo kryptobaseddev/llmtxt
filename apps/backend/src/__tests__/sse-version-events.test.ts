@@ -21,6 +21,9 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import { apiKeys, documents, users } from '../db/schema-pg.js';
+import { generateApiKey } from '../utils/api-keys.js';
 
 // ── Skip if no PG ─────────────────────────────────────────────────────────────
 if (!process.env.DATABASE_URL_PG) {
@@ -30,6 +33,10 @@ if (!process.env.DATABASE_URL_PG) {
   );
   process.exit(0);
 }
+
+// Route handlers and the SDK must use the same migrated test database.
+process.env.DATABASE_URL = process.env.DATABASE_URL_PG;
+const { db } = await import('../db/index.js');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -127,9 +134,18 @@ describe('SSE version event live-push (T724)', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let app: any;
   let baseUrl: string;
-  const apiKey = process.env.LLMTXT_API_KEY ?? 'test-key';
+  const ownerId = randomBytes(16).toString('hex');
+  const { rawKey: apiKey, keyHash, keyPrefix } = generateApiKey();
 
   before(async () => {
+    const now = new Date();
+    await db.insert(users).values({
+      id: ownerId, email: `${ownerId}@test.local`, createdAt: now, updatedAt: now,
+    });
+    await db.insert(apiKeys).values({
+      id: randomBytes(16).toString('hex'), userId: ownerId, name: 'SSE test',
+      keyHash, keyPrefix, createdAt: now.getTime(), updatedAt: now.getTime(),
+    });
     app = await buildApp();
     await app.listen({ port: 0, host: '127.0.0.1' });
     const addr = app.server.address();
@@ -137,7 +153,13 @@ describe('SSE version event live-push (T724)', () => {
   });
 
   after(async () => {
-    await app.close();
+    try {
+      await app?.close();
+      await db.delete(documents).where(eq(documents.ownerId, ownerId));
+      await db.delete(users).where(eq(users.id, ownerId));
+    } finally {
+      await db.$client.end();
+    }
   });
 
   // ── T724-1: version.created event delivered within 10s ───────────────────────
@@ -159,12 +181,7 @@ describe('SSE version event live-push (T724)', () => {
       }),
     });
 
-    // If compress fails, the server may not be fully wired — skip gracefully
-    if (!createRes.ok) {
-      const body = await createRes.text();
-      console.warn(`[sse-version-events.test] compress failed (${createRes.status}): ${body} — skipping`);
-      return;
-    }
+    if (!createRes.ok) assert.fail(`POST /compress failed (${createRes.status}): ${await createRes.text()}`);
 
     const doc = await createRes.json() as { slug: string };
     const docSlug = doc.slug;
@@ -296,10 +313,7 @@ describe('SSE version event live-push (T724)', () => {
       }),
     });
 
-    if (!createRes.ok) {
-      console.warn(`[sse-version-events.test] compress failed — skipping replay test`);
-      return;
-    }
+    if (!createRes.ok) assert.fail(`POST /compress failed (${createRes.status}): ${await createRes.text()}`);
 
     const doc = await createRes.json() as { slug: string };
     const docSlug = doc.slug;
@@ -318,17 +332,15 @@ describe('SSE version event live-push (T724)', () => {
       }),
     });
 
-    if (!putRes.ok) {
-      console.warn(`[sse-version-events.test] PUT failed (${putRes.status}) — skipping replay test`);
-      return;
-    }
+    if (!putRes.ok) assert.fail(`PUT /documents/${docSlug} failed (${putRes.status}): ${await putRes.text()}`);
 
-    // 3. Now open SSE with no since= (should get the version event in catch-up)
+    // 3. Resume after document.created (seq 1) to catch up on the version.
     const sseAbort = new AbortController();
     const sseRes = await fetch(
       `${baseUrl}/api/v1/documents/${docSlug}/events/stream`,
       {
         headers: {
+          'Last-Event-ID': '1',
           'Accept': 'text/event-stream',
           'Authorization': `Bearer ${apiKey}`,
         },
