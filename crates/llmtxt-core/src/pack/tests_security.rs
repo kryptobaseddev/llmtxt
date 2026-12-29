@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::pack::error::{encode_len_prefixed, encode_varint_u32, encode_varint_u64};
-use crate::pack::unwrap::{StoredUnwrapNode, StoredUnwrapTree};
+use crate::pack::unwrap::{StoredUnwrapTree, StoredZipNode};
 use std::collections::HashMap;
 
 struct PropRng(u64);
@@ -160,44 +160,44 @@ fn verify_prop_case(specs: &[PropObjSpec]) -> Result<(), String> {
     opts.pack_search = SearchIndexConfig::disabled();
     opts.external_search = SearchIndexConfig::disabled();
 
-    let mut build_from =
-        |order: &[usize]| -> Result<(Vec<u8>, PackTables, PropFakeSource), String> {
-            let mut b = PackBuilder::new(opts.clone());
-            let mut src = PropFakeSource::new();
-            for &i in order {
-                let sp = &specs[i];
-                if let Some(ref loc) = sp.external_loc {
-                    src.insert("fake", loc.clone(), sp.bytes.clone());
-                    b.add_external_object("fake", loc.clone(), sp.bytes.clone());
-                } else if let Some((ref t, ref s, ref v, ref p)) = sp.manifest {
-                    b.add_version(
-                        t,
-                        s,
-                        v,
-                        p.clone(),
-                        "application/octet-stream",
-                        sp.bytes.clone(),
-                    );
-                } else {
-                    b.add_object(sp.bytes.clone());
-                }
+    let build_from = |order: &[usize]| -> Result<(Vec<u8>, PackTables, PropFakeSource), String> {
+        let mut b = PackBuilder::new(opts.clone());
+        let mut src = PropFakeSource::new();
+        for &i in order {
+            let sp = &specs[i];
+            if let Some(ref loc) = sp.external_loc {
+                src.insert("fake", loc.clone(), sp.bytes.clone());
+                b.add_external_object("fake", loc.clone(), sp.bytes.clone());
+            } else if let Some((ref t, ref s, ref v, ref p)) = sp.manifest {
+                b.add_version(
+                    t,
+                    s,
+                    v,
+                    p.clone(),
+                    "application/octet-stream",
+                    sp.bytes.clone(),
+                );
+            } else {
+                b.add_object(sp.bytes.clone());
             }
-            let (tables, _) = b.build_tables().map_err(|e| format!("build_tables: {e}"))?;
-            let (flat, _) = b.build_flat().map_err(|e| format!("build_flat: {e}"))?;
-            Ok((flat, tables, src))
-        };
+        }
+        let (tables, _) = b.build_tables().map_err(|e| format!("build_tables: {e}"))?;
+        let (flat, _) = b.build_flat().map_err(|e| format!("build_flat: {e}"))?;
+        Ok((flat, tables, src))
+    };
 
     let fwd: Vec<usize> = (0..specs.len()).collect();
     let rev: Vec<usize> = (0..specs.len()).rev().collect();
     let (flat_fwd, tables_fwd, src_fwd) = build_from(&fwd)?;
     let (flat_rev, _, _) = build_from(&rev)?;
 
-    // Determinism across insertion order (when external vs packed upgrade doesn't conflict on same SHA)
-    let has_ext_conflict = specs.iter().any(|a| {
-        a.external_loc.is_some()
-            && specs.iter().any(|b| {
-                b.external_loc.is_none() && sha256_bytes(&b.bytes) == sha256_bytes(&a.bytes)
-            })
+    // Determinism across insertion order (when two specs with identical SHA do not specify
+    // conflicting external locators or external-vs-packed modes)
+    let has_ext_conflict = specs.iter().enumerate().any(|(i, a)| {
+        let sa = sha256_bytes(&a.bytes);
+        specs.iter().enumerate().any(|(j, b)| {
+            i != j && sha256_bytes(&b.bytes) == sa && a.external_loc != b.external_loc
+        })
     });
     if !has_ext_conflict && flat_fwd != flat_rev {
         return Err("non-deterministic flat output on reversed insertion order".into());
@@ -310,7 +310,8 @@ fn hostile_overlapping_block_regions_rejected() {
     let res = PackReader::from_flat(&hostile);
     assert!(
         matches!(res, Err(PackError::CorruptData(_))),
-        "overlapping aliased block regions must be rejected with CorruptData, got {res:?}"
+        "overlapping aliased block regions must be rejected with CorruptData, got {:?}",
+        res.err()
     );
 }
 
@@ -372,8 +373,8 @@ fn hostile_unwrap_skeleton_bomb_rejected() {
     let (mut tables, _) = b.build_tables().unwrap();
 
     // Attach a crafted StoredUnwrapTree that references the 4 KiB slice 200 times (~800 KiB output!)
-    let nodes: Vec<StoredUnwrapNode> = (0..200)
-        .map(|_| StoredUnwrapNode {
+    let nodes: Vec<StoredZipNode> = (0..200)
+        .map(|_| StoredZipNode {
             parent_offset: 0,
             is_base64: false,
             zip_skeleton_slice_idx: 0,
