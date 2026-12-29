@@ -92,8 +92,8 @@ For a **full release** (npm + crates.io, both tags needed):
 # Also update crates/llmtxt-core/Cargo.toml
 sed -i "s/^version = \".*\"/version = \"${NEW_VERSION}\"/" crates/llmtxt-core/Cargo.toml
 
-# Regenerate Cargo.lock
-cargo update --workspace --precise "$NEW_VERSION" 2>/dev/null || true
+# Refresh the crate version in its lockfile
+(cd crates/llmtxt-core && cargo update --workspace)
 ```
 
 ### Step 3: Write the CHANGELOG entry
@@ -131,18 +131,53 @@ All three must exit 0 before tagging.
 ```bash
 git add packages/llmtxt/package.json packages/llmtxt/CHANGELOG.md
 # If Rust version bumped:
-git add crates/llmtxt-core/Cargo.toml Cargo.lock crates/llmtxt-core/CHANGELOG.md
+git add crates/llmtxt-core/{Cargo.toml,Cargo.lock,CHANGELOG.md}
 
 git commit -m "release(v${NEW_VERSION}): bump version and update CHANGELOG"
 ```
 
-### Step 6: Push the commit to main first
+### Step 6: Verify the release PR before merging to main
+
+Railway's root Dockerfile compiles TypeScript and copies `packages/llmtxt/wasm`.
+The SDK tests, OpenAPI, audit chain and subpath checks use that same committed
+package. Local `pnpm --filter llmtxt test` uses the files on disk as well.
+
+On every PR to main, **WASM drift check** rebuilds from `crates/llmtxt-core`
+on Ubuntu 24.04 with Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
+and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). The release
+profile strips the optional WASM `producers` metadata because wasm-bindgen
+can include a build-specific Git revision. CI compares the raw and Node
+function exports and the whole generated directory byte for byte, catching
+changes that preserve the API. **Production image WASM parity**
+builds the root Dockerfile, loads the bindings inside the final image and
+checks its exports and binary hash against the SDK test input.
+
+If the rebuild differs, check the diff and download `llmtxt-wasm` from the
+**CI** run for that PR revision. Use the pinned CI build for commits because
+runner versions and build paths can change the bytes. Start with a clean
+checkout of that PR and review the replacement files.
 
 ```bash
-git push origin main
+# RUN_ID is the number after /actions/runs/ in the CI URL.
+rebuilt=$(mktemp -d) &&
+  gh run download "$RUN_ID" -n llmtxt-wasm -D "$rebuilt" &&
+  git rm -r packages/llmtxt/wasm &&
+  mv "$rebuilt" packages/llmtxt/wasm &&
+  git add -A packages/llmtxt/wasm
+git diff --cached --stat
 ```
 
-Wait for CI (`.github/workflows/ci.yml`) to go green before tagging.
+Once the staged files match the downloaded artifact, commit them on the PR branch.
+
+```bash
+git commit -m "Refresh the verified WASM package"
+git push
+```
+
+Wait for both checks and the rest of CI to pass on the PR and on main before
+tagging. The npm job repeats the pinned rebuild and comparison before testing
+and publishing the bundled WASM. npm users need no Rust installation. The
+crates.io job tests and publishes the Rust source separately.
 
 ### Step 7: Tag — dual-tag convention
 
