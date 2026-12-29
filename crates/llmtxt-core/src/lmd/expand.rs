@@ -544,6 +544,14 @@ impl<'a> Expansion<'a> {
             }
             let mut refused = std::mem::take(&mut self.refused);
             refused.extend(self.denied_requests.drain());
+            // Every request that supplied a withdrawn document, under any alias.
+            let withdrawn = &self.withdrawn;
+            refused.extend(
+                self.granted
+                    .drain()
+                    .filter(|(_, addresses)| !addresses.is_disjoint(withdrawn))
+                    .map(|(request, _)| request),
+            );
             *self = Self {
                 refused,
                 withdrawn: std::mem::take(&mut self.withdrawn),
@@ -710,8 +718,7 @@ impl<'a> Expansion<'a> {
                 (Err(_), Some(binding)) => binding,
                 _ => continue,
             };
-            let r = item.reference(source);
-            match self.resolve_target(&r, Some(binding)) {
+            match self.resolve_target(&item.reference(source), Some(binding)) {
                 Ok(fresh) if fresh.binding == *binding => continue,
                 // Only a changed document can overrun the budget that admission
                 // stayed within. After an earlier change, this one may be innocent.
@@ -723,7 +730,6 @@ impl<'a> Expansion<'a> {
                 }
                 _ => {}
             }
-            self.denied_requests.insert(r.address.into());
             self.withdrawn.insert(binding.address.clone());
             self.tainted = true;
         }
