@@ -8,9 +8,19 @@ use std::collections::HashSet;
 fn build_atlas_fixture() -> (PackTables, Vec<u8>, Vec<RefEdgeRow>, [u8; 32], [u8; 32]) {
     let mut b = PackBuilder::new(PackOptions::live());
 
-    // Doc 1: two versions (v1 superseded, v2 in-force head) with a UUID
-    let doc1_v1 = b"# Spec Alpha\n\n## Intro\nShared intro paragraph across revisions.\n\n## Details\nOriginal v1 body with UUID 123e4567-e89b-12d3-a456-426614174000.\n".to_vec();
-    let doc1_v2 = b"# Spec Alpha\n\n## Intro\nShared intro paragraph across revisions.\n\n## Details\nUpdated v2 body with phrase atlas-unique-finding and UUID 123e4567-e89b-12d3-a456-426614174000.\n".to_vec();
+    // Doc 1: two versions (v1 superseded, v2 in-force head) > 1024 bytes so structural chunking
+    // splits unchanged Intro and modified Details into separate chunks, plus a UUID.
+    let shared_intro =
+        "Shared intro paragraph across revisions describing pack layout and navigation.\n"
+            .repeat(14);
+    let doc1_v1 = format!(
+        "# Spec Alpha\n\n## Intro\n{shared_intro}\n## Details\nOriginal v1 body with UUID 123e4567-e89b-12d3-a456-426614174000.\n"
+    )
+    .into_bytes();
+    let doc1_v2 = format!(
+        "# Spec Alpha\n\n## Intro\n{shared_intro}\n## Details\nUpdated v2 body with phrase atlas-unique-finding and UUID 123e4567-e89b-12d3-a456-426614174000.\n"
+    )
+    .into_bytes();
     let sha1_v1 = b.add_version("T875", "alpha", "v1", None, "text/markdown", doc1_v1);
     let sha1_v2 = b.add_version(
         "T875",
