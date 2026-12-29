@@ -107,7 +107,7 @@ jobs:
         working-directory: packages/llmtxt
         run: pnpm run typecheck
 
-      - name: CRDT compaction against rebuilt WASM (SQLite and PostgreSQL)
+      - name: CRDT compaction against committed WASM (SQLite and PostgreSQL)
         working-directory: apps/backend
         run: |
           node --import tsx/esm --test src/__tests__/crdt-compaction.test.ts
