@@ -8,7 +8,7 @@
  * Public API surface:
  *   - Canonical error classes (BlobTooLargeError, etc.)
  *   - Blob type interfaces (AttachBlobParams, BlobAttachment, BlobData, BlobRef, BlobOps)
- *   - WASM-backed primitives: hashBlob, validateBlobName
+ *   - Portable hashBlob and WASM-backed validateBlobName
  *   - Filesystem adapter: BlobFsAdapter
  *   - Sync-layer changeset utilities: BlobChangeset, buildBlobChangeset, applyBlobChangeset
  *
@@ -20,13 +20,12 @@ export { BlobAccessDeniedError, BlobCorruptError, BlobNameInvalidError, BlobNotF
  * Compute SHA-256 hash of raw binary data.
  *
  * Returns a lowercase hex string (64 characters).
- * Delegates to crates/llmtxt-core::hash_blob via WASM.
  * Use for content-addressing blobs — mirrors the Rust primitive exactly.
  *
  * @param data - Raw bytes to hash
  * @returns Lowercase hex SHA-256 digest (64 chars)
  */
-export { hashBlob } from "../wasm.js";
+export { hashBlob } from "../hash.js";
 export type { ApplyBlobChangesetResult, BlobChangeset, BlobRefWithDocSlug, } from "./changeset.js";
 export { applyBlobChangeset, buildBlobChangeset, incomingWinsLWW, } from "./changeset.js";
 export { BlobFsAdapter } from "./fs-adapter.js";

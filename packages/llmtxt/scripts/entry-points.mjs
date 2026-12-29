@@ -51,7 +51,12 @@ if (mode === 'time') {
     assert.equal(api.contentSimilarity('one two', 'one two'), 1);
     assert.equal(api.minHashFingerprint('abc').length, 64);
   }
-  if (name === 'llmtxt/identity') assert.equal((await api.bodyHashHex('abc')).length, 64);
+  if (name === 'llmtxt/identity') {
+    assert.equal((await api.bodyHashHex('abc')).length, 64);
+    const identity = await api.identityFromSeed(new Uint8Array(32));
+    const message = new Uint8Array([1, 2, 3]);
+    assert(await identity.verify(message, await identity.sign(message)));
+  }
   // The original synchronous schema API still works on first access.
   if (name === 'llmtxt') {
     assert.deepEqual(api.promptV1Schema.parse({ messages: [{ role: 'user', content: 'ok' }] }),
@@ -68,6 +73,9 @@ if (mode === 'time') {
   console.log(JSON.stringify({ count: files.length, deps: [...deps].sort(), builtins, core, crdt }));
 } else {
   console.log('Node', process.version, process.platform, process.arch);
+  for (const required of ['transport', 'embeddings', 'disclosure', 'crdt', 'crdt-primitives', 'identity', 'similarity', 'hash']) {
+    assert(Object.hasOwn(manifest.exports, './' + required), 'Missing llmtxt/' + required);
+  }
   for (const key of Object.keys(manifest.exports)) {
     if (key.includes('*') || key.endsWith('.wasm')) continue;
     const specifier = manifest.name + key.slice(1);
@@ -76,4 +84,23 @@ if (mode === 'time') {
     const ms = [run('time'), run('time'), run('time')].sort((a, b) => a - b)[1];
     console.log('entry', specifier, ms.toFixed(2), JSON.stringify(graph));
   }
+
+  // In the parent process WASM is enabled. Exercise the published root
+  // forwarders, including subscribeSection's synchronous socket contract.
+  const root = await import('llmtxt');
+  let socket;
+  globalThis.WebSocket = class {
+    static CONNECTING = 0;
+    readyState = 0;
+    constructor() { socket = this; }
+    close() { this.readyState = 3; }
+  };
+  const unsubscribe = root.subscribeSection('doc', 'intro', () => {});
+  assert.equal(socket.readyState, 0);
+  unsubscribe();
+  assert.equal(socket.readyState, 3);
+  const { crdt_make_state } = await import('llmtxt/crdt-primitives');
+  const stateBase64 = crdt_make_state('hello').toString('base64');
+  globalThis.fetch = async () => Response.json({ stateBase64 });
+  assert.equal(await root.getSectionText('doc', 'intro'), 'hello');
 }

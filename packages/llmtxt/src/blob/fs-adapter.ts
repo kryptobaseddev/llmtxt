@@ -113,7 +113,7 @@ export class BlobFsAdapter {
 	 *
 	 * - Validates the blob name via WASM blobNameValidate.
 	 * - Enforces maxBlobSizeBytes.
-	 * - Computes SHA-256 hash via WASM hashBlob.
+	 * - Computes SHA-256 with hashBlob.
 	 * - Writes bytes atomically to `<blobsDir>/<hash>` if not already present.
 	 * - Applies LWW: soft-deletes any existing active record for (docSlug, blobName)
 	 *   if it exists, then inserts the new record.
