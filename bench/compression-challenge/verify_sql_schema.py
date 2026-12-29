@@ -158,7 +158,7 @@ def populate_fixture_sqlite(conn: sqlite3.Connection, digest: bytes):
     )
     conn.executemany(
         "INSERT INTO refs VALUES (?,1,?,?,NULL,NULL,1)",
-        ((2 + 4*i + j, i + 3, (i + j + 1) % n + 3) for i in range(n) for j in range(4)),
+        ((2 + 4 * i + j, i + 3, (i + j + 1) % n + 3) for i in range(n) for j in range(4)),
     )
     conn.execute(
         "INSERT INTO identifiers VALUES (?,?,?,?,?,?,?)",
@@ -331,8 +331,6 @@ def split_statements(sql_block: str):
 
 
 def verify_link_plans(conn, query_blocks, params, pg_url, pg_schema):
-    if pg_url:
-        run_psql(pg_url, f"SET search_path TO {pg_schema}; ANALYZE packs, documents, refs, ref_kinds;")
     plans = {}
     failures = []
     for i, endpoint in enumerate(("to_doc_pk", "from_doc_pk")):
@@ -340,17 +338,22 @@ def verify_link_plans(conn, query_blocks, params, pg_url, pg_schema):
         qid = f"Q{i + 1}"
         details = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
         plans[qid] = {"sqlite": details}
-        if not any("SEARCH r " in line and f"{endpoint}=?" in line for line in details):
+        if not any(
+            "SEARCH r " in line and f"pack_id=? AND {endpoint}=?" in line for line in details
+        ):
             failures.append(f"{qid} SQLite did not seek refs by {endpoint}")
         if pg_url:
             plan = run_psql(
                 pg_url,
-                f"SET search_path TO {pg_schema}; EXPLAIN (ANALYZE, TIMING OFF) "
+                f"SET search_path TO {pg_schema}; EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) "
                 + bind_named_pg(sql, params),
                 tuples_only=True,
             )
             plans[qid]["postgres"] = plan.splitlines()
-            if not re.search(rf"Index Cond: .*{endpoint} =", plan):
+            if not any(
+                "Index Cond:" in line and "pack_id =" in line and f"{endpoint} =" in line
+                for line in plans[qid]["postgres"]
+            ):
                 failures.append(f"{qid} PostgreSQL did not seek refs by {endpoint}")
     if failures:
         raise AssertionError("\n".join(failures) + "\n" + json.dumps(plans, indent=2))
@@ -454,13 +457,21 @@ def main():
             pg_schema,
             require_non_empty={"Q1.1", "Q2.1", "Q3.1", "Q4.1", "Q4.2", "Q5.1"},
         )
-        link_plans = verify_link_plans(conn, query_blocks, params, args.postgres_url, pg_schema)
+        # A freshly loaded pack can have a very different join order before ANALYZE.
+        fresh = verify_link_plans(conn, query_blocks, params, args.postgres_url, pg_schema)
+        conn.execute("ANALYZE")
+        if args.postgres_url:
+            run_psql(
+                args.postgres_url,
+                f"SET search_path TO {pg_schema}; ANALYZE packs, documents, refs, ref_kinds;",
+            )
+        analyzed = verify_link_plans(conn, query_blocks, params, args.postgres_url, pg_schema)
         conn.close()
 
         report = {
             "schema_md": args.schema_md,
             "queries_verified": query_checks,
-            "fixture_link_plans": link_plans,
+            "fixture_link_plans": {"fresh": fresh, "analyzed": analyzed},
             "fixture_sqlite_bytes": sqlite_fixture_bytes,
             "fixture_postgres": (
                 measure_postgres_sizes(args.postgres_url, pg_schema) if args.postgres_url else None

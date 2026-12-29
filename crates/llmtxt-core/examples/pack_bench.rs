@@ -2218,10 +2218,27 @@ fn run_atlas_public_bench(
     };
     let prev_ver_uid = prev_ver.map(|v| v.version_uid.as_str());
 
-    let j3_outline = outline(&web_def, &j3_doc.doc_id, prev_ver_uid, None, 65_536, None);
-    let j3_outline_full = outline(&web_full, &j3_doc.doc_id, prev_ver_uid, None, 65_536, None);
+    let j3_outline = outline(
+        &web_def,
+        &reader,
+        &j3_doc.doc_id,
+        prev_ver_uid,
+        None,
+        65_536,
+        None,
+    );
+    let j3_outline_full = outline(
+        &web_full,
+        &reader,
+        &j3_doc.doc_id,
+        prev_ver_uid,
+        None,
+        65_536,
+        None,
+    );
     let j3_outline_in_pack = outline(
         &web_def_from_in_pack,
+        &reader_with_idx,
         &j3_doc.doc_id,
         prev_ver_uid,
         None,
@@ -2230,6 +2247,7 @@ fn run_atlas_public_bench(
     );
     let j3_outline_sqlite = outline(
         &web_def_from_sqlite,
+        &reader,
         &j3_doc.doc_id,
         prev_ver_uid,
         None,
@@ -2375,17 +2393,26 @@ fn run_atlas_public_bench(
         estimate_tokens(j3_doc.head_size as usize + prev_ver.map_or(0, |v| v.byte_size as usize));
 
     // Verify backlinks & entry identical across Default, Full, SQLite-loaded, and in-pack-decoded!
-    let bl_def = backlinks(&web_def, &j1_doc.doc_id, None, None, 4096, None);
-    let bl_full = backlinks(&web_full, &j1_doc.doc_id, None, None, 4096, None);
+    let bl_def = backlinks(&web_def, &reader, &j1_doc.doc_id, None, None, 4096, None);
+    let bl_full = backlinks(&web_full, &reader, &j1_doc.doc_id, None, None, 4096, None);
     let bl_in_pack = backlinks(
         &web_def_from_in_pack,
+        &reader_with_idx,
         &j1_doc.doc_id,
         None,
         None,
         4096,
         None,
     );
-    let bl_sqlite = backlinks(&web_def_from_sqlite, &j1_doc.doc_id, None, None, 4096, None);
+    let bl_sqlite = backlinks(
+        &web_def_from_sqlite,
+        &reader,
+        &j1_doc.doc_id,
+        None,
+        None,
+        4096,
+        None,
+    );
     if bl_def.items != bl_full.items
         || bl_def.items != bl_in_pack.items
         || bl_def.items != bl_sqlite.items

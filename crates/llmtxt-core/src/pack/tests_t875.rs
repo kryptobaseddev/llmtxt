@@ -167,9 +167,9 @@ fn t902_outline_and_links_reject_another_pack() {
     let web = IndexWeb::rebuild(&tables, &refs, None, &Limits::default()).unwrap();
     let (_, reader) = fragment_fixture("Same document id, different pack.");
     assert_ne!(web.pack_digest, reader.pack_digest());
-    let out = outline(&web, "T875/alpha", None, None, 4096, None);
-    let forward = links(&web, "T875/alpha", None, None, 4096, None);
-    let reverse = backlinks(&web, "T875/alpha", None, None, 4096, None);
+    let out = outline(&web, &reader, "T875/alpha", None, None, 4096, None);
+    let forward = links(&web, &reader, "T875/alpha", None, None, 4096, None);
+    let reverse = backlinks(&web, &reader, "T875/alpha", None, None, 4096, None);
     assert_eq!(
         [out.stop_reason, forward.stop_reason, reverse.stop_reason],
         [StopReason::Error; 3]
@@ -317,7 +317,7 @@ fn atlas_calls_cold_superseded_budget_cursors_and_no_none_on_budget_stop() {
 
     // 4. outline(doc, since_version) detects changed chunks with ZERO block decodes!
     reader.reset_decode_cache();
-    let out = outline(&web, "T875/alpha", Some("v1"), None, 4096, None);
+    let out = outline(&web, &reader, "T875/alpha", Some("v1"), None, 4096, None);
     assert_eq!(out.stop_reason, StopReason::Complete);
     assert_eq!(reader.blocks_decoded(), 0);
     assert!(
@@ -404,9 +404,17 @@ fn atlas_calls_cold_superseded_budget_cursors_and_no_none_on_budget_stop() {
     assert!(sr_tiny.next_cursor.is_some());
 
     // 7. links & backlinks
-    let bl = backlinks(&web, "T875/alpha", Some("depends"), None, 512, None);
+    let bl = backlinks(
+        &web,
+        &reader,
+        "T875/alpha",
+        Some("depends"),
+        None,
+        512,
+        None,
+    );
     assert_eq!(bl.total_matching, 2); // beta + private
-    let lk_out = links(&web, "T875/beta", None, None, 512, None);
+    let lk_out = links(&web, &reader, "T875/beta", None, None, 512, None);
     assert_eq!(lk_out.total_matching, 1);
     assert_eq!(lk_out.items[0].to_id, "T875/alpha");
 }
@@ -472,7 +480,16 @@ fn atlas_strict_allowed_ids_isolation() {
 
     // outline & read_address on unauthorized id -> NotFound
     assert_eq!(
-        outline(&web, "SECRET/private", None, None, 512, Some(&allowed)).stop_reason,
+        outline(
+            &web,
+            &reader,
+            "SECRET/private",
+            None,
+            None,
+            512,
+            Some(&allowed)
+        )
+        .stop_reason,
         StopReason::NotFound
     );
     assert_eq!(
@@ -516,17 +533,18 @@ fn atlas_strict_allowed_ids_isolation() {
     assert!(sr_shared.hits.iter().all(|h| h.doc_id != "SECRET/private"));
 
     // links & backlinks exclude unauthorized edges from both items and total_matching!
-    let bl = backlinks(&web, "T875/alpha", None, None, 512, Some(&allowed));
+    let bl = backlinks(&web, &reader, "T875/alpha", None, None, 512, Some(&allowed));
     assert_eq!(bl.total_matching, 1);
     assert_eq!(bl.items[0].from_id, "T875/beta");
-    let lk = links(&web, "T875/alpha", None, None, 512, Some(&allowed));
+    let lk = links(&web, &reader, "T875/alpha", None, None, 512, Some(&allowed));
     assert_eq!(lk.total_matching, 0);
     assert!(lk.items.is_empty());
 }
 
 #[test]
 fn index_web_default_profile_outline_matches_full_and_shrinks_composition() {
-    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let (tables, flat, host_refs, _, _) = build_atlas_fixture();
+    let reader = PackReader::from_flat(&flat).unwrap();
     let web_default = IndexWeb::rebuild_with_options(
         &tables,
         &host_refs,
@@ -568,8 +586,24 @@ fn index_web_default_profile_outline_matches_full_and_shrinks_composition() {
     );
 
     // outline(doc, Some("v1")) must return identical changed_since markers under Default & Full!
-    let out_def = outline(&web_default, "T875/alpha", Some("v1"), None, 4096, None);
-    let out_full = outline(&web_full, "T875/alpha", Some("v1"), None, 4096, None);
+    let out_def = outline(
+        &web_default,
+        &reader,
+        "T875/alpha",
+        Some("v1"),
+        None,
+        4096,
+        None,
+    );
+    let out_full = outline(
+        &web_full,
+        &reader,
+        "T875/alpha",
+        Some("v1"),
+        None,
+        4096,
+        None,
+    );
     assert_eq!(out_def.stop_reason, StopReason::Complete);
     assert_eq!(out_def.entries, out_full.entries);
     assert_eq!(out_def.changed_count, out_full.changed_count);
@@ -729,10 +763,10 @@ fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
     assert!(!ent.index_complete);
     let ls = list(&web, &ListFilter::default(), None, 4096, None);
     assert!(!ls.index_complete);
-    let out = outline(&web, "T875/local-doc", None, None, 4096, None);
+    let mut reader = PackReader::from_tables(tables.clone()).unwrap();
+    let out = outline(&web, &reader, "T875/local-doc", None, None, 4096, None);
     assert!(!out.index_complete);
 
-    let mut reader = PackReader::from_tables(tables.clone()).unwrap();
     let lk_ext = lookup(
         &web,
         &mut reader,
@@ -767,12 +801,14 @@ fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
 /// historical version returns `StopReason::Error`, NEVER silent 0 changed.
 #[test]
 fn atlas_outline_unknown_since_version_returns_not_found_never_zero_changed() {
-    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let (tables, flat, host_refs, _, _) = build_atlas_fixture();
+    let reader = PackReader::from_flat(&flat).unwrap();
     let web_def = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
 
     // Unknown since_version -> StopReason::NotFound + explicit error
     let out_unknown = outline(
         &web_def,
+        &reader,
         "T875/alpha",
         Some("v999-nonexistent"),
         None,
@@ -785,7 +821,15 @@ fn atlas_outline_unknown_since_version_returns_not_found_never_zero_changed() {
     assert_eq!(out_unknown.changed_count, 0);
 
     // Same version (diff head against itself) genuinely returns Complete with 0 changed
-    let out_same = outline(&web_def, "T875/alpha", Some("v2"), None, 4096, None);
+    let out_same = outline(
+        &web_def,
+        &reader,
+        "T875/alpha",
+        Some("v2"),
+        None,
+        4096,
+        None,
+    );
     assert_eq!(out_same.stop_reason, StopReason::Complete);
     assert!(out_same.error.is_none());
     assert_eq!(out_same.changed_count, 0);
@@ -799,7 +843,15 @@ fn atlas_outline_unknown_since_version_returns_not_found_never_zero_changed() {
         IndexProfile::Minimal,
     )
     .unwrap();
-    let out_min = outline(&web_min, "T875/alpha", Some("v1"), None, 4096, None);
+    let out_min = outline(
+        &web_min,
+        &reader,
+        "T875/alpha",
+        Some("v1"),
+        None,
+        4096,
+        None,
+    );
     assert_eq!(out_min.stop_reason, StopReason::Error);
     assert!(out_min.error.is_some());
 }
@@ -850,7 +902,7 @@ fn atlas_ambiguous_bare_slug_returns_ambiguous_across_lookup_outline_and_read() 
     );
     assert!(lk.body.is_empty());
 
-    let out = outline(&web, "shared-spec", None, None, 4096, None);
+    let out = outline(&web, &reader, "shared-spec", None, None, 4096, None);
     assert_eq!(out.stop_reason, StopReason::Ambiguous);
     assert_eq!(
         out.ambiguous_candidates,
@@ -1070,16 +1122,24 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
         list(&web, &ListFilter::default(), None, 4096, None)
     );
     assert_eq!(
-        outline(&decoded, "T875/alpha", Some("v1"), None, 4096, None),
-        outline(&web, "T875/alpha", Some("v1"), None, 4096, None)
+        outline(
+            &decoded,
+            &reader,
+            "T875/alpha",
+            Some("v1"),
+            None,
+            4096,
+            None
+        ),
+        outline(&web, &reader, "T875/alpha", Some("v1"), None, 4096, None)
     );
     assert_eq!(
-        backlinks(&decoded, "T875/alpha", None, None, 4096, None),
-        backlinks(&web, "T875/alpha", None, None, 4096, None)
+        backlinks(&decoded, &reader, "T875/alpha", None, None, 4096, None),
+        backlinks(&web, &reader, "T875/alpha", None, None, 4096, None)
     );
     assert_eq!(
-        links(&decoded, "T875/beta", None, None, 4096, None),
-        links(&web, "T875/beta", None, None, 4096, None)
+        links(&decoded, &reader, "T875/beta", None, None, 4096, None),
+        links(&web, &reader, "T875/beta", None, None, 4096, None)
     );
     assert_eq!(
         corpus_map(&decoded, 4096, false, None),
@@ -1753,15 +1813,32 @@ fn index_web_decode_compact_rejects_hostile_ref_amplification_bomb() {
 /// `StopReason::NotFound`, never `StopReason::Complete` with 0 items.
 #[test]
 fn atlas_links_and_backlinks_of_nonexistent_document_return_not_found() {
-    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let (tables, flat, host_refs, _, _) = build_atlas_fixture();
+    let reader = PackReader::from_flat(&flat).unwrap();
     let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
 
-    let missing_out = links(&web, "T875/nonexistent-doc", None, None, 4096, None);
+    let missing_out = links(
+        &web,
+        &reader,
+        "T875/nonexistent-doc",
+        None,
+        None,
+        4096,
+        None,
+    );
     assert_eq!(missing_out.stop_reason, StopReason::NotFound);
     assert_eq!(missing_out.total_matching, 0);
     assert!(missing_out.items.is_empty());
 
-    let missing_in = backlinks(&web, "T875/nonexistent-doc", None, None, 4096, None);
+    let missing_in = backlinks(
+        &web,
+        &reader,
+        "T875/nonexistent-doc",
+        None,
+        None,
+        4096,
+        None,
+    );
     assert_eq!(missing_in.stop_reason, StopReason::NotFound);
     assert_eq!(missing_in.total_matching, 0);
     assert!(missing_in.items.is_empty());
@@ -1769,8 +1846,24 @@ fn atlas_links_and_backlinks_of_nonexistent_document_return_not_found() {
     // Unauthorized document must also return NotFound (never Complete with 0)
     let mut allowed = HashSet::new();
     allowed.insert("T875/alpha".to_string());
-    let unauth_out = links(&web, "SECRET/private", None, None, 4096, Some(&allowed));
+    let unauth_out = links(
+        &web,
+        &reader,
+        "SECRET/private",
+        None,
+        None,
+        4096,
+        Some(&allowed),
+    );
     assert_eq!(unauth_out.stop_reason, StopReason::NotFound);
-    let unauth_in = backlinks(&web, "SECRET/private", None, None, 4096, Some(&allowed));
+    let unauth_in = backlinks(
+        &web,
+        &reader,
+        "SECRET/private",
+        None,
+        None,
+        4096,
+        Some(&allowed),
+    );
     assert_eq!(unauth_in.stop_reason, StopReason::NotFound);
 }

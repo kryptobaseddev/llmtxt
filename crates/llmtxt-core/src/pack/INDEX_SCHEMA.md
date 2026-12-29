@@ -151,19 +151,22 @@ CREATE TABLE search_index (
 
 ## 2. Example SQL Queries (SQLite & Postgres Compatible)
 
+Q1 and Q2 use `CROSS JOIN` to keep SQLite from visiting `refs` before the requested document on a freshly loaded pack. The `WHERE` clause binds both the pack and the document key for the reference lookup.
+
 ### 1. What links here? (Backlinks)
 ```sql
 SELECT COALESCE(d_from.doc_id, r.from_ext) AS from_id,
        rk.kind,
        d_from.head_version_uid,
        d_from.cold
-FROM refs r
-JOIN packs p ON p.pack_id = r.pack_id
+FROM packs p
+JOIN documents d_to ON d_to.pack_id = p.pack_id
+CROSS JOIN refs r
 JOIN ref_kinds rk ON rk.kind_id = r.kind_id
-JOIN documents d_to ON d_to.doc_pk = r.to_doc_pk
 LEFT JOIN documents d_from ON d_from.doc_pk = r.from_doc_pk
 WHERE p.pack_digest = :pack_digest
   AND d_to.doc_id = :target_doc_id
+  AND r.pack_id = d_to.pack_id AND r.to_doc_pk = d_to.doc_pk
 ORDER BY rk.kind, from_id;
 ```
 
@@ -173,13 +176,14 @@ SELECT COALESCE(d_to.doc_id, r.to_ext) AS to_id,
        rk.kind,
        d_to.head_version_uid,
        d_to.head_size
-FROM refs r
-JOIN packs p ON p.pack_id = r.pack_id
+FROM packs p
+JOIN documents d_from ON d_from.pack_id = p.pack_id
+CROSS JOIN refs r
 JOIN ref_kinds rk ON rk.kind_id = r.kind_id
-JOIN documents d_from ON d_from.doc_pk = r.from_doc_pk
 LEFT JOIN documents d_to ON d_to.doc_pk = r.to_doc_pk
 WHERE p.pack_digest = :pack_digest
   AND d_from.doc_id = :source_doc_id
+  AND r.pack_id = d_from.pack_id AND r.from_doc_pk = d_from.doc_pk
 ORDER BY rk.kind, to_id;
 ```
 

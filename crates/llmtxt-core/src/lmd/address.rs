@@ -82,7 +82,7 @@ pub(super) fn fragment_span<'a>(
 /// rules (never a second implementation).
 ///
 /// Precedence:
-/// 1. Exact section ID computed by [`super::scan::section_spans`] (`s0`, `h-<slug>`, `h-<slug>~n`).
+/// 1. Exact section ID (`s0`, `h-<slug>`, `h-<slug>~n`) or one-based `sN` for the Nth `## ` section.
 /// 2. Top-level block ID (`b-<hash>`) or numeric top-level block index (`b<idx>`).
 /// 3. Exact `^<block_id>`, heading slug, or heading title via [`LmdDoc::fragments`] and
 ///    [`fragment_span`], plus `#h-<slug>` alias for non-`##` headings when no `~n` suffix is present.
@@ -91,10 +91,14 @@ pub(crate) fn resolve_fragment(source: &str, frag: &str) -> Option<Span> {
     if frag.is_empty() {
         return None;
     }
-    if let Some((_, _, span)) = super::scan::section_spans(source)
-        .into_iter()
-        .find(|(id, _, _)| id == frag)
+    let sections = super::scan::section_spans(source);
+    if let Some(n) = frag.strip_prefix('s').and_then(|s| s.parse::<usize>().ok())
+        && n > 0
+        && let Some((_, _, span)) = sections.iter().filter(|(id, _, _)| id != "s0").nth(n - 1)
     {
+        return Some(span.clone());
+    }
+    if let Some((_, _, span)) = sections.into_iter().find(|(id, _, _)| id == frag) {
         return Some(span);
     }
     let doc = super::scan::scan(source);

@@ -115,7 +115,7 @@ fn error_read(
     }
 }
 
-/// Resolve structural Markdown / LMD fragments (`#s0`, `#h-<slug>`, `#h-<slug>~n`,
+/// Resolve structural Markdown / LMD fragments (`#sN`, `#h-<slug>`, `#h-<slug>~n`,
 /// `#^<block_id>`, `#b<idx>`, `#b-<hash>`, or heading slug/title) directly via
 /// [`crate::lmd::resolve_fragment`] (the language module's own section and fragment rules).
 ///
@@ -192,14 +192,10 @@ pub fn read_address(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> AddressReadResult {
-    if web.pack_digest != reader.pack_digest() {
+    if let Some(error) = web.pack_mismatch(reader) {
         return AddressReadResult {
             stop_reason: StopReason::Error,
-            error: Some(format!(
-                "index pack_digest mismatch: index={} pack={}",
-                hex::encode(web.pack_digest),
-                hex::encode(reader.pack_digest())
-            )),
+            error: Some(error),
             ambiguous_candidates: Vec::new(),
             index_complete: web.complete,
             address: address.to_string(),
@@ -281,14 +277,17 @@ pub fn read_address(
     // Resolve byte range strictly from fragment:
     // - `#c<seq>` -> chunk span (indexed or fallback via PackReader)
     // - `#b<start>..<end>` -> byte range
-    // - `#h-<slug>`, `#^<block_id>`, `#b<idx>`, `#s<idx_or_id>` -> LMD heading/block/section span
+    // - `#h-<slug>`, `#^<block_id>`, `#b<idx>`, `#s0` (preamble), `#s1` (first ##), etc.
     // ANY unknown or unresolvable fragment -> NotFound (never falls back to whole document).
     // ANY corrupt object_row / pack read failure -> Error.
     let mut preloaded_doc: Option<Vec<u8>> = None;
     let (range_start, range_len) = match frag {
         None => (0, ver.byte_size as usize),
         Some(f) => {
-            if let Some(rest) = f.strip_prefix('c') {
+            if let Some(rest) = f.strip_prefix('c')
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
                 let Ok(seq) = rest.parse::<u32>() else {
                     return not_found_read(address, budget_tokens, web.complete);
                 };
@@ -536,7 +535,7 @@ pub fn search_atlas(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> SearchResult {
-    if web.pack_digest != reader.pack_digest() {
+    if let Some(error) = web.pack_mismatch(reader) {
         return SearchResult {
             index_complete: web.complete,
             hits: Vec::new(),
@@ -544,11 +543,7 @@ pub fn search_atlas(
             tokens_used: 0,
             budget_tokens: options.budget_tokens,
             stop_reason: StopReason::Error,
-            error: Some(format!(
-                "index pack_digest mismatch: index={} pack={}",
-                hex::encode(web.pack_digest),
-                hex::encode(reader.pack_digest())
-            )),
+            error: Some(error),
             next_cursor: None,
         };
     }
@@ -687,7 +682,7 @@ pub struct LinksResult {
 }
 
 fn query_links_dir(
-    web: &IndexWeb,
+    (web, reader): (&IndexWeb, &PackReader),
     address: &str,
     outgoing: bool,
     kind: Option<&str>,
@@ -696,7 +691,9 @@ fn query_links_dir(
     allowed_ids: Option<&HashSet<String>>,
 ) -> LinksResult {
     let resolved_id: Result<&str, (StopReason, Option<String>, Vec<String>)> =
-        if let Some((doc_part, vuid)) = address.split_once('@') {
+        if let Some(error) = web.pack_mismatch(reader) {
+            Err((StopReason::Error, Some(error), Vec::new()))
+        } else if let Some((doc_part, vuid)) = address.split_once('@') {
             match resolve_version_by_doc_and_ver(web, doc_part, vuid, allowed_ids) {
                 TargetMatch::Unique(v) => Ok(v.doc_id.as_str()),
                 TargetMatch::NotFound => Err((StopReason::NotFound, None, Vec::new())),
@@ -800,20 +797,10 @@ fn query_links_dir(
 }
 
 /// Outgoing edges from `address` in the host-supplied reference graph, budgeted and authorized.
+/// A foreign index returns [`StopReason::Error`] before resolving the address.
 pub fn links(
     web: &IndexWeb,
-    address: &str,
-    kind: Option<&str>,
-    cursor: Option<&str>,
-    budget_tokens: usize,
-    allowed_ids: Option<&HashSet<String>>,
-) -> LinksResult {
-    query_links_dir(web, address, true, kind, cursor, budget_tokens, allowed_ids)
-}
-
-/// Incoming edges targeting `address` in the host-supplied reference graph, budgeted and authorized.
-pub fn backlinks(
-    web: &IndexWeb,
+    reader: &PackReader,
     address: &str,
     kind: Option<&str>,
     cursor: Option<&str>,
@@ -821,7 +808,29 @@ pub fn backlinks(
     allowed_ids: Option<&HashSet<String>>,
 ) -> LinksResult {
     query_links_dir(
-        web,
+        (web, reader),
+        address,
+        true,
+        kind,
+        cursor,
+        budget_tokens,
+        allowed_ids,
+    )
+}
+
+/// Incoming edges targeting `address` in the host-supplied reference graph, budgeted and authorized.
+/// A foreign index returns [`StopReason::Error`] before resolving the address.
+pub fn backlinks(
+    web: &IndexWeb,
+    reader: &PackReader,
+    address: &str,
+    kind: Option<&str>,
+    cursor: Option<&str>,
+    budget_tokens: usize,
+    allowed_ids: Option<&HashSet<String>>,
+) -> LinksResult {
+    query_links_dir(
+        (web, reader),
         address,
         false,
         kind,
