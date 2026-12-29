@@ -125,8 +125,6 @@ fn unknown_codec(data: &[u8]) -> String {
 
 fn read_bounded<R: Read>(reader: &mut R, max_len: usize, codec: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    out.try_reserve_exact(max_len)
-        .map_err(|e| format!("{codec} output allocation failed: {e}"))?;
     let mut buffer = [0_u8; READ_BUFFER_SIZE];
 
     loop {
@@ -146,6 +144,12 @@ fn read_bounded<R: Read>(reader: &mut R, max_len: usize, codec: &str) -> Result<
             return Err(format!(
                 "{codec} decompressed output exceeds {max_len}-byte limit"
             ));
+        }
+        let required = out.len() + count;
+        if required > out.capacity() {
+            let target = out.capacity().saturating_mul(2).clamp(required, max_len);
+            out.try_reserve_exact(target - out.len())
+                .map_err(|e| format!("{codec} output allocation failed: {e}"))?;
         }
         out.extend_from_slice(&buffer[..count]);
     }
@@ -241,6 +245,15 @@ mod tests {
     }
 
     #[test]
+    fn test_bounded_decode_does_not_reserve_full_cap() {
+        let compressed = zstd_compress(b"small").expect("zstd compress");
+        let out = zstd_decompress_bounded(&compressed, 128 * 1024 * 1024)
+            .expect("small output must decode");
+        assert_eq!(out, b"small");
+        assert!(out.capacity() <= READ_BUFFER_SIZE);
+    }
+
+    #[test]
     fn test_bounded_zstd_rejects_large_zero_frame() {
         let compressed = zstd_compress(&vec![0; 8 * 1024 * 1024]).expect("zstd compress");
         let error = zstd_decompress_bounded(&compressed, 1024).expect_err("cap must be enforced");
@@ -253,6 +266,7 @@ mod tests {
         let compressed = zstd_compress(&input).expect("zstd compress");
         let out = zstd_decompress_bounded(&compressed, input.len()).expect("exact cap must pass");
         assert_eq!(out, input);
+        assert!(out.capacity() <= input.len());
         assert!(zstd_decompress_bounded(&compressed, input.len() - 1).is_err());
     }
 

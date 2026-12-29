@@ -18,10 +18,13 @@ import {
   compress,
   decompress,
   decompressBounded,
+  structuredDiff,
   zstdCompressBytes,
   zstdDecompressBytes,
   zstdDecompressBytesBounded,
 } from "../compression.js";
+import { applyPatch, createPatch } from "../patch.js";
+import { CONTENT_LIMITS, DEFAULT_MAX_DECOMPRESSED_BYTES } from "../types.js";
 
 // RFC 8478 §3.1.1 — 0xFD2FB528 in little-endian byte order
 const ZSTD_MAGIC = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]);
@@ -153,5 +156,35 @@ describe("bounded decompression (T862)", () => {
 
     const large = zlib.deflateSync(Buffer.alloc(8 * 1024 * 1024));
     await assert.rejects(decompressBounded(large, 1024), /exceeds 1024-byte limit/);
+  });
+
+  it("reads maximum-size multibyte content above the 5 MiB validation limit", async () => {
+    const input = "😀".repeat((5 * 1024 * 1024) / 2);
+    assert.strictEqual(input.length, 5 * 1024 * 1024);
+    assert.strictEqual(Buffer.byteLength(input), CONTENT_LIMITS.maxDocumentSize);
+    const compressed = await compress(input);
+    assert.strictEqual(await decompressBounded(compressed), input);
+  });
+
+  it("reads, patches, and overwrites a maximum-size document", async () => {
+    const input = "a".repeat(CONTENT_LIMITS.maxDocumentSize);
+    const compressed = await compress(input);
+    const currentContent = await decompressBounded(compressed);
+    const grown = `${input}\n${"b".repeat(CONTENT_LIMITS.maxPatchSize)}`;
+    const patched = applyPatch(currentContent, createPatch(currentContent, grown));
+    assert.strictEqual(patched, grown);
+
+    const patchedCompressed = await compress(patched);
+    const oldContent = await decompressBounded(patchedCompressed);
+    const overwritten = "replacement";
+    assert.ok(structuredDiff(oldContent, overwritten).addedLineCount > 0);
+    assert.strictEqual(await decompressBounded(await compress(overwritten)), overwritten);
+  });
+
+  it("accepts the largest merge result with the default cap", async () => {
+    const merged = "m".repeat(CONTENT_LIMITS.maxDocumentSize * CONTENT_LIMITS.maxMergeSources);
+    assert.ok(Buffer.byteLength(merged) < DEFAULT_MAX_DECOMPRESSED_BYTES);
+    const compressed = await compress(merged);
+    assert.strictEqual(await decompressBounded(compressed), merged);
   });
 });

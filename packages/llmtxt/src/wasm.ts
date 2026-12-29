@@ -7,6 +7,7 @@
  * hashing, signing, encoding) are delegated to WASM.
  */
 import * as wasmModule from '../wasm/llmtxt_core.js';
+import { DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
 
 // ── Compression ─────────────────────────────────────────────────
 
@@ -40,13 +41,13 @@ export async function decompress(data: Buffer): Promise<string> {
  * Decompress zstd or legacy zlib bytes to UTF-8 with an output limit.
  *
  * @param data - Compressed bytes.
- * @param maxLen - Maximum decompressed bytes (defaults to the 5 MB content limit).
+ * @param maxLen - Maximum decompressed bytes (defaults to 128 MiB).
  * @returns Decompressed UTF-8 text.
  * @throws Error if decompression fails or output exceeds `maxLen`.
  */
 export async function decompressBounded(
   data: Buffer,
-  maxLen = Number(wasmModule.default_max_content_bytes()),
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<string> {
   return wasmModule.decompress_bounded(new Uint8Array(data), maxLen);
 }

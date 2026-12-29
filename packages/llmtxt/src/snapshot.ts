@@ -7,7 +7,7 @@
  */
 
 import { compress, decompressBounded } from './wasm.js';
-import { DEFAULT_MAX_CONTENT_BYTES } from './validation.js';
+import { DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -80,7 +80,7 @@ export async function compressSnapshot(
 export async function decompressSnapshot(
   data: Buffer,
   expectedHash?: string,
-  maxLen = DEFAULT_MAX_CONTENT_BYTES,
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<string> {
   const jsonStr = await decompressBounded(data, maxLen);
 
@@ -133,7 +133,7 @@ export async function compressSessionData(
 export async function decompressSessionData<T = Record<string, unknown>>(
   data: Buffer,
   expectedHash?: string,
-  maxLen = DEFAULT_MAX_CONTENT_BYTES,
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<T> {
   const jsonStr = await decompressSnapshot(data, expectedHash, maxLen);
   return JSON.parse(jsonStr) as T;
