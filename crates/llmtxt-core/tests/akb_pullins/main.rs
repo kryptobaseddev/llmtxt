@@ -49,6 +49,10 @@ fn load(raw: &[u8]) -> Result<Fixture, &'static str> {
     if hash_blob(raw) != DIGEST {
         return Err("pull-in fixture SHA-256 mismatch");
     }
+    parse(raw)
+}
+
+fn parse(raw: &[u8]) -> Result<Fixture, &'static str> {
     let f: Fixture = serde_json::from_slice(raw).map_err(|_| "malformed pull-in fixture")?;
     let mut cases = HashSet::new();
     let mut visible = 0;
@@ -94,6 +98,12 @@ fn revision(args: &[&str]) -> Result<String, &'static str> {
 }
 
 fn main() -> Result<(), &'static str> {
+    // Independent synthetic controls exercise the checksum and the parser.
+    let wrong_digest = matches!(load(b"{}"), Err("pull-in fixture SHA-256 mismatch"));
+    let malformed = matches!(parse(b"{"), Err("malformed pull-in fixture"));
+    if !wrong_digest || !malformed {
+        return Err("fixture rejection control failed");
+    }
     let Some(path) = env::var_os("LLMTXT_AKB_PULLINS_FIXTURE") else {
         if env::var_os("LLMTXT_AKB_ACCEPTANCE").is_some_and(|v| v == "1") {
             return Err("acceptance requires LLMTXT_AKB_PULLINS_FIXTURE");
@@ -123,6 +133,7 @@ fn main() -> Result<(), &'static str> {
     }
     let report = json!({
         "moduleRevision": module, "testRevision": harness, "fixtureSha256": DIGEST,
+        "inputControls": { "wrongDigestRejected": wrong_digest, "malformedFixtureRejected": malformed },
         "surface": "pure module", "summary": { "pass":pass, "fail":fail, "unsupported":unsupported },
         "steps":receipts,
     });

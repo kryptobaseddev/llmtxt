@@ -85,8 +85,9 @@ fn document(
     prefix: &str,
 ) -> Rendered {
     let mut diagnostics = lint(source);
+    let mut offsets = Vec::new();
     let (clean, children) = match checked {
-        Some((plan, revoked)) => plan.redact(source, revoked, &mut diagnostics),
+        Some((plan, revoked)) => plan.redact(source, revoked, &mut diagnostics, &mut offsets),
         None => (Cow::Borrowed(source), HashMap::new()),
     };
     let source = clean.as_ref();
@@ -109,6 +110,7 @@ fn document(
         || if source.starts_with('\u{feff}') { 3 } else { 0 },
         |s| s.end,
     );
+    let before_render = result.diagnostics.len();
     let slots = slots(
         source,
         &original,
@@ -118,6 +120,20 @@ fn document(
         &mut result.diagnostics,
     );
     render_events(source, body, &original, slots, options, prefix, &mut result);
+    // Editor diagnostics still address the authored document after redaction.
+    let original_offset = |at| {
+        let n = offsets.partition_point(|&(end, _)| end <= at);
+        if n == 0 {
+            return at;
+        }
+        let (end, original_end) = offsets[n - 1];
+        original_end + (at - end)
+    };
+    for d in &mut result.diagnostics[before_render..] {
+        if d.address.is_none() {
+            d.span = original_offset(d.span.start)..original_offset(d.span.end);
+        }
+    }
     result
 }
 

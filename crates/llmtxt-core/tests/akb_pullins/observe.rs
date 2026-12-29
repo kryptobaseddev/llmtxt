@@ -16,8 +16,7 @@ pub struct Reader<'a> {
 enum Mode {
     Normal,
     Missing,
-    // A separate stress probe changes authority after the first resolver
-    // return, before a second identical inclusion in the same operation.
+    // Revoke after the first load but before the next lookup or delivery.
     BetweenCalls,
 }
 
@@ -211,10 +210,14 @@ impl<'a> Reader<'a> {
         let links = format!("{} {}", req.target, req.target);
         let navigation = self.exercise(req, host, &links, Mode::Normal);
         let control_links = self.exercise(req, host, &links, Mode::Missing);
-        let transition = host
-            .before_return
-            .as_ref()
-            .map(|_| self.exercise(req, host, &pair, Mode::BetweenCalls));
+        let transition = |source: &str| {
+            host.before_return
+                .as_ref()
+                .map(|_| self.exercise(req, host, source, Mode::BetweenCalls))
+        };
+        let single_revoked = transition(&input);
+        let pair_revoked = transition(&pair);
+        let links_revoked = transition(&links);
 
         // Expectations first enter here, after all resolver and render calls.
         let mut problems = Vec::new();
@@ -289,6 +292,18 @@ impl<'a> Reader<'a> {
             if actual.text.text != wanted || actual.html.html.trim() != format!("<p>{wanted}</p>") {
                 problems.push("projected content disagrees");
             }
+            if repeated.text.text != format!("{wanted}\n\n{wanted}")
+                || repeated
+                    .html
+                    .html
+                    .matches(&format!("<p>{wanted}</p>"))
+                    .count()
+                    != 2
+                || navigation.text.text != links
+                || navigation.html.html.matches("<a ").count() != 2
+            {
+                problems.push("authorized duplicate projection disagrees");
+            }
             if !matches!(actual.text.sources.as_slice(), [s] if s.address == *citation && s.hash == hash_content(wanted))
             {
                 problems.push("projected provenance disagrees");
@@ -304,22 +319,43 @@ impl<'a> Reader<'a> {
             if raw_hash {
                 problems.push("raw digest echoed")
             }
-            if !actual.text.sources.is_empty() {
+            if [&actual, &repeated, &navigation]
+                .iter()
+                .any(|run| !run.text.sources.is_empty())
+            {
                 problems.push("withheld source metadata")
             }
+            if [&actual, &repeated, &navigation].iter().any(|run| {
+                ["data-", "href=", "hx-get"]
+                    .iter()
+                    .any(|attr| run.html.html.contains(attr))
+            }) {
+                problems.push("withheld attribute or URL")
+            }
+            if serialized.contains("\"diagnostics\"") {
+                problems.push("private diagnostic exposed")
+            }
         }
-        if let Some(run) = &transition
-            && (!run.checked(2) || run.output() != repeat_missing.output())
-        {
-            problems.push("stale content during paired delivery");
+        for (revoked, control, count) in [
+            (&single_revoked, &missing, 1),
+            (&pair_revoked, &repeat_missing, 2),
+            (&links_revoked, &control_links, 2),
+        ] {
+            if let Some(run) = revoked
+                && (run.loaded.is_none() || !run.checked(count) || run.output() != control.output())
+            {
+                problems.push("stale content or missing check at delivery");
+            }
         }
-        let rechecked = json!({
-            "occurrencesPerProbe":2,
-            "textEmbeds":checked(&repeated.calls["expand"], 2),
-            "htmlEmbeds":checked(&repeated.calls["renderHtml"], 2),
-            "textLinks":checked(&navigation.calls["expand"], 2),
-            "htmlLinks":checked(&navigation.calls["renderHtml"], 2),
-        });
+        let rechecked = |embeds: &Run, links: &Run| {
+            json!({
+                "occurrencesPerProbe":2,
+                "textEmbeds":checked(&embeds.calls["expand"], 2),
+                "htmlEmbeds":checked(&embeds.calls["renderHtml"], 2),
+                "textLinks":checked(&links.calls["expand"], 2),
+                "htmlLinks":checked(&links.calls["renderHtml"], 2),
+            })
+        };
         self.previous_visible = !actual.text.sources.is_empty();
         let result = if !problems.is_empty() {
             "fail"
@@ -338,10 +374,13 @@ impl<'a> Reader<'a> {
                 "proposalByteGuardMatches":host.proposal.as_ref().map(|_|proposal == step.expect_proposal),
                 "single":actual.report(), "missingControl":missing.report(),
                 "duplicateEmbeds":repeated.report(), "duplicateMissingControl":repeat_missing.report(),
-                "recheckedEachOccurrence":rechecked,
+                "recheckedEachOccurrence":rechecked(&repeated, &navigation),
+                "recheckedMissingControl":rechecked(&repeat_missing, &control_links),
                 "duplicateLinkCalls":navigation.calls["renderHtml"], "duplicateMissingLinkCalls":control_links.calls["renderHtml"],
                 "duplicateTextLinkCalls":navigation.calls["expand"], "duplicateLinkCount":navigation.html.html.matches("<a ").count(),
-                "betweenCalls":transition.as_ref().map(Run::report),
+                "singleBeforeDelivery":single_revoked.as_ref().map(Run::report),
+                "betweenCalls":pair_revoked.as_ref().map(Run::report),
+                "linksBetweenCalls":links_revoked.as_ref().map(Run::report),
                 "sameAsMissing":same_missing, "projectionMatches":problems.is_empty(), "echoedToken":echoed, "htmlAddress":html_address,
                 "echoedDigest":raw_hash, "forbiddenFieldEvidence":hidden
             }

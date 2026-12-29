@@ -141,7 +141,14 @@ fn refusals_have_one_reader_projection_and_private_diagnostics() {
             let graph = reader_graph(&[("root", &source)], &host);
             assert_eq!(text.text, "…");
             assert_eq!(page.html, "<p>…</p>\n");
-            assert!(text.sources.is_empty() && graph.edges.is_empty());
+            assert!(text.sources.is_empty());
+            assert!(!page.html.contains("data-"));
+            assert!(!page.html.contains("hx-get"));
+            assert!(!page.html.contains("href="));
+            assert!(!page.html.contains("/lazy/"));
+            assert!(json!(text).get("diagnostics").is_none());
+            assert!(json!(page).get("diagnostics").is_none());
+            assert!(graph.edges.is_empty());
             assert!(graph.backlinks.is_empty() && graph.dangling.is_empty());
             for diagnostic in [&text.diagnostics[0], &page.diagnostics[0]] {
                 assert_eq!(diagnostic.code, code);
@@ -165,6 +172,14 @@ fn heading_metadata_and_graph_offsets_do_not_reveal_hidden_tokens() {
     assert_eq!(page.toc[0].title, "A …");
     assert_eq!(page.toc[0].id, "lmd-h-a");
     assert!(!serde_json::to_string(&page).unwrap().contains("secret"));
+    let source = format!("{hidden} [bad](javascript:alert)");
+    let page = render(&source, &Access(Cell::new(0), 0));
+    let unsafe_url = page
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::UnsafeUrl)
+        .unwrap();
+    assert_eq!(&source[unsafe_url.span.clone()], "[bad](javascript:alert)");
     let source = format!("{hidden} [[open]]");
     struct Partial;
     impl Resolver for Partial {
@@ -183,40 +198,120 @@ fn heading_metadata_and_graph_offsets_do_not_reveal_hidden_tokens() {
 }
 
 #[test]
+fn single_revocation_discards_buffered_output_and_provenance() {
+    let source = format!("![[ref:ink@{}]]", hash_content("blue"));
+    let host = Access(Cell::new(0), 1);
+    let text = expand(&source, &host, Default::default());
+    assert_eq!(host.0.get(), 2);
+    assert_eq!(text.text, "…");
+    assert!(text.sources.is_empty());
+    host.0.set(0);
+    let page = render(&source, &host);
+    assert_eq!(host.0.get(), 2);
+    assert_eq!(page.html, "<p>…</p>\n");
+    let reader = serde_json::json!([text, page]).to_string();
+    for secret in [
+        "blue",
+        "ink",
+        "diagnostics",
+        "data-",
+        "hx-get",
+        &hash_content("blue"),
+    ] {
+        assert!(!reader.contains(secret));
+    }
+}
+
+#[test]
 fn section_pins_bind_identity_text_and_optional_title() {
-    struct Ink(Option<&'static str>);
-    impl Resolver for Ink {
+    struct SectionHost<'a>(&'a str, Option<&'a str>);
+    impl Resolver for SectionHost<'_> {
         fn resolve(&self, _: &Reference<'_>) -> Resolution {
             panic!("unchecked section")
         }
 
         fn resolve_digest(&self, _: &Reference<'_>) -> Option<DigestTarget> {
             Some(DigestTarget::Section {
-                id: "ink".into(),
-                text: "blå\n".into(),
-                title: self.0.map(str::to_owned),
+                id: "a".into(),
+                text: self.0.into(),
+                title: self.1.map(str::to_owned),
                 state: RevisionState::Current,
             })
         }
     }
-    for (title, canonical) in [
-        (None, r#"{"id":"ink","text":"blå\n"}"#),
-        (Some("A"), r#"{"id":"ink","text":"blå\n","title":"A"}"#),
+    // Independent AKB reference-format vectors (0.15.2).
+    for (text, title, pin) in [
+        (
+            "Hello.",
+            None,
+            "0f9432d9d7f98f28a0ae5271cc795e64beab7928025481f49a508e096eb41cb2",
+        ),
+        (
+            "Hello.",
+            Some(""),
+            "85be23a5f80265a5b2882fd79c1c934c453038a90dcdabc26dcc1e575e647617",
+        ),
+        (
+            "A \"b\"\r\nπ",
+            Some("T"),
+            "3af68d3780754efb99edf1b78d882c3c0d6a893f355f05533f12e935fb915433",
+        ),
     ] {
-        let pin = hash_content(canonical);
-        let embed = format!("![[ref:ink@{pin}]]");
-        let ok = expand(&embed, &Ink(title), Default::default());
-        assert_eq!(ok.text, "blå\n");
-        assert_eq!(ok.sources[0].address, format!("ink@{pin}"));
-        assert_eq!(ok.sources[0].hash, hash_content("blå\n"));
-        for bad in [
-            embed.replace("ink@", "other@"),
-            embed.replace(&pin, &hash_content("blå\n")),
-            embed.clone(),
+        let host = SectionHost(text, title);
+        let address = format!("ref:a@{pin}");
+        let embed = format!("![[{address}]]");
+        let ok = expand(&embed, &host, Default::default());
+        assert_eq!(ok.text, text);
+        assert_eq!(ok.sources[0].address, format!("a@{pin}"));
+        assert_eq!(ok.sources[0].hash, hash_content(text));
+        let passage = cite(&address, text, 0..1).unwrap();
+        assert_eq!(
+            check_citations(&passage, &host)
+                .next()
+                .unwrap()
+                .text
+                .as_deref(),
+            Some(&text[..1])
+        );
+        for (bad, resolver) in [
+            (embed.replace("a@", "other@"), &host),
+            (embed.replace(pin, &hash_content(text)), &host),
+            (embed.clone(), &SectionHost(text, Some("changed"))),
         ] {
-            let host = Ink(if bad == embed { Some("B") } else { title });
-            let checked = check_citations(&bad, &host).next().unwrap();
+            let checked = check_citations(&bad, resolver).next().unwrap();
             assert_eq!(checked.status, CitationStatus::DigestMismatch);
         }
+    }
+}
+
+#[test]
+fn changed_parent_drops_children_and_their_diagnostics_before_delivery() {
+    struct Changed(Cell<bool>);
+    impl Resolver for Changed {
+        fn resolve(&self, r: &Reference<'_>) -> Resolution {
+            let text = match r.address {
+                "parent" if !self.0.replace(true) => "![[child]] ![[private]]",
+                "parent" => "different",
+                "child" => "secret",
+                _ => return Resolution::Missing,
+            };
+            Resolution::Found {
+                address: r.address.into(),
+                text: text.into(),
+                hash: "unchanged host hash".into(),
+            }
+        }
+    }
+
+    let authored = "![[parent]]";
+    let text = expand(authored, &Changed(Cell::new(false)), Default::default());
+    let page = render(authored, &Changed(Cell::new(false)));
+    assert_eq!(text.text, "…");
+    assert_eq!(page.html, "<p>…</p>\n");
+    assert!(text.sources.is_empty());
+    for diagnostics in [text.diagnostics, page.diagnostics] {
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].address.is_none());
+        assert_eq!(diagnostics[0].span, 0..authored.len());
     }
 }

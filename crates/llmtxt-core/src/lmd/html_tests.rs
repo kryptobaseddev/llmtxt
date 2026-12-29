@@ -674,7 +674,7 @@ fn audit_isolated_embeds() {
         let resolver = Counting {
             text,
             calls: Default::default(),
-            limit: 8,
+            limit: 2,
         };
         let result = render_html(
             source,

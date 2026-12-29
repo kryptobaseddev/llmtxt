@@ -68,6 +68,12 @@ impl Document {
                     && self.citation().is_some()
             }
             (None, Some(sections)) => {
+                if sections
+                    .iter()
+                    .any(|s| s.get("title").is_some_and(|v| !v.is_string()))
+                {
+                    return false;
+                }
                 let mut sorted = sections.clone();
                 sorted.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
                 let artifact =

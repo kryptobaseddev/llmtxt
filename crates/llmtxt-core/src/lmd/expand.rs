@@ -91,7 +91,7 @@ pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> 
     result
 }
 
-pub(super) const WITHHELD: &str = "…";
+const WITHHELD: &str = "…";
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
 
@@ -99,6 +99,7 @@ pub(super) struct Lookup {
     pub status: CitationStatus,
     pub text: Option<Arc<str>>,
     body: String,
+    body_hash: String,
     source: Source,
 }
 
@@ -217,6 +218,7 @@ impl Plan {
         text: &'a str,
         revoked: &HashSet<String>,
         diagnostics: &mut Vec<Diagnostic>,
+        offsets: &mut Vec<(usize, usize)>,
     ) -> (Cow<'a, str>, HashMap<usize, Child<'a>>) {
         let mut clean = String::new();
         let mut children = HashMap::new();
@@ -242,6 +244,7 @@ impl Plan {
                     clean.push_str(&text[cursor..item.span.start]);
                     clean.push_str(WITHHELD);
                     cursor = item.span.end;
+                    offsets.push((clean.len(), cursor));
                     if code != DiagnosticCode::ResolutionLimit || !limit_reported {
                         diagnostics.push(Diagnostic {
                             code,
@@ -326,9 +329,9 @@ impl<'a> Expansion<'a> {
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
-        let body_hash = crate::hash_content(&found.body);
         let embed = if let Some(view) = view {
             let text = self.select_view(r, &found, view)?;
+            drop(found.body);
             let index = self.attempts;
             self.active.push(found.source.address.as_str().into());
             let plan = self.prepare(
@@ -344,7 +347,7 @@ impl<'a> Expansion<'a> {
             address: r.address.into(),
             source: found.source,
             status: found.status,
-            body_hash,
+            body_hash: found.body_hash,
             embed,
         })
     }
@@ -367,7 +370,7 @@ impl<'a> Expansion<'a> {
                 Ok(f)
                     if f.source == inclusion.source
                         && f.status == inclusion.status
-                        && crate::hash_content(&f.body) == inclusion.body_hash =>
+                        && f.body_hash == inclusion.body_hash =>
                 {
                     None
                 }
@@ -398,7 +401,10 @@ impl<'a> Expansion<'a> {
     }
 
     fn resolve_target(&mut self, r: &Reference<'_>) -> Result<Lookup, DiagnosticCode> {
-        let (body, address, hash, status) =
+        if self.target_remaining == 0 && r.passage.is_none() {
+            return Err(DiagnosticCode::ByteLimit);
+        }
+        let (body, address, supplied_hash, status) =
             if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
                 let (doc, address) = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
                     self.resolver
@@ -422,8 +428,7 @@ impl<'a> Expansion<'a> {
                         successor: successor.into(),
                     },
                 };
-                let hash = crate::hash_content(&doc.text);
-                (doc.text, address, hash, status)
+                (doc.text, address, None, status)
             } else {
                 let Resolution::Found {
                     text,
@@ -433,7 +438,7 @@ impl<'a> Expansion<'a> {
                 else {
                     return Err(DiagnosticCode::Missing);
                 };
-                (text, address, hash, CitationStatus::Current)
+                (text, address, Some(hash), CitationStatus::Current)
             };
         let successor = match &status {
             CitationStatus::Replaced { successor } => successor.len(),
@@ -444,7 +449,7 @@ impl<'a> Expansion<'a> {
             .checked_sub(
                 address
                     .len()
-                    .saturating_add(hash.len())
+                    .saturating_add(supplied_hash.as_ref().map_or(64, String::len))
                     .saturating_add(successor),
             )
             .ok_or(DiagnosticCode::ByteLimit)?;
@@ -468,8 +473,12 @@ impl<'a> Expansion<'a> {
             self.target_remaining -= body.len();
             None
         };
+        // A host-provided provenance hash alone cannot prove the body stayed put.
+        let body_hash = crate::hash_content(&body);
+        let hash = supplied_hash.unwrap_or_else(|| body_hash.clone());
         Ok(Lookup {
             body,
+            body_hash,
             source: Source { address, hash },
             status,
             text,
@@ -494,9 +503,6 @@ impl<'a> Expansion<'a> {
             Some("card") => View::Card,
             _ => return Err(DiagnosticCode::UnknownView),
         };
-        if self.target_remaining == 0 && r.passage.is_none() {
-            return Err(DiagnosticCode::ByteLimit);
-        }
         Ok(view)
     }
 
