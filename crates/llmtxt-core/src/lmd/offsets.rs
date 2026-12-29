@@ -1,4 +1,29 @@
-use super::{LmdDoc, Span, scan};
+use super::{LmdDoc, Reference, Span, scan};
+
+impl Reference<'_> {
+    // The passage byte range belongs to the target, never to the citing source.
+    pub(super) fn map_source_spans(&mut self, convert: impl Fn(&mut Span)) {
+        convert(&mut self.span);
+        convert(&mut self.target_span);
+        for span in [
+            &mut self.fragment_span,
+            &mut self.revision_span,
+            &mut self.label_span,
+            &mut self.view_span,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            convert(span);
+        }
+        if let Some(p) = &mut self.passage {
+            convert(&mut p.span);
+            convert(&mut p.start_span);
+            convert(&mut p.end_span);
+            convert(&mut p.sha256_span);
+        }
+    }
+}
 
 /// Browser view of `scan`. All spans are half-open UTF-16 code-unit offsets.
 /// Titles and targets still borrow the original source. Hashes cover UTF-8.
@@ -38,18 +63,7 @@ pub fn scan_utf16(source: &str) -> LmdDoc<'_> {
         convert(&mut h.text_span);
     }
     for r in &mut doc.references {
-        convert(&mut r.span);
-        convert(&mut r.target_span);
-        optional(&mut r.fragment_span);
-        optional(&mut r.revision_span);
-        optional(&mut r.label_span);
-        optional(&mut r.view_span);
-        if let Some(p) = &mut r.passage {
-            convert(&mut p.span);
-            convert(&mut p.start_span);
-            convert(&mut p.end_span);
-            convert(&mut p.sha256_span);
-        }
+        r.map_source_spans(convert);
     }
     for b in &mut doc.block_ids {
         convert(&mut b.span);

@@ -35,7 +35,10 @@ pub use edit::{
     component_manifest, edit_block, edit_block_at, edit_section, rewrite_references,
     rewrite_references_in,
 };
-pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
+pub use expand::{
+    Check, ExpandOptions, Expanded, ImmutableSource, Resolution, Resolver, Source, SourceKey, View,
+    expand,
+};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
 pub use identity::{BlockAnchor, BlockIdMap, TrackedEdit};
 pub use leaf::{Leaf, LeafContent, human_view, leaves};
