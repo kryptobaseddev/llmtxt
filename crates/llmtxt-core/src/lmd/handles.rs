@@ -18,6 +18,29 @@ fn delimiter(c: char) -> bool {
 }
 
 impl Handles {
+    fn handle(&mut self, word: &str, out: &mut String) {
+        let next = self.keys.len();
+        let index = self.keys.get(word).copied().unwrap_or_else(|| {
+            self.keys.insert(word.into(), next);
+            self.header.push_str(&format!("${next}\t{word}\n"));
+            next
+        });
+        out.push_str(&format!("${index}"));
+    }
+
+    /// Intern a repeated cell only when it pays for its declaration.
+    pub fn cell(&mut self, text: &str, copies: usize, out: &mut String) {
+        let cost = 1 + self.keys.len().to_string().len();
+        if !text.contains(['\n', '\t', '\r'])
+            && (self.keys.contains_key(text)
+                || text.len().saturating_sub(cost).saturating_mul(copies) > cost + 2 + text.len())
+        {
+            self.handle(text, out);
+        } else {
+            self.encode(text, out);
+        }
+    }
+
     pub fn encode(&mut self, text: &str, out: &mut String) {
         let mut rest = text;
         while !rest.is_empty() {
@@ -31,13 +54,7 @@ impl Handles {
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
             {
-                let next = self.keys.len();
-                let index = self.keys.get(word).copied().unwrap_or_else(|| {
-                    self.keys.insert(word.into(), next);
-                    self.header.push_str(&format!("${next}\t{word}\n"));
-                    next
-                });
-                out.push_str(&format!("${index}"));
+                self.handle(word, out);
             } else {
                 for c in word.chars() {
                     escape(c, out);

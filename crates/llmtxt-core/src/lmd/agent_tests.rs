@@ -23,6 +23,7 @@ fn both_projections_use_the_same_leaves_on_every_fixture() {
     for source in [
         include_str!("fixtures/v1/blocks.lmd"),
         include_str!("fixtures/v1/mixed.lmd"),
+        "\u{feff}---\r\ntitle: A\r\n---\r\n\n<!-- note -->\r\n\n# X\r\n\r\n[x]: /link\n\tend🦀",
         "",
         "\u{feff}## Heading\r\n\r\n🚀\r\r### Å\r结束",
         "   \n\n",
@@ -260,4 +261,90 @@ fn a_budget_inside_a_table_omits_the_whole_table_and_its_handles() {
         from_agent_view(source, &ids(source), &text.replace("two", "a|b")),
         Err(EditConflict::InvalidView)
     );
+}
+
+#[test]
+fn record_runs_have_one_header_and_guard_each_edited_row() {
+    let record = |id: &str, name, value| {
+        Leaf::record(
+            id.into(),
+            [("name".into(), name), ("value".into(), value)]
+                .into_iter()
+                .collect(),
+        )
+    };
+    let doc = [
+        record("L0", json!("one"), json!(["X", 7])),
+        record("L1", json!("=🦀\n$0\t"), json!(null)),
+        record("L2", json!(""), json!("null")),
+    ];
+    let base = human_view(&doc);
+    let source = format!("{base}after\n");
+    let map = ids(&source);
+    let text = view(&source, Default::default());
+    assert!(text.ends_with("record.id\tname\tvalue\nL0\tone\t=[\"X\",7]\nL1\t==🦀\\n$$0\\t\t=null\nL2\t\tnull\n\nprose\tL3\tafter\n"), "{text}");
+    assert_eq!(
+        from_agent_view(&source, &map, &text).unwrap().edit.source,
+        source
+    );
+    let changed = from_agent_view(&source, &map, &text.replace("=null", "=true")).unwrap();
+    assert_eq!(changed.edit.source, source.replace(":null", ":true"));
+    assert_eq!(changed.edit.changes.len(), 1);
+    assert_eq!(changed.edit.changes[0].old_span, map.blocks["L1"].span);
+    for invalid in [
+        text.replace("\tname\t", "\tother\t"),
+        text.replace("=null", "=bad"),
+        text.replace("L2\t\t", "L2\t"),
+        text.replace("L0\tone", "L1\tone"),
+        text.replace("L2\t\tnull\n", ""),
+    ] {
+        assert!(from_agent_view(&source, &map, &invalid).is_err());
+    }
+
+    let cut = text.find("L2\t").unwrap() + 2;
+    let part = view(
+        &source,
+        AgentViewOptions {
+            max_bytes: Some(cut),
+            ..Default::default()
+        },
+    );
+    assert!(part.len() <= cut);
+    assert!(part.ends_with("\t=null\n"));
+    assert_eq!(
+        from_agent_view(&source, &map, &part).unwrap().edit.source,
+        source
+    );
+}
+
+#[test]
+fn repeated_record_values_pay_for_the_guard_and_round_trip() {
+    let mut tsv = String::from("id\tdefault\n");
+    let records: Vec<_> = (0..120)
+        .map(|i| {
+            let value = if i % 2 == 0 { "false" } else { "null" };
+            tsv.push_str(&format!("L{i}\t{value}\n"));
+            Leaf::record(
+                format!("L{i}"),
+                [(
+                    "default".into(),
+                    if i % 2 == 0 {
+                        json!(false)
+                    } else {
+                        json!(value)
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            )
+        })
+        .collect();
+    let base = human_view(&records);
+    let text = agent_view(&records, Default::default()).unwrap();
+    assert!(text.len() <= tsv.len(), "{} > {}", text.len(), tsv.len());
+    assert_eq!(text.matches("record.id\tdefault\n").count(), 1);
+    assert_eq!(text.matches("false").count(), 1);
+    let result = from_agent_view(&base, &ids(&base), &text).unwrap();
+    assert!(result.edit.changes.is_empty());
+    assert_eq!(result.edit.source, base);
 }

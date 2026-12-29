@@ -103,7 +103,13 @@ impl BlockIdMap {
     ) -> Result<TrackedEdit<Rewrite>, EditConflict> {
         let doc = scan(source);
         self.validate(source, &doc.blocks)?;
-        self.track_rewrite(edit::rewrite(source, mapping, doc.references, kind, scheme)?)
+        self.track_rewrite(edit::rewrite(
+            source,
+            mapping,
+            doc.references,
+            kind,
+            scheme,
+        )?)
     }
 
     pub(super) fn track_rewrite(

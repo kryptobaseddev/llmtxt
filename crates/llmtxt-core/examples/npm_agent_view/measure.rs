@@ -106,6 +106,20 @@ fn formats(values: &BTreeMap<&str, &str>) -> Result<String, String> {
         ));
     }
     let agent = agent_view(&records, Default::default()).map_err(|e| format!("{e:?}"))?;
+    let base = human_view(&records);
+    let blocks = scan(&base).blocks;
+    let ids = BlockIdMap {
+        base_sha256: hash_content(&base),
+        blocks: records
+            .iter()
+            .zip(&blocks)
+            .map(|(r, b)| (r.id.clone(), b.into()))
+            .collect(),
+    };
+    let restored = from_agent_view(&base, &ids, &agent).map_err(|e| format!("{e:?}"))?;
+    if restored.edit.source != base || blocks.len() != records.len() {
+        return Err("record view changed an option or default".into());
+    }
     let json = serde_json::to_string(values).map_err(|e| e.to_string())?;
     let mut report = String::from("format bytes estimated_tokens\n");
     for (name, data) in [

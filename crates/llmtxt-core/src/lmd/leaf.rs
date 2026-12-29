@@ -29,7 +29,7 @@ pub enum LeafContent {
 pub(super) const RECORD_OPEN: &str = ":::record\n";
 pub(super) const RECORD_CLOSE: &str = "\n:::\n";
 
-fn record_text(fields: &Map<String, Value>) -> String {
+pub(super) fn record_text(fields: &Map<String, Value>) -> String {
     format!(
         "{RECORD_OPEN}{}{RECORD_CLOSE}",
         Value::Object(fields.clone())

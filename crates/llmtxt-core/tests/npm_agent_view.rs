@@ -16,5 +16,21 @@ fn public_npm_docs_when_installed() {
         let source = std::fs::read_to_string(path).unwrap();
         let report = measure::benchmark(&source).unwrap();
         std::io::stdout().write_all(report.as_bytes()).unwrap();
+        let (_, formats) = report
+            .split_once("format bytes estimated_tokens\n")
+            .unwrap();
+        let sizes: std::collections::BTreeMap<_, _> = formats
+            .lines()
+            .map(|row| {
+                let mut fields = row.split_whitespace();
+                (
+                    fields.next().unwrap(),
+                    fields.next().unwrap().parse::<usize>().unwrap(),
+                )
+            })
+            .collect();
+        for baseline in ["Markdown", "JSON", "YAML", "TSV"] {
+            assert!(sizes["agent"] <= sizes[baseline], "{report}");
+        }
     }
 }

@@ -7,6 +7,8 @@ use super::{
     human_view, leaves,
 };
 use crate::hash_content;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -109,6 +111,31 @@ fn expect(expected: &mut String, index: usize, leaf: &Leaf, tag: &str) {
     ));
 }
 
+// Strings are bare. An initial '=' introduces JSON, doubled for a literal '='.
+fn record_cell(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) if s.starts_with('=') => format!("={s}").into(),
+        Value::String(s) => s.into(),
+        other => format!("={other}").into(),
+    }
+}
+
+fn write_leaf(leaf: &Leaf, handles: &mut Handles, rows: &mut String) -> &'static str {
+    let text = leaf.markdown();
+    let layout = layout(&leaf.content, &text);
+    rows.push_str(layout.kind);
+    rows.push('\t');
+    handles.encode(&leaf.id, rows);
+    for row in layout.rows {
+        for field in row {
+            rows.push('\t');
+            handles.encode(&text[field], rows);
+        }
+        rows.push('\n');
+    }
+    layout.kind
+}
+
 /// Emit the selected headings first, then content in source order. A budget
 /// admits a whole leaf with all of its new handles, or stops before it.
 pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<String, EditConflict> {
@@ -163,28 +190,58 @@ pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<Stri
     let mut handles = Handles::default();
     let mut expected = String::new();
     let mut rows = String::new();
-    for i in outline.into_iter().chain(body) {
-        let leaf = &source[i];
-        let text = leaf.markdown();
-        let layout = layout(&leaf.content, &text);
-        let checkpoint = (handles.header.len(), rows.len());
-        rows.push_str(layout.kind);
-        rows.push('\t');
-        handles.encode(&leaf.id, &mut rows);
-        for row in layout.rows {
-            for field in row {
-                rows.push('\t');
-                handles.encode(&text[field], &mut rows);
+    outline.extend(body);
+    let mut after_records = false;
+    'runs: for run in outline.chunk_by(|&a, &b| {
+        matches!((&source[a].content, &source[b].content),
+            (LeafContent::Record(x), LeafContent::Record(y)) if !x.is_empty() && x.keys().eq(y.keys()))
+    }) {
+        let mut counts = HashMap::new();
+        if run.len() > 1 {
+            for &i in run {
+                if let LeafContent::Record(fields) = &source[i].content {
+                    for value in fields.values() {
+                        *counts.entry(record_cell(value)).or_default() += 1;
+                    }
+                }
             }
-            rows.push('\n');
         }
-        // '!', 64 hex digits, LF.
-        if rows.len() + handles.header.len() + 66 > allowed {
-            handles.header.truncate(checkpoint.0);
-            rows.truncate(checkpoint.1);
-            break;
+        for (n, &i) in run.iter().enumerate() {
+            let leaf = &source[i];
+            let checkpoint = (handles.header.len(), rows.len());
+            if n == 0 && after_records {
+                rows.push('\n');
+            }
+            let kind = if run.len() > 1 && let LeafContent::Record(fields) = &leaf.content {
+                if n == 0 {
+                    rows.push_str("record.id");
+                    for key in fields.keys() {
+                        rows.push('\t');
+                        handles.encode(key, &mut rows);
+                    }
+                    rows.push('\n');
+                }
+                handles.encode(&leaf.id, &mut rows);
+                for value in fields.values() {
+                    rows.push('\t');
+                    let cell = record_cell(value);
+                    let copies = counts.get(&cell).copied().unwrap_or_default();
+                    handles.cell(&cell, copies, &mut rows);
+                }
+                rows.push('\n');
+                "records"
+            } else {
+                write_leaf(leaf, &mut handles, &mut rows)
+            };
+            // '!', 64 hex digits, LF.
+            if rows.len() + handles.header.len() + 66 > allowed {
+                handles.header.truncate(checkpoint.0);
+                rows.truncate(checkpoint.1);
+                break 'runs;
+            }
+            expect(&mut expected, i, leaf, kind);
         }
-        expect(&mut expected, i, leaf, layout.kind);
+        after_records = run.len() > 1;
     }
     if rows.is_empty() {
         return Ok(String::new());
@@ -244,6 +301,37 @@ fn replace_fields<'a>(
     Ok(result)
 }
 
+fn replace_record(
+    leaf: &Leaf,
+    columns: &[String],
+    row: &str,
+    handles: &[&str],
+    remaining: &mut usize,
+) -> Result<String, EditConflict> {
+    let LeafContent::Record(original) = &leaf.content else {
+        return Err(EditConflict::InvalidView);
+    };
+    if original.keys().ne(columns) {
+        return Err(EditConflict::InvalidView);
+    }
+    let mut fields = Map::new();
+    let mut cells = row.split('\t');
+    for key in columns {
+        let raw = cells.next().ok_or(EditConflict::InvalidView)?;
+        let cell = decode(raw, handles, remaining)?;
+        let value = match cell.strip_prefix('=') {
+            None => Value::String(cell),
+            Some(s) if s.starts_with('=') => Value::String(s.into()),
+            Some(json) => serde_json::from_str(json).map_err(|_| EditConflict::InvalidView)?,
+        };
+        fields.insert(key.clone(), value);
+    }
+    if cells.next().is_some() {
+        return Err(EditConflict::InvalidView);
+    }
+    Ok(super::leaf::record_text(&fields))
+}
+
 /// Verify the original identity map and view controls before committing any
 /// field changes. Omitted leaves are never deleted.
 pub fn from_agent_view(
@@ -280,15 +368,29 @@ pub fn from_agent_view(
     let mut expected = String::new();
     let mut seen = HashSet::new();
     let mut edits = BTreeMap::new();
-    while let Some(line) = input.next() {
-        let mut parts = line.splitn(3, '\t');
-        let kind = parts.next().ok_or(EditConflict::InvalidView)?;
-        let id = decode(
-            parts.next().ok_or(EditConflict::InvalidView)?,
-            &handles,
-            &mut remaining,
-        )?;
-        let first = parts.next().ok_or(EditConflict::InvalidView)?;
+    let mut columns = None;
+    while let Some(mut line) = input.next() {
+        if line.is_empty() && columns.take().is_some() {
+            continue;
+        }
+        if columns.is_none()
+            && let Some(header) = line.strip_prefix("record.id\t")
+        {
+            columns = Some(
+                header
+                    .split('\t')
+                    .map(|key| decode(key, &handles, &mut remaining))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            line = input.next().ok_or(EditConflict::InvalidView)?;
+        }
+        let (kind, row) = if columns.is_some() {
+            ("records", line)
+        } else {
+            line.split_once('\t').ok_or(EditConflict::InvalidView)?
+        };
+        let (name, first) = row.split_once('\t').ok_or(EditConflict::InvalidView)?;
+        let id = decode(name, &handles, &mut remaining)?;
         let &index = names.get(id.as_str()).ok_or(EditConflict::UnknownBlock)?;
         if !seen.insert(index) {
             return Err(EditConflict::Ambiguous { ids: vec![id] });
@@ -296,12 +398,16 @@ pub fn from_agent_view(
         let leaf = &doc[index];
         let old = &id_map.blocks[&id].span;
         let text = &base_source[old.clone()];
-        let layout = layout(&leaf.content, text);
-        if kind != layout.kind {
-            return Err(EditConflict::InvalidView);
-        }
+        let new = if let Some(keys) = &columns {
+            replace_record(leaf, keys, first, &handles, &mut remaining)?
+        } else {
+            let layout = layout(&leaf.content, text);
+            if kind != layout.kind {
+                return Err(EditConflict::InvalidView);
+            }
+            replace_fields(text, layout, first, &mut input, &handles, &mut remaining)?
+        };
         expect(&mut expected, index, leaf, kind);
-        let new = replace_fields(text, layout, first, &mut input, &handles, &mut remaining)?;
         if new != text {
             edits.insert(old.start, (old.clone(), new));
         }
