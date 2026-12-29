@@ -30,9 +30,11 @@ def compact(raw, lookup, pools):
     return TOKEN.sub(code, raw)
 
 
-def reader(columns, slice_for):
+def reader(columns, slice_for, refs=()):
     @cache
     def name(i):
+        if i < len(refs):
+            return refs[i][0].hex().encode()
         return sha256(expand(i)).hexdigest().encode()
 
     def decode(m):

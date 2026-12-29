@@ -1,11 +1,17 @@
 # grammar-cm · T861
 
-**21.82× Archive and 19.51× Live by SQLite image size. Harness verification is pending.**
-The working decoders expanded both stores to 186,999,555 bytes across
-5,111 records. CLEO deferred the full harness runs with exit 75 under
-machine-wide memory pressure. The measurements here establish size and
-in-process timings only. There is no claim of per-object losslessness, Live
-qualification or search accuracy until the unmodified harness passes.
+**Self-contained corpus-v1 scores are 21.82× Archive and 19.51× Live.**
+The lead verified both at commit `13108b3` with the unmodified harness,
+including lossless recovery and exact search. The self-contained entry
+points remain `./archive` and `./live`. The separate
+[project-conditional results](#project-conditional-corpus-v1) depend on
+the local cleocode Git history and exclude its size.
+
+The new Git profiles and [self-contained history profile](#self-contained-corpus-v2)
+have in-memory measurements only. CLEO deferred the small Git harness runs,
+the corpus-v2 harness and the synthetic unit tests under external memory
+pressure. Full harness verification of the Git profiles is with the lead.
+No new lossless, warm-read or exact-search result is claimed here.
 
 ## Reproduce
 
@@ -120,7 +126,7 @@ See [Live](measurements/live.json) and [Archive](measurements/archive.json).
 These profiles exclude process startup and output files. The slice benchmark
 uses resident blocks after full expansion and includes field reconstruction.
 The harness times a fresh getmany process including loading, writing and
-hashing. Its warm and cold measurements and search verdict are outstanding.
+hashing. The lead confirmed exact search. No harness latencies are inferred from these profiles.
 
 ## Ablations
 
@@ -260,3 +266,175 @@ would consume roughly 11 KB. That is about 9 KB below the flat directory,
 and storing the two structures in BLOBs could recover much of the 70.5 KB
 SQLite row overhead as well. It would trade direct SQL row access for a
 decoder function. This is an unbuilt estimate.
+
+## Project-conditional corpus-v1
+
+**External reference required.** Both Git profiles rely on the local
+cleocode Git object database. Its size is excluded from the ratios below.
+All references, residuals, directory and SQLite pages are counted. The
+figures come from complete in-memory SQLite images. The decoder checked
+each referenced blob's SHA-256, verified the decoded template blocks and
+expanded 186,999,555 bytes. The lead will verify the full project-conditional
+stores with the harness. These figures do not establish per-object lossless
+recovery or Live qualification.
+
+| Stored bytes | [live-git](measurements/live-git.json) | [archive-git](measurements/archive-git.json) |
+|---|---:|---:|
+| Non-JSON residual | 807,429 | 737,510 |
+| JSON residual | 660,113 | 660,113 |
+| Binary identifiers | 49,036 | 49,036 |
+| Git references with SHA-256 | 220,584 | 220,584 |
+| Flat directory and headers | 5,326 | 5,326 |
+| SQLite above flat | 24,936 | 23,175 |
+| **Total SQLite bytes** | **1,767,424** | **1,695,744** |
+| **Project-conditional ratio** | **105.80×** | **110.28×** |
+| Bytes below the 100× limit | 102,571 | 174,251 |
+| Pack to memory | 39.23 s | 21.59 s |
+| Load and expand all objects | 3.50 s | 19.04 s |
+| Resident random slice, 300 mean | 0.059 ms | 0.069 ms |
+
+The directory includes a four-byte count, two block headers, three
+column headers and six bytes per residual object in the flat comparator.
+Directory and SQLite together cost 30,262 and 28,501 bytes respectively.
+
+For scale, the entire local Git object database at measurement time held
+1,594,743,916 logical bytes (all files under the Git objects directory,
+no alternates). Charging that whole database once to this one corpus would
+give **0.1171×** for either Git profile. The project-conditional scores above
+apply when the receiver already has that history.
+
+### What Git replaces
+
+The packer checks the mapping against the source and reads every mapped
+object through one read-only `git cat-file --batch` process. Each of 4,242
+references occupies 52 bytes in `git_refs.pairs`, a full 32-byte SHA-256 and
+a 20-byte Git blob ID. These replace 68,230,458 source bytes. Each read
+command starts one batch process, requests blobs by full ID, checks type,
+length and SHA-256, and caches the result. Git replacement objects, optional
+locks and lazy fetching are disabled. The TSV is only needed at pack time.
+A missing or changed blob fails the read.
+
+The 869 residual objects total 118,769,097 bytes. The first-non-space
+classifier places the empty file in the text group. That gives 678 text
+objects (57,525,775 bytes) and 191 JSON objects (61,243,322 bytes). Git
+references take the first ordinals, so digest mentions use their stored
+SHA-256 directly. Reads of referenced objects can skip the residual blocks.
+The first residual read reconstructs Git context, including ZIP recipes.
+A packer and decoder need compatible zlib and PPMd implementations.
+
+| Identifier | Original distinct | Git only | Shared with Git | Stored | Stored bytes |
+|---|---:|---:|---:|---:|---:|
+| SHA-width | 9,115 | 4,189 | 4,380 | 546 | 17,472 |
+| 40-hex | 1,259 | 744 | 28 | 487 | 9,740 |
+| UUID | 3,058 | 1,671 | 23 | 1,364 | 21,824 |
+| **Total** | **13,432** | **6,604** | **4,431** | **2,397** | **49,036** |
+
+The 6,604 Git-only entries eliminate 175,664 bytes. Seeding the three
+dictionaries by walking referenced blobs in stored order removes another
+141,088 bytes of shared entries. The store holds just the newly encountered
+dictionary suffixes. Both counts include identifiers from ZIP members.
+
+### Context ablation
+
+All rows below measure residual streams with the same seeded identifier
+dictionaries and exclude directory bytes.
+
+| Coder | Text bytes | JSON bytes |
+|---|---:|---:|
+| zstd-22 without history | 907,751 | 726,847 |
+| zstd-22 with all same-kind Git templates | 807,429 | **660,113** |
+| XZ lc4 pb0 | 866,284 | 685,248 |
+| PPMd7 order 24 without history | 803,767 | 939,594 |
+| PPMd7 order 24 with all same-kind Git templates | 784,867 | 903,439 |
+| PPMd7 order 52 without history | 742,444 | — |
+| PPMd7 order 52 with final 1 MiB of Git text | **737,510** | — |
+
+Live uses the zstd history for both groups, saving 100,322 text bytes and
+66,734 JSON bytes. Archive uses the same JSON codec. For text it first
+primes the PPMd encoder with the last MiB of the 61,115,708-byte Git
+template stream and discards the bytes emitted during priming. At read
+time the encoder regenerates that exact prefix. The decoder consumes it
+and the stored suffix together, checks the primer and returns the residual.
+The short primer saved 4,934 bytes at order 52. More context sometimes
+hurt. At order 48 the text stream went from 744,611 without history to
+739,674 with the last MiB and 825,528 with the entire history. The
+fixed-memory model can reset midstream.
+
+### Run the project-conditional profiles
+
+The defaults are shown for clarity. Neither reference path is serialized.
+
+```sh
+export LLMTXT_GIT_REPO="$HOME/projects/cleocode"
+export LLMTXT_GIT_MAP="$HOME/.cache/llmtxt-bench/corpus-v1-git-identical.tsv"
+corpus="$HOME/.cache/llmtxt-bench/corpus-v1"
+.venv/bin/python context_probe.py "$corpus"
+for track in live-git archive-git; do
+  .venv/bin/python measure.py "$track" "$corpus"
+  cleo run --wait --class test -- .venv/bin/python ../../harness.py \
+    --codec "./$track" --corpus "$corpus-small"
+  cleo run --wait --class test -- .venv/bin/python ../../harness.py \
+    --codec "./$track" --corpus "$corpus" --json "../../results/grammar-cm-$track.json"
+done
+```
+
+## Self-contained corpus-v2
+
+The public Markdown history has 14,611 objects totaling 766,496,795
+bytes. The `versions` entry reads one file at a time, in path order and
+then decreasing file size, breaking ties by SHA-256. If present, the
+adjacent `corpus-v2.manifest.tsv` supplies the paths at pack time. The
+decoder uses only the SQLite file. It needs neither Git nor the manifest.
+
+Split on LF and keep the final fragment, including an empty fragment
+after a trailing LF. There are 12,054,749 occurrences of 672,602 distinct
+lines. Store each line once, in order of first appearance. Each run
+starts with a variable-length integer. Its upper bits select the first
+line ID (one-based), or zero for the next unseen line. The low bit
+indicates a run of two or more consecutive IDs, in which case a second
+integer gives the run length minus two. A zero run introduces that many
+new lines. SQLite stores the line count and
+a two-byte SHA prefix for each object. A window sum locates its ID range.
+At load time the decoder rebuilds the vocabulary and an array of line
+IDs, then joins only the requested ranges. The PPMd7 model uses 950 MiB
+during coding. Neither pass retains the expanded corpus.
+
+| Component | Uncompressed bytes | Stored bytes |
+|---|---:|---:|
+| Distinct lines, PPMd7 order 16 | 50,817,642 | 8,354,846 |
+| ID runs, zstd-22 | 15,707,677 | 1,081,638 |
+| Directory and SQLite | | 213,692 |
+| **Total, no decoder assets** | | **9,650,176** |
+
+The [in-memory profile](measurements/versions-v2.json) measured **79.43×**,
+up from 77.07× (9,945,088 bytes) before grouping consecutive line IDs.
+Packing took 31.25 s. Loading took 29.20 s, followed by 0.54 s to
+materialize the objects one at a time. A resident random slice averaged
+0.046 ms over 300 objects. The full model reload on each CLI invocation
+makes this an Archive profile. These figures exclude file I/O at read
+time and are pending harness verification.
+
+| Stream experiment | Before bytes | After bytes |
+|---|---:|---:|
+| IDs at zstd-10, replace explicit first IDs with zero | 2,075,272 | 1,609,025 |
+| IDs with zero, zstd-10 to zstd-22 | 1,609,025 | 1,377,408 |
+| IDs at zstd-22, group consecutive IDs into runs | 1,377,408 | 1,081,638 |
+| Vocabulary, zstd-22 to PPMd7 order 6 | 9,814,065 | 9,496,239 |
+| Vocabulary, order 6 to 10 | 9,496,239 | 8,680,978 |
+| Vocabulary, order 10 to 16 | 8,680,978 | 8,354,846 |
+| Vocabulary, order 16 to 20 | 8,354,846 | 8,478,791 |
+| Vocabulary, order 16 to 24 | 8,354,846 | 8,569,849 |
+| Vocabulary, order 16 to 32 | 8,354,846 | 8,556,986 |
+
+A simpler predecessor delta kept only the changed middle and two
+lengths. At zstd-10, sorting by path alone cost 30,218,693 bytes for
+changed middles and 49,404 for lengths. Sorting by decreasing size within
+each path lowered that to 15,797,653 and 50,974 bytes. These are code
+lengths, decoder not built for that alternative.
+
+```sh
+history_corpus="$HOME/.cache/llmtxt-bench/corpus-v2"
+.venv/bin/python measure.py versions "$history_corpus"
+cleo run --wait --class test -- .venv/bin/python ../../harness.py \
+  --codec ./versions --corpus "$history_corpus" --json ../../results/grammar-cm-versions-v2.json
+```
