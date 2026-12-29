@@ -72,6 +72,105 @@ const DocumentState = Object.freeze({
 exports.DocumentState = DocumentState;
 
 /**
+ * A paged pack reader. wasm-bindgen supplies free() for deterministic release.
+ */
+class PackArchive {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PackArchiveFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_packarchive_free(ptr, 0);
+    }
+    /**
+     * List all aliases without decompressing any blocks.
+     * @returns {string}
+     */
+    list() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.packarchive_list(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Validate the pack directory before exposing any entries. Blocks stay lazy.
+     * @param {any} data
+     */
+    constructor(data) {
+        const ret = wasm.packarchive_new(data);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0] >>> 0;
+        PackArchiveFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Restore and verify the exact bytes of one logical version.
+     * @param {any} version
+     * @returns {Uint8Array}
+     */
+    read(version) {
+        const ret = wasm.packarchive_read(this.__wbg_ptr, version);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * Return all manifest aliases for exact indexed byte matches.
+     * @param {any} literal
+     * @returns {string}
+     */
+    search(literal) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.packarchive_search(this.__wbg_ptr, literal);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Reconstruct and verify every object, including historical versions.
+     */
+    verify() {
+        const ret = wasm.packarchive_verify(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+}
+if (Symbol.dispose) PackArchive.prototype[Symbol.dispose] = PackArchive.prototype.free;
+exports.PackArchive = PackArchive;
+
+/**
  * WASM: build and sign an A2A message.
  *
  * Parameters:
@@ -2628,6 +2727,22 @@ function multi_way_diff_wasm(base, versions_json) {
 exports.multi_way_diff_wasm = multi_way_diff_wasm;
 
 /**
+ * Build one self-contained pack from version records and their raw byte views.
+ * @param {any} versions
+ * @returns {Uint8Array}
+ */
+function pack_build(versions) {
+    const ret = wasm.pack_build(versions);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+exports.pack_build = pack_build;
+
+/**
  * Execute a JSONPath query against JSON content.
  *
  * Returns `{ result, tokenCount, path }` JSON or `{"error":"..."}` on failure.
@@ -3380,12 +3495,20 @@ exports.zstd_decompress_bytes = zstd_decompress_bytes;
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg_Error_83742b46f01ce22d: function(arg0, arg1) {
+            const ret = Error(getStringFromWasm0(arg0, arg1));
+            return ret;
+        },
         __wbg___wbindgen_is_function_3c846841762788c1: function(arg0) {
             const ret = typeof(arg0) === 'function';
             return ret;
         },
         __wbg___wbindgen_is_null_0b605fc6b167c56f: function(arg0) {
             const ret = arg0 === null;
+            return ret;
+        },
+        __wbg___wbindgen_is_null_or_undefined_96931132a020cc78: function(arg0) {
+            const ret = arg0 == null;
             return ret;
         },
         __wbg___wbindgen_is_object_781bc9f159099513: function(arg0) {
@@ -3430,6 +3553,36 @@ function __wbg_get_imports() {
         __wbg_getRandomValues_c44a50d8cfdaebeb: function() { return handleError(function (arg0, arg1) {
             arg0.getRandomValues(arg1);
         }, arguments); },
+        __wbg_get_3ef1eba1850ade27: function() { return handleError(function (arg0, arg1) {
+            const ret = Reflect.get(arg0, arg1);
+            return ret;
+        }, arguments); },
+        __wbg_get_a8ee5c45dabc1b3b: function(arg0, arg1) {
+            const ret = arg0[arg1 >>> 0];
+            return ret;
+        },
+        __wbg_instanceof_Uint8Array_740438561a5b956d: function(arg0) {
+            let result;
+            try {
+                result = arg0 instanceof Uint8Array;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_isArray_33b91feb269ff46e: function(arg0) {
+            const ret = Array.isArray(arg0);
+            return ret;
+        },
+        __wbg_length_15d3fc853a68bbbc: function(arg0) {
+            const ret = arg0.length;
+            return ret;
+        },
+        __wbg_length_b3416cf66a5452c8: function(arg0) {
+            const ret = arg0.length;
+            return ret;
+        },
         __wbg_length_ea16607d7b61445b: function(arg0) {
             const ret = arg0.length;
             return ret;
@@ -3521,6 +3674,9 @@ function __wbg_get_imports() {
 const DiffResultFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_diffresult_free(ptr >>> 0, 1));
+const PackArchiveFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_packarchive_free(ptr >>> 0, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
