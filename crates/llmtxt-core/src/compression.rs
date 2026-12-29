@@ -268,8 +268,8 @@ mod tests {
         // Sixteen declared bytes, with two four-byte raw blocks; the cap fires on block one.
         let compressed = [
             0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, // header
-            0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // non-final raw block
-            0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // final raw block
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // non-final raw block
+            0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // final raw block
         ];
         let error = zstd_decompress_bounded(&compressed, 3).expect_err("cap must be enforced");
         assert!(error.contains("exceeds 3-byte limit"));
