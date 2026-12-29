@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TABLES_ORDER = [
@@ -332,22 +333,27 @@ def run_query_parity(
         stmts = split_statements(block)
         for s_idx, stmt in enumerate(stmts, start=1):
             qid = f"Q{q_idx}.{s_idx}"
+            t_sq = time.perf_counter()
             sq_rows = [
                 [normalize_cell(c) for c in row]
                 for row in conn.execute(stmt, params).fetchall()
             ]
+            sq_ms = round((time.perf_counter() - t_sq) * 1000.0, 3)
             if qid in require_non_empty:
                 assert len(sq_rows) > 0, f"Query {qid} returned 0 rows on SQLite!"
 
             rec = {
                 "query": qid,
                 "sqlite_rows": len(sq_rows),
+                "sqlite_ms": sq_ms,
                 "postgres_checked": False,
                 "identical": True,
             }
             if pg_url:
                 pg_stmt = f"SET search_path TO {pg_schema};\n" + bind_named_pg(stmt, params)
+                t_pg = time.perf_counter()
                 pg_out = run_psql(pg_url, pg_stmt, tuples_only=True)
+                pg_ms = round((time.perf_counter() - t_pg) * 1000.0, 3)
                 pg_rows = [
                     [normalize_cell(c) for c in line.split("\t")]
                     for line in pg_out.splitlines()
@@ -361,6 +367,7 @@ def run_query_parity(
                     )
                 rec["postgres_checked"] = True
                 rec["postgres_rows"] = len(pg_rows)
+                rec["postgres_ms"] = pg_ms
             query_checks.append(rec)
     return query_checks
 

@@ -231,7 +231,6 @@ CREATE TABLE refs (
     to_ext      TEXT,
     kind_id     INTEGER NOT NULL
 );
-CREATE INDEX idx_refs_backlinks ON refs (pack_id, to_doc_pk, kind_id);
 
 CREATE TABLE identifiers (
     ident_pk    INTEGER PRIMARY KEY,
@@ -268,12 +267,23 @@ CREATE TABLE search_index (
 );
 "#;
 
+const INDEX_WEB_SQLITE_LOOKUP_INDEXES: &str = r#"
+CREATE INDEX idx_objects_sha256 ON objects (pack_id, sha256);
+CREATE INDEX idx_documents_doc_id ON documents (pack_id, doc_id);
+CREATE INDEX idx_versions_doc_ver ON versions (doc_pk, version_uid);
+CREATE INDEX idx_composition_obj ON composition (obj_id, chunk_seq);
+CREATE INDEX idx_refs_from ON refs (pack_id, from_doc_pk, kind_id);
+CREATE INDEX idx_refs_backlinks ON refs (pack_id, to_doc_pk, kind_id);
+CREATE INDEX idx_ident_refs_lookup ON ident_refs (pack_id, kind_id, value_hex);
+"#;
+
 /// Materialize an [`IndexWeb`] into a real SQLite database using the exact normalized surrogate-key
-/// `INDEX_SCHEMA.md` DDL, run `VACUUM`, and return exact on-disk file bytes and per-object `dbstat`.
+/// `INDEX_SCHEMA.md` DDL, measure BOTH unindexed (tables only) and indexed (headline: with all 7
+/// lookup indexes) on-disk file bytes after `VACUUM`, and return per-object `dbstat`.
 fn write_index_web_sqlite(
     web: &IndexWeb,
     path: &Path,
-) -> Result<(u64, BTreeMap<String, u64>), String> {
+) -> Result<(u64, u64, BTreeMap<String, u64>), String> {
     if path.exists() {
         let _ = fs::remove_file(path);
     }
@@ -593,8 +603,14 @@ fn write_index_web_sqlite(
 
     tx.commit().map_err(|e| e.to_string())?;
     conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
+    let unindexed_file_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
 
-    // Per-object SQLite dbstat breakdown
+    // Create all 7 lookup indexes required by Agent Map calls and SQL Q1–Q5, then VACUUM.
+    conn.execute_batch(INDEX_WEB_SQLITE_LOOKUP_INDEXES)
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
+
+    // Per-object SQLite dbstat breakdown (tables + lookup indexes)
     let mut per_obj: BTreeMap<String, u64> = BTreeMap::new();
     if let Ok(mut st) = conn.prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name")
         && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -605,8 +621,244 @@ fn write_index_web_sqlite(
     }
     drop(conn);
 
-    let file_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
-    Ok((file_bytes, per_obj))
+    let indexed_file_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    Ok((indexed_file_bytes, unindexed_file_bytes, per_obj))
+}
+
+/// Measure real indexed SQLite point-lookup times across all 7 lookup paths and verify via
+/// `EXPLAIN QUERY PLAN` that every single query uses its lookup index (no full-table `SCAN`).
+fn benchmark_sqlite_lookups(path: &Path, web: &IndexWeb) -> Result<serde_json::Value, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let pack_id: i64 = conn
+        .query_row(
+            "SELECT pack_id FROM packs WHERE pack_digest = ?",
+            params![web.pack_digest.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("pack_digest not found in SQLite packs: {e}"))?;
+
+    let verify_plan = |label: &str, sql: &str| -> Result<(), String> {
+        let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut st = conn.prepare(&eqp).map_err(|e| e.to_string())?;
+        let details: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(3))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let joined = details.join(" | ");
+        if !joined.contains("USING INDEX") && !joined.contains("USING COVERING INDEX") {
+            return Err(format!(
+                "SQLite lookup '{label}' did not use a secondary index! plan: {joined}"
+            ));
+        }
+        if joined.contains("SCAN ") {
+            return Err(format!(
+                "SQLite lookup '{label}' performed a full table SCAN! plan: {joined}"
+            ));
+        }
+        Ok(())
+    };
+
+    verify_plan(
+        "doc_by_id",
+        "SELECT doc_pk, head_version_uid, head_obj_id FROM documents WHERE pack_id = 1 AND doc_id = 'x'",
+    )?;
+    verify_plan(
+        "object_by_sha256",
+        "SELECT obj_id FROM objects WHERE pack_id = 1 AND sha256 = X'00'",
+    )?;
+    verify_plan(
+        "version_by_doc_ver",
+        "SELECT ver_pk, obj_id, byte_size FROM versions WHERE doc_pk = 1 AND version_uid = 'v0001'",
+    )?;
+    verify_plan(
+        "composition_by_obj",
+        "SELECT chunk_seq, chunk_id, byte_offset, byte_len FROM composition WHERE obj_id = 1 ORDER BY chunk_seq",
+    )?;
+    verify_plan(
+        "links_from",
+        "SELECT to_doc_pk, to_ext, kind_id FROM refs WHERE pack_id = 1 AND from_doc_pk = 1",
+    )?;
+    verify_plan(
+        "backlinks_to",
+        "SELECT from_doc_pk, from_ext, kind_id FROM refs WHERE pack_id = 1 AND to_doc_pk = 1",
+    )?;
+    verify_plan(
+        "ident_ref_lookup",
+        "SELECT obj_id, ver_pk FROM ident_refs WHERE pack_id = 1 AND kind_id = 1 AND value_hex = 'x'",
+    )?;
+
+    let sample_n = 200usize;
+    let doc_ids: Vec<String> = {
+        let mut st = conn
+            .prepare("SELECT doc_id FROM documents WHERE pack_id = ? LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let shas: Vec<Vec<u8>> = {
+        let mut st = conn
+            .prepare("SELECT sha256 FROM objects WHERE pack_id = ? LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let vers: Vec<(i64, String)> = {
+        let mut st = conn
+            .prepare("SELECT doc_pk, version_uid FROM versions WHERE pack_id = ? LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+    };
+    let comp_objs: Vec<i64> = {
+        let mut st = conn
+            .prepare("SELECT DISTINCT obj_id FROM composition LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![sample_n as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let from_pks: Vec<i64> = {
+        let mut st = conn
+            .prepare("SELECT from_doc_pk FROM refs WHERE pack_id = ? AND from_doc_pk IS NOT NULL LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let to_pks: Vec<i64> = {
+        let mut st = conn
+            .prepare(
+                "SELECT to_doc_pk FROM refs WHERE pack_id = ? AND to_doc_pk IS NOT NULL LIMIT ?",
+            )
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let id_keys: Vec<(i64, String)> = {
+        let mut st = conn
+            .prepare("SELECT kind_id, value_hex FROM ident_refs WHERE pack_id = ? LIMIT ?")
+            .map_err(|e| e.to_string())?;
+        st.query_map(params![pack_id, sample_n as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+    };
+
+    let doc_by_id_us = {
+        let mut st = conn
+            .prepare("SELECT doc_pk, head_version_uid, head_obj_id FROM documents WHERE pack_id = ? AND doc_id = ?")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for id in &doc_ids {
+            let _: (i64, String, i64) = st
+                .query_row(params![pack_id, id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / doc_ids.len().max(1) as f64)
+    };
+    let object_by_sha256_us = {
+        let mut st = conn
+            .prepare("SELECT obj_id FROM objects WHERE pack_id = ? AND sha256 = ?")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for sha in &shas {
+            let _: i64 = st
+                .query_row(params![pack_id, sha.as_slice()], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / shas.len().max(1) as f64)
+    };
+    let version_by_doc_ver_us = {
+        let mut st = conn
+            .prepare("SELECT ver_pk, obj_id, byte_size FROM versions WHERE doc_pk = ? AND version_uid = ?")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for (dpk, vuid) in &vers {
+            let _: (i64, i64, i64) = st
+                .query_row(params![dpk, vuid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / vers.len().max(1) as f64)
+    };
+    let composition_by_obj_us = {
+        let mut st = conn
+            .prepare("SELECT chunk_seq, chunk_id, byte_offset, byte_len FROM composition WHERE obj_id = ? ORDER BY chunk_seq")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for oid in &comp_objs {
+            let mut rows = st.query(params![oid]).map_err(|e| e.to_string())?;
+            while rows.next().map_err(|e| e.to_string())?.is_some() {}
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / comp_objs.len().max(1) as f64)
+    };
+    let links_from_us = {
+        let mut st = conn
+            .prepare(
+                "SELECT to_doc_pk, to_ext, kind_id FROM refs WHERE pack_id = ? AND from_doc_pk = ?",
+            )
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for fpk in &from_pks {
+            let mut rows = st.query(params![pack_id, fpk]).map_err(|e| e.to_string())?;
+            while rows.next().map_err(|e| e.to_string())?.is_some() {}
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / from_pks.len().max(1) as f64)
+    };
+    let backlinks_to_us = {
+        let mut st = conn
+            .prepare("SELECT from_doc_pk, from_ext, kind_id FROM refs WHERE pack_id = ? AND to_doc_pk = ?")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for tpk in &to_pks {
+            let mut rows = st.query(params![pack_id, tpk]).map_err(|e| e.to_string())?;
+            while rows.next().map_err(|e| e.to_string())?.is_some() {}
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / to_pks.len().max(1) as f64)
+    };
+    let ident_ref_lookup_us = {
+        let mut st = conn
+            .prepare("SELECT obj_id, ver_pk FROM ident_refs WHERE pack_id = ? AND kind_id = ? AND value_hex = ?")
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for (kid, val) in &id_keys {
+            let mut rows = st
+                .query(params![pack_id, kid, val])
+                .map_err(|e| e.to_string())?;
+            while rows.next().map_err(|e| e.to_string())?.is_some() {}
+        }
+        round2(t0.elapsed().as_secs_f64() * 1_000_000.0 / id_keys.len().max(1) as f64)
+    };
+
+    Ok(json!({
+        "samples": sample_n,
+        "all_plans_use_index": true,
+        "doc_by_id_us": doc_by_id_us,
+        "object_by_sha256_us": object_by_sha256_us,
+        "version_by_doc_ver_us": version_by_doc_ver_us,
+        "composition_by_obj_us": composition_by_obj_us,
+        "links_from_us": links_from_us,
+        "backlinks_to_us": backlinks_to_us,
+        "ident_ref_lookup_us": ident_ref_lookup_us,
+    }))
 }
 
 /// Real SQLite reader: reconstructs the complete [`IndexWeb`] from a normalized surrogate-key
@@ -1225,7 +1477,7 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let idx_full_raw = web_full.table_byte_sizes();
 
     let sq_tmp = std::env::temp_dir().join("ltxp_synth_long_default.sqlite");
-    let (sqlite_def_bytes, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
+    let (sqlite_def_bytes, _, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
     let sqlite_loaded = read_index_web_sqlite(&sq_tmp, web_def.pack_digest, IndexProfile::Default)?;
     if sqlite_loaded != web_def {
         return Err("long_doc SQLite reader round-trip mismatch!".into());
@@ -1459,7 +1711,7 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     let idx_def_raw = web_def.table_byte_sizes();
 
     let sq_tmp = std::env::temp_dir().join("ltxp_synth_10k_default.sqlite");
-    let (sqlite_def_bytes, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
+    let (sqlite_def_bytes, _, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
     let sqlite_loaded = read_index_web_sqlite(&sq_tmp, web_def.pack_digest, IndexProfile::Default)?;
     if sqlite_loaded != web_def {
         return Err("10k SQLite reader round-trip mismatch!".into());
@@ -1712,11 +1964,13 @@ fn run_atlas_public_bench(
     let sizes_full_raw = web_full.table_byte_sizes();
 
     // Materialize REAL normalized surrogate-key SQLite databases for Minimal, Default, and Full
-    // profiles and verify the real SQLite reader reproduces the exact IndexWeb!
+    // profiles (headline = WITH all 7 lookup indexes; also measure unindexed tables-only bytes),
+    // verify the real SQLite reader reproduces the exact IndexWeb, and benchmark indexed lookups!
     let tmp_min = std::env::temp_dir().join("ltxp_public_minimal.sqlite");
     let tmp_def = std::env::temp_dir().join("ltxp_public_default.sqlite");
     let tmp_full = std::env::temp_dir().join("ltxp_public_full.sqlite");
-    let (sqlite_min_bytes, sqlite_min_dbstat) = write_index_web_sqlite(&web_min, &tmp_min)?;
+    let (sqlite_min_bytes, sqlite_min_unindexed_bytes, sqlite_min_dbstat) =
+        write_index_web_sqlite(&web_min, &tmp_min)?;
     let web_min_from_sqlite =
         read_index_web_sqlite(&tmp_min, web_min.pack_digest, IndexProfile::Minimal)?;
     if web_min_from_sqlite != web_min {
@@ -1725,13 +1979,16 @@ fn run_atlas_public_bench(
     let _ = fs::remove_file(&tmp_min);
     let def_sq_path = sqlite_default_out.unwrap_or(&tmp_def);
     let full_sq_path = sqlite_full_out.unwrap_or(&tmp_full);
-    let (sqlite_def_bytes, sqlite_def_dbstat) = write_index_web_sqlite(&web_def, def_sq_path)?;
-    let (sqlite_full_bytes, sqlite_full_dbstat) = write_index_web_sqlite(&web_full, full_sq_path)?;
+    let (sqlite_def_bytes, sqlite_def_unindexed_bytes, sqlite_def_dbstat) =
+        write_index_web_sqlite(&web_def, def_sq_path)?;
+    let (sqlite_full_bytes, sqlite_full_unindexed_bytes, sqlite_full_dbstat) =
+        write_index_web_sqlite(&web_full, full_sq_path)?;
     let web_def_from_sqlite =
         read_index_web_sqlite(def_sq_path, web_def.pack_digest, IndexProfile::Default)?;
     if web_def_from_sqlite != web_def {
         return Err("Default SQLite reader round-trip did not match rebuilt IndexWeb!".into());
     }
+    let sqlite_default_lookup_timings = benchmark_sqlite_lookups(def_sq_path, &web_def)?;
     if sqlite_default_out.is_none() {
         let _ = fs::remove_file(&tmp_def);
     }
@@ -2284,7 +2541,9 @@ fn run_atlas_public_bench(
             "minimal": {
                 "raw_row_bytes": sizes_to_json(sizes_min_raw),
                 "sqlite_file_bytes": sqlite_min_bytes,
+                "sqlite_unindexed_file_bytes": sqlite_min_unindexed_bytes,
                 "sqlite_pct_of_pack": round2(sqlite_min_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
+                "sqlite_unindexed_pct_of_pack": round2(sqlite_min_unindexed_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
                 "sqlite_roundtrip_verified": true,
                 "sqlite_dbstat_bytes": sqlite_min_dbstat,
             },
@@ -2294,12 +2553,16 @@ fn run_atlas_public_bench(
                 "standalone_compact_bytes": standalone_compact_bytes,
                 "in_pack_roundtrip_verified": true,
                 "sqlite_file_bytes": sqlite_def_bytes,
+                "sqlite_unindexed_file_bytes": sqlite_def_unindexed_bytes,
+                "sqlite_unindexed_pct_of_pack": round2(sqlite_def_unindexed_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
                 "sqlite_roundtrip_verified": true,
+                "sqlite_lookup_timings": sqlite_default_lookup_timings,
                 "sqlite_dbstat_bytes": sqlite_def_dbstat,
             },
             "full": {
                 "raw_row_bytes": sizes_to_json(sizes_full_raw),
                 "sqlite_file_bytes": sqlite_full_bytes,
+                "sqlite_unindexed_file_bytes": sqlite_full_unindexed_bytes,
                 "sqlite_dbstat_bytes": sqlite_full_dbstat,
             },
         },

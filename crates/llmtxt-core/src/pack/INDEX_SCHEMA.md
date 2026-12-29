@@ -2,7 +2,7 @@
 
 Every index table below is **optional**, **rebuildable** from the pack (`IndexWeb::rebuild`), and **normalized through integer surrogate keys** (`packs`, `objects`, `mimes`, `ref_kinds`) so 32-byte `pack_digest` and 32-byte `sha256` digests are stored once instead of repeated across tens of thousands of rows and secondary indexes.
 
-Column types use `TEXT`, `INTEGER`, `BIGINT`, and `BLOB` (replace `BLOB` with `BYTEA` in Postgres; `INTEGER` booleans `0`/`1` work identically in both SQLite and Postgres). Single-column `INTEGER PRIMARY KEY` columns serve as SQLite rowids without redundant composite-PK B-tree indexes, and secondary indexes are restricted strictly to lookups used by Agent Map calls.
+Column types use `TEXT`, `INTEGER`, `BIGINT`, and `BLOB` (replace `BLOB` with `BYTEA` in Postgres; `INTEGER` booleans `0`/`1` work identically in both SQLite and Postgres). Single-column `INTEGER PRIMARY KEY` columns serve as SQLite rowids without redundant composite-PK B-tree indexes, and the 7 secondary lookup indexes cover every Agent Map (`lookup`, `outline`, `read_address`, `links`, `backlinks`) and SQL Q1–Q5 point lookup (`objects`, `documents`, `versions`, `composition`, `refs` outgoing & incoming, and `ident_refs`) so no map lookup scans a full table.
 
 Three index profiles are supported:
 - **`IndexProfile::Minimal`**: omits `composition` and `version_changes` (rebuilt on demand from pack object recipes).
@@ -24,6 +24,7 @@ CREATE TABLE objects (
     pack_id INTEGER NOT NULL,
     sha256  BLOB    NOT NULL            -- 32-byte SHA-256 stored once per unique object
 );
+CREATE INDEX idx_objects_sha256 ON objects (pack_id, sha256);
 
 CREATE TABLE mimes (
     mime_id INTEGER PRIMARY KEY,
@@ -51,6 +52,7 @@ CREATE TABLE documents (
     links_out        INTEGER NOT NULL DEFAULT 0,
     updated_rank     INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_documents_doc_id ON documents (pack_id, doc_id);
 
 CREATE TABLE versions (
     ver_pk        INTEGER PRIMARY KEY,
@@ -65,6 +67,7 @@ CREATE TABLE versions (
     mime_id       INTEGER NOT NULL,     -- FK to mimes(mime_id)
     seq_rank      INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_versions_doc_ver ON versions (doc_pk, version_uid);
 
 CREATE TABLE composition (
     comp_pk          INTEGER PRIMARY KEY,
@@ -76,6 +79,7 @@ CREATE TABLE composition (
     byte_len         INTEGER NOT NULL,
     chunk_sha_prefix BLOB    NOT NULL   -- 4-byte SHA-256 prefix of uncompressed chunk
 );
+CREATE INDEX idx_composition_obj ON composition (obj_id, chunk_seq);
 
 CREATE TABLE version_changes (
     ver_pk            INTEGER PRIMARY KEY, -- 1:1 FK to versions(ver_pk)
@@ -104,6 +108,7 @@ CREATE TABLE refs (
     to_ext      TEXT,                      -- non-NULL only if to_id is external to documents
     kind_id     INTEGER NOT NULL           -- FK to ref_kinds(kind_id)
 );
+CREATE INDEX idx_refs_from ON refs (pack_id, from_doc_pk, kind_id);
 CREATE INDEX idx_refs_backlinks ON refs (pack_id, to_doc_pk, kind_id);
 
 CREATE TABLE identifiers (
@@ -124,6 +129,7 @@ CREATE TABLE ident_refs (
     obj_id    INTEGER NOT NULL,            -- FK to objects(obj_id)
     ver_pk    INTEGER NOT NULL             -- FK to versions(ver_pk)
 );
+CREATE INDEX idx_ident_refs_lookup ON ident_refs (pack_id, kind_id, value_hex);
 
 CREATE TABLE search_index (
     si_pk       INTEGER PRIMARY KEY,

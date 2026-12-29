@@ -208,11 +208,18 @@ def main():
     pack_b = totals["pack_alone_bytes"]
     def_in_pack_b = totals["default_in_pack_index_bytes"]
     min_sqlite_b = profiles["minimal"].get("sqlite_file_bytes", 0)
+    min_sqlite_unidx_b = profiles["minimal"].get("sqlite_unindexed_file_bytes", 0)
     min_sqlite_pct = profiles["minimal"].get("sqlite_pct_of_pack", 0.0)
+    min_sqlite_unidx_pct = profiles["minimal"].get("sqlite_unindexed_pct_of_pack", 0.0)
     def_sqlite_b = profiles["default"]["sqlite_file_bytes"]
+    def_sqlite_unidx_b = profiles["default"].get("sqlite_unindexed_file_bytes", 0)
+    def_sqlite_unidx_pct = profiles["default"].get("sqlite_unindexed_pct_of_pack", 0.0)
     full_sqlite_b = profiles["full"]["sqlite_file_bytes"]
+    full_sqlite_unidx_b = profiles["full"].get("sqlite_unindexed_file_bytes", 0)
     sq_def_dbstat = profiles["default"].get("sqlite_dbstat_bytes", {})
     sq_full_dbstat = profiles["full"].get("sqlite_dbstat_bytes", {})
+    sq_lookups = profiles["default"].get("sqlite_lookup_timings", {})
+    lmd_ver = atlas.get("lmd_section_verification", {})
 
     pg_def = sql_verify.get("imported_databases", {}).get("default", {}).get("postgres")
     pg_full = sql_verify.get("imported_databases", {}).get("full", {}).get("postgres")
@@ -226,26 +233,42 @@ def main():
         "",
         "### 1. Real Measured Storage Totals Side by Side (Public `cleo-full` Corpus)",
         "",
-        "Every row below measures an actual written and read-back artifact (SQLite verified via `read_index_web_sqlite == web`; in-pack `meta[\"index_web/1\"]` verified via `IndexWeb::decode_compact == web` with zero dropped columns).",
+        "Every row below measures an actual written and read-back artifact built for this exact same 4 MiB `ltxp zstd/1` pack (`10,825,196 B`). SQLite databases are verified via `read_index_web_sqlite == web` and include all 7 secondary lookup indexes (`INDEX_SCHEMA.md`, verified via `EXPLAIN QUERY PLAN` with zero table scans); unindexed tables-only sizes are shown in parentheses for transparency. In-pack `meta[\"index_web/1\"]` is written by `PackBuilder` (`PackOptions::embed_index_web`) / `PackTables::attach_index_web` and loaded by `PackReader::load_index_web` behind the canonical `pack_digest` binding check (`== web`, zero dropped columns).",
         "",
         "| Storage Configuration | Index Bytes (% of Pack) | Total Bytes | Ratio vs Raw |",
         "|---|---:|---:|---:|",
         f"| **Plain baseline (`zstd-3` per object)** | — | {totals['plain_zstd3_bytes']:,} | {totals['plain_zstd3_ratio']}x |",
-        f"| **Pack alone (`ltxp zstd/1`)** | 0 (0.0%) | {pack_b:,} | **{totals['pack_alone_ratio']}x** |",
-        f"| **Pack + Default IndexWeb (real written & decoded in-pack `index_web/1`, full columns)** | {def_in_pack_b:,} ({totals['default_in_pack_pct_of_pack']}%) | {totals['pack_plus_default_in_pack_bytes']:,} | **{totals['pack_plus_default_in_pack_ratio']}x** |",
-        f"| **Pack + Minimal IndexWeb (real normalized SQLite DB; `< 15%` target)** | {min_sqlite_b:,} ({min_sqlite_pct}%) | {pack_b + min_sqlite_b:,} | **{fmt_ratio(raw_b, pack_b + min_sqlite_b)}** |",
-        f"| **Pack + Default IndexWeb (real normalized SQLite DB, 94,814 relational HEAD `composition` rows)** | {def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
+        f"| **Pack alone (`ltxp zstd/1`, 4 MiB live)** | 0 (0.0%) | {pack_b:,} | **{totals['pack_alone_ratio']}x** |",
+        f"| **Pack + Default IndexWeb (in-pack `meta[\"index_web/1\"]` via `PackBuilder`/`PackReader::load_index_web`, digest-bound)** | {def_in_pack_b:,} ({totals['default_in_pack_pct_of_pack']}%) | {totals['pack_plus_default_in_pack_bytes']:,} | **{totals['pack_plus_default_in_pack_ratio']}x** |",
+        f"| **Pack + Minimal IndexWeb (SQLite with 7 lookup indexes; tables-only: {min_sqlite_unidx_b:,} B / {min_sqlite_unidx_pct}%)** | {min_sqlite_b:,} ({min_sqlite_pct}%) | {pack_b + min_sqlite_b:,} | **{fmt_ratio(raw_b, pack_b + min_sqlite_b)}** |",
+        f"| **Pack + Default IndexWeb (SQLite with 7 lookup indexes; tables-only: {def_sqlite_unidx_b:,} B / {def_sqlite_unidx_pct}%)** | {def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
     ]
     if pg_def_total is not None:
         lines.append(
-            f"| **Pack + Default IndexWeb (real normalized Postgres `pg_total_relation_size`)** | {pg_def_total:,} ({pg_def_total * 100.0 / max(1, pack_b):.2f}%) | {pack_b + pg_def_total:,} | **{fmt_ratio(raw_b, pack_b + pg_def_total)}** |"
+            f"| **Pack + Default IndexWeb (Postgres `pg_total_relation_size`: {pg_def['table_bytes']:,} B tables + {pg_def['indexes_bytes']:,} B indexes)** | {pg_def_total:,} ({pg_def_total * 100.0 / max(1, pack_b):.2f}%) | {pack_b + pg_def_total:,} | **{fmt_ratio(raw_b, pack_b + pg_def_total)}** |"
         )
     lines.extend([
-        f"| Pack + Full IndexWeb (real normalized SQLite DB) | {full_sqlite_b:,} ({full_sqlite_b * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_sqlite_bytes']:,} | {totals['pack_plus_full_sqlite_ratio']}x |",
+        f"| Pack + Full IndexWeb (SQLite with 7 lookup indexes; tables-only: {full_sqlite_unidx_b:,} B) | {full_sqlite_b:,} ({full_sqlite_b * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_sqlite_bytes']:,} | {totals['pack_plus_full_sqlite_ratio']}x |",
     ])
     if pg_full_total is not None:
         lines.append(
-            f"| Pack + Full IndexWeb (real normalized Postgres `pg_total_relation_size`) | {pg_full_total:,} ({pg_full_total * 100.0 / max(1, pack_b):.1f}%) | {pack_b + pg_full_total:,} | {fmt_ratio(raw_b, pack_b + pg_full_total)} |"
+            f"| Pack + Full IndexWeb (Postgres `pg_total_relation_size`: {pg_full['table_bytes']:,} B tables + {pg_full['indexes_bytes']:,} B indexes) | {pg_full_total:,} ({pg_full_total * 100.0 / max(1, pack_b):.1f}%) | {pack_b + pg_full_total:,} | {fmt_ratio(raw_b, pack_b + pg_full_total)} |"
+        )
+    if sq_lookups:
+        lines.extend([
+            "",
+            f"**SQLite Indexed Point-Lookup Latencies (`cleo-full` Default, avg over {sq_lookups.get('samples', 0)} samples, `all_plans_use_index={sq_lookups.get('all_plans_use_index')}`)**: "
+            f"`doc_by_id` = `{sq_lookups.get('doc_by_id_us')} us`, "
+            f"`object_by_sha256` = `{sq_lookups.get('object_by_sha256_us')} us`, "
+            f"`version_by_doc_ver` = `{sq_lookups.get('version_by_doc_ver_us')} us`, "
+            f"`composition_by_obj` = `{sq_lookups.get('composition_by_obj_us')} us`, "
+            f"`links_from` = `{sq_lookups.get('links_from_us')} us`, "
+            f"`backlinks_to` = `{sq_lookups.get('backlinks_to_us')} us`, "
+            f"`ident_ref_lookup` = `{sq_lookups.get('ident_ref_lookup_us')} us`.",
+        ])
+    if lmd_ver:
+        lines.append(
+            f"**Exhaustive `read_address` LMD Section Verification (`cleo-full`)**: `{lmd_ver.get('sections_checked', 0):,}` sections across `{lmd_ver.get('documents_checked', 0):,}` UTF-8 documents verified byte-for-byte and SHA-256 identical to `lmd::scan(text).sections` (`all_exact_match={lmd_ver.get('all_exact_match')}`, `{lmd_ver.get('elapsed_ms')} ms`)."
         )
 
     lines.extend([
@@ -281,23 +304,17 @@ def main():
 
     lines.extend([
         "",
-        "### 3. Public Corpus Harness Results (Pack Alone + Real Index Totals)",
+        "### 3. Public Corpus Harness Results (Pack Alone, 16 MiB Archive Builds)",
         "",
-        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack + Default SQLite (Ratio) | Pack + Embedded `index_web/1` (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "Combined Pack + Index ratios are reported only in Section 1 and Section 4, where every index is built for that exact same pack.",
+        "",
+        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ])
     for r in harness_results:
-        if r["corpus_label"] == "cleo-full":
-            comb_sq = r["store_bytes"] + def_sqlite_b
-            comb_sq_str = f"{comb_sq:,} ({fmt_ratio(r['raw_bytes'], comb_sq)})"
-            comb_ip = r["store_bytes"] + def_in_pack_b
-            comb_ip_str = f"{comb_ip:,} ({fmt_ratio(r['raw_bytes'], comb_ip)})"
-        else:
-            comb_sq_str = "— (see cleo-full)"
-            comb_ip_str = "— (see cleo-full)"
         lines.append(
             f"| {r['corpus_label']} | {r['codec_label']} | {r['objects']:,} | {r['raw_bytes']:,} | "
-            f"{r['store_bytes']:,} (**{r['ratio']}x**) | {comb_sq_str} | {comb_ip_str} | {r['pack_seconds']} | {r['unpack_seconds']} | "
+            f"{r['store_bytes']:,} (**{r['ratio']}x**) | {r['pack_seconds']} | {r['unpack_seconds']} | "
             f"{r['warm_get_ms_avg']} | {r['cold_get_ms_p50']} | {r.get('search_ms_p50', '-')} | {r['lossless']} |"
         )
 
@@ -361,13 +378,13 @@ def main():
         f"| 3. What changed since version (`outline` + ALL changed chunks) | {j['changed_since_version']['atlas_tokens']:,} | {j['changed_since_version']['whole_two_versions_tokens']:,} | **{j['changed_since_version']['whole_two_versions_tokens'] / max(1, j['changed_since_version']['atlas_tokens']):.1f}x** reduction | `{j['changed_since_version']['outline_stop_reason']}` ({j['changed_since_version']['changed_chunks_read']}/{j['changed_since_version']['changed_chunks']} changed of {j['changed_since_version']['total_chunks']} chunks; independent diff verified={j['changed_since_version']['independent_diff_verified']}, {j['changed_since_version']['independent_new_lines_covered']}/{j['changed_since_version']['independent_new_lines_total']} new lines covered) |",
     ])
 
-    # Report SQLite + Postgres query parity on both fixture AND real cleo-full benchmark corpus!
-    lines.extend(["", "**SQLite + Postgres SQL Query Parity (`INDEX_SCHEMA.md` Q1–Q5)**:"])
+    # Report SQLite + Postgres query parity & timings on real cleo-full benchmark corpus!
+    lines.extend(["", "**SQLite + Postgres SQL Query Parity & Timings (`INDEX_SCHEMA.md` Q1–Q5)**:"])
     for label in ["default", "full"]:
         db_info = sql_verify.get("imported_databases", {}).get(label)
         if db_info and db_info.get("queries_verified"):
             qs = ", ".join(
-                f"{q['query']}={q['sqlite_rows']} rows (pg={q['postgres_checked']}, identical={q['identical']})"
+                f"{q['query']}={q['sqlite_rows']} rows (sq={q.get('sqlite_ms', '-')}ms, pg={q.get('postgres_ms', '-')}ms, identical={q['identical']})"
                 for q in db_info["queries_verified"]
             )
             lines.append(f"- `cleo-full` ({label}): {qs}")
