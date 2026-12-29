@@ -385,7 +385,10 @@ pub struct Limits {
     pub max_unwrap_expanded: usize,
     /// Maximum distinct blocks a single read operation may decompress (default: 64).
     pub max_blocks_per_read: usize,
-    /// Total block decompression and chunk bytes per operation, including cached chunks (1 GiB).
+    /// Decoded block, chunk and object-page bytes per operation, including cached chunks.
+    ///
+    /// Unlimited by default, so a pack of any size can be verified and unpacked. Set it when
+    /// reading untrusted packs. The WASM binding uses 1 GiB.
     pub max_decode_bytes: usize,
     /// Cumulative working-memory allocation budget charged across open/decode (default: 256 MiB).
     ///
@@ -413,7 +416,7 @@ impl Default for Limits {
             max_unwrap_depth: 4,
             max_unwrap_expanded: 32 * 1024 * 1024,
             max_blocks_per_read: 64,
-            max_decode_bytes: 1 << 30,
+            max_decode_bytes: usize::MAX,
             max_total_alloc: 256 * 1024 * 1024,
             max_slices_per_object: 4_096,
             max_cache_bytes: 64 * 1024 * 1024,

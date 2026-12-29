@@ -474,7 +474,7 @@ impl PackReader {
             .get(sha256)
             .ok_or(PackError::ObjectNotFound(*sha256))?;
         let lim = self.limits;
-        self.load_object_row(idx, &lim)
+        self.load_object_row(idx, &lim, &mut AllocBudget::new(lim.max_decode_bytes))
     }
 
     /// Return all object SHA-256 digests in deterministic ordinal order.
@@ -553,6 +553,7 @@ impl PackReader {
         &mut self,
         idx: usize,
         limits: &Limits,
+        budget: &mut AllocBudget,
     ) -> Result<ObjectRow, PackError> {
         match &self.objects {
             ObjectTableBackend::InMemory(objs) => objs
@@ -562,7 +563,7 @@ impl PackReader {
             ObjectTableBackend::Paged(_) => {
                 let page_id = idx / OBJECT_PAGE_SIZE;
                 let local = idx % OBJECT_PAGE_SIZE;
-                let page = self.get_object_page(page_id, limits)?;
+                let page = self.get_object_page(page_id, limits, budget)?;
                 page.get(local)
                     .cloned()
                     .ok_or(PackError::OutOfRangeOrdinal("object_id"))
@@ -574,6 +575,7 @@ impl PackReader {
         &mut self,
         page_id: usize,
         limits: &Limits,
+        budget: &mut AllocBudget,
     ) -> Result<Arc<[ObjectRow]>, PackError> {
         if let Some((rows, _)) = self.object_page_cache.get(&page_id) {
             return Ok(Arc::clone(rows));
@@ -584,6 +586,8 @@ impl PackReader {
                 return Err(PackError::OutOfRangeOrdinal("object page"));
             }
         };
+        // A page too large to cache is decoded again for every object in it.
+        budget.charge(est_bytes, "max_decode_bytes")?;
         let arc: Arc<[ObjectRow]> = Arc::from(rows_vec);
         if est_bytes <= limits.max_cache_bytes {
             self.evict_caches_for(est_bytes, limits.max_cache_bytes);
@@ -733,7 +737,7 @@ impl PackReader {
                 if self.obj_to_ref.contains_key(&(oi as u32)) {
                     continue;
                 }
-                let obj = self.load_object_row(oi, &lim)?;
+                let obj = self.load_object_row(oi, &lim, &mut budget)?;
                 if obj.stages.iter().any(|s| s == STAGE_DERIVE_1) {
                     continue;
                 }
@@ -858,7 +862,8 @@ impl PackReader {
             out.push(ri);
         }
         let lim = self.limits;
-        let obj = self.load_object_row(obj_idx, &lim)?;
+        let obj =
+            self.load_object_row(obj_idx, &lim, &mut AllocBudget::new(lim.max_decode_bytes))?;
         for sl in &obj.slice_chunks {
             for cr in sl {
                 if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr {

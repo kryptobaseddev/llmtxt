@@ -71,7 +71,9 @@ export interface PackApi {
    * share 64 MiB. These budgets exclude the input copy and JavaScript results.
    * Each read, search or verify allows 1 GiB of combined block decompression
    * and decoded chunk bytes across all objects. Repeated decompressions and
-   * each use of a cached chunk count toward that limit.
+   * each use of a cached chunk count toward that limit, as do object tables.
+   * A larger native pack still opens, and single versions can be read, but
+   * verify() and broad searches of it throw. Use the native library for those.
    */
   open(data: Uint8Array): Pack;
 }

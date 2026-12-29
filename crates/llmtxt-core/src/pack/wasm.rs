@@ -10,6 +10,8 @@ const MAX_VERSIONS: usize = 16_384;
 const MAX_BUILD_BYTES: usize = 16 << 20;
 const MAX_PACK_BYTES: usize = 128 << 20;
 const MAX_QUERY_BYTES: usize = 64 << 10;
+// The call blocks JavaScript, so bound the work a small hostile pack can cause.
+const MAX_DECODE_BYTES: usize = 1 << 30;
 
 // A &[u8] argument would copy the entire view into WASM before checking its size.
 fn bytes(value: &JsValue, limit: usize) -> Result<Vec<u8>, JsError> {
@@ -91,7 +93,8 @@ impl PackArchive {
     /// Validate the pack directory before exposing any entries. Blocks stay lazy.
     #[wasm_bindgen(constructor)]
     pub fn new(data: &JsValue) -> Result<PackArchive, JsError> {
-        let reader = PackReader::from_flat_owned(bytes(data, MAX_PACK_BYTES)?)?;
+        let mut reader = PackReader::from_flat_owned(bytes(data, MAX_PACK_BYTES)?)?;
+        reader.limits.max_decode_bytes = MAX_DECODE_BYTES;
         if let BlockBackend::Flat { metas, .. } = &reader.blocks {
             for block in metas {
                 reader.codecs.get(&block.method)?;

@@ -106,7 +106,7 @@ impl PackReader {
         limits: &Limits,
         budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, PackError> {
-        let obj = self.load_object_row(idx, limits)?;
+        let obj = self.load_object_row(idx, limits, budget)?;
 
         self.stages.validate(&obj.stages)?;
 
@@ -234,7 +234,7 @@ impl PackReader {
         limits: &Limits,
         budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, PackError> {
-        let obj = self.load_object_row(idx, limits)?;
+        let obj = self.load_object_row(idx, limits, budget)?;
 
         if (obj.raw_len as usize) > limits.max_object_len {
             return Err(PackError::AllocationLimitExceeded("object raw_len"));
@@ -365,7 +365,7 @@ impl PackReader {
                 if self.obj_to_ref.contains_key(&(oi as u32)) {
                     continue;
                 }
-                let obj = self.load_object_row(oi, &lim)?;
+                let obj = self.load_object_row(oi, &lim, &mut budget)?;
                 let primary_block = obj.block as usize;
                 let bytes = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
                 sidx.add_doc(primary_block, &bytes, &mut q_scratch);
@@ -404,7 +404,7 @@ impl PackReader {
         let mut budget = AllocBudget::new(lim.max_decode_bytes);
 
         for oi in 0..n_objs {
-            let obj = self.load_object_row(oi, &lim)?;
+            let obj = self.load_object_row(oi, &lim, &mut budget)?;
             let bytes = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
             let mask = if !self.obj_to_ref.contains_key(&obj.id) && obj.block < 64 {
                 1u64 << obj.block

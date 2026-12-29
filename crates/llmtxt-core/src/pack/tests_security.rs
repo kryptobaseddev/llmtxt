@@ -2070,3 +2070,29 @@ fn decode_budget_spans_the_whole_batch_even_on_cache_hits() {
     ));
     assert_eq!(reader.get(&a, None).unwrap(), [1; 32]);
 }
+
+#[test]
+fn object_pages_too_large_to_cache_spend_the_decode_budget() {
+    let mut builder = PackBuilder::new(PackOptions::live());
+    for i in 0..50u8 {
+        builder.add_object(vec![i; 8]);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    assert_eq!(reader.limits.max_decode_bytes, usize::MAX);
+    reader.limits.max_cache_bytes = 1;
+    let mut count = 0;
+    reader
+        .for_each_object(None, |_, _| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 50);
+    // Without the page, 50 decodes of one 400-byte block and its chunks fit.
+    reader.limits.max_decode_bytes = 50 * 1024;
+    assert!(matches!(
+        reader.for_each_object(None, |_, _| Ok(())),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+}
