@@ -174,7 +174,7 @@ fn typed_read_outcomes_limits_and_byte_range() {
     let mut builder = PackBuilder::new(opts);
 
     let mut big_doc = String::new();
-    for i in 0..80 {
+    for i in 0..80u32 {
         big_doc.push_str(&format!(
             "## Section {i:03}\n\nParagraph {i:03} with unique synthetic payload token_{i:03}_{:08x} for byte-range verification.\n\n",
             i.wrapping_mul(2654435761u32)
@@ -372,7 +372,7 @@ fn history_1000_edits_chain_measurement_and_pure_repack() {
     }
 
     // Measure packs at 1 save, 100 saves, and 1,000 saves (pure standalone zstd/1!)
-    let mut measure_at = |count: usize| -> (usize, usize, usize, PackTables, Vec<u8>, [u8; 32]) {
+    let measure_at = |count: usize| -> (usize, usize, usize, PackTables, Vec<u8>, [u8; 32]) {
         let mut opts = PackOptions::live();
         opts.pack_search = SearchIndexConfig::disabled(); // isolate pure history + manifest cost
         let mut b = PackBuilder::new(opts);
@@ -450,9 +450,9 @@ fn history_1000_edits_chain_measurement_and_pure_repack() {
         assert_eq!(reader.blocks_decoded(), 0);
         for &idx in &[0usize, 1, 49, 249, 499, 749, 998, 999] {
             let (ref ver, _, ref expected_body) = versions[idx];
-            let m = reader.find_version(ver).expect("manifest entry");
+            let sha = reader.find_version(ver).expect("manifest entry").sha256;
             assert_eq!(
-                reader.read(&m.sha256, None, &Limits::default()),
+                reader.read(&sha, None, &Limits::default()),
                 ReadOutcome::Found(expected_body.clone())
             );
         }
@@ -516,9 +516,9 @@ fn history_1000_edits_chain_measurement_and_pure_repack() {
         );
         // Verify every single one of the 125 versions restores bit-for-bit!
         for (ver, _, expected_body) in versions.iter().take(125) {
-            let m = reader.find_version(ver).expect("repacked version");
+            let sha = reader.find_version(ver).expect("repacked version").sha256;
             assert_eq!(
-                reader.read(&m.sha256, None, &Limits::default()),
+                reader.read(&sha, None, &Limits::default()),
                 ReadOutcome::Found(expected_body.clone())
             );
         }
