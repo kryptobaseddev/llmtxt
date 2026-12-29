@@ -153,7 +153,8 @@ fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     let exported = LoroDoc::decode_import_blob_meta(&snapshot, true)
         .map_err(|e| e.to_string())?
         .partial_end_vv;
-    if (!updates.is_empty() && exported.is_empty()) || !exported.includes_vv(&required) {
+    // A valid empty-document snapshot has bytes but requires zero operations.
+    if !exported.includes_vv(&required) {
         return Err("Incomplete Loro merge: missing base or pending updates".into());
     }
     Ok(snapshot)
@@ -453,6 +454,17 @@ mod tests {
         let result = crdt_apply_update(&[], &[]).unwrap();
         let sv = crdt_state_vector(&result);
         assert!(!sv.is_empty());
+    }
+
+    #[test]
+    fn empty_snapshot_roundtrips_without_erasing_existing_edits() {
+        let empty = crdt_encode_state_as_update(&[]);
+        let applied = crdt_apply_update(&[], &empty).unwrap();
+        assert_eq!(crdt_get_text(&applied).as_deref(), Some(""));
+
+        let base = make_state_with_text("existing");
+        let merged = crdt_merge_updates(&[&base, &empty]).unwrap();
+        assert_eq!(crdt_get_text(&merged).as_deref(), Some("existing"));
     }
 
     // ── Byte-identity / convergence tests ────────────────────────────────────

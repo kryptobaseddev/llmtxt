@@ -727,7 +727,7 @@ function runContractSuite(label: string, factory: BackendFactory) {
         // The VersionVector must be usable as a diff_update input
         const snapshotBlob = Buffer.from(state.snapshotBase64, 'base64');
         const selfDiff = crdt_diff_update(snapshotBlob, svBytes);
-        // Applying self-diff must not change content
+        assert.ok(selfDiff.length > 0, 'a valid self-diff encodes a Loro update even with no new edits');
         const afterSelfDiff = crdt_apply_update(snapshotBlob, selfDiff);
         assert.equal(
           crdt_get_text(afterSelfDiff as Buffer),

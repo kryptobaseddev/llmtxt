@@ -59,7 +59,6 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
 	if (!bytes.length) throw new Error("Empty Loro merge result");
 	const actual = decodeImportBlobMeta(bytes, true).partialEndVersionVector;
-	if (actual.toJSON().size === 0) throw new Error("Empty Loro merge result");
 	for (const input of inputs) {
 		const required = decodeImportBlobMeta(input, true).partialEndVersionVector;
 		if ((actual.compare(required) ?? -1) < 0) {
