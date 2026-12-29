@@ -40,6 +40,7 @@ fn repeated_block_ids_get_suffixes_and_diagnostics() {
     assert!(result.html.contains("href=\"#lmd-b-name\""));
     assert_eq!(result.diagnostics.len(), 2);
     for (d, line) in result.diagnostics.iter().zip([3, 5]) {
+        assert_eq!(d.code, DiagnosticCode::DuplicateBlockId);
         assert_eq!(d.line, line);
         assert_eq!(&source[d.span.clone()], "^name");
     }
@@ -78,6 +79,14 @@ fn missing_resolutions_have_a_shared_limit() {
     );
     assert_eq!(resolver.0.get(), 1024);
     assert_eq!(result.diagnostics.len(), 1024 + 1 + 1);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ResolutionLimit)
+            .count(),
+        1
+    );
     assert!(result.html.contains(">#tag399</a>"));
     assert!(result.html.contains("data-target=\"doc0\">cached</a>"));
     assert!(result.html.contains("data-ref=\"beyond\""));

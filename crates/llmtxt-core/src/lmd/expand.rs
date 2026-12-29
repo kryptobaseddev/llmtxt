@@ -77,6 +77,7 @@ pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> 
 
 // Also bound attempts that return no bytes, fail, or produce a tiny view.
 const MAX_EMBEDS: usize = 256;
+const MAX_RESOLUTIONS: usize = 1024;
 
 pub(super) struct Expansion<'a> {
     resolver: &'a dyn Resolver,
@@ -88,6 +89,7 @@ pub(super) struct Expansion<'a> {
     pub(super) active: Vec<Arc<str>>,
     cache: Option<HashMap<String, Rc<Resolution>>>,
     cache_remaining: usize,
+    pub(super) resolution_limit_reported: bool,
 }
 
 pub(super) struct Embed {
@@ -114,6 +116,7 @@ impl<'a> Expansion<'a> {
             active: Vec::new(),
             cache: cache.then(HashMap::new),
             cache_remaining: options.max_bytes,
+            resolution_limit_reported: false,
         }
     }
 
@@ -160,6 +163,10 @@ impl<'a> Expansion<'a> {
         };
         if let Some(found) = cache.get(r.address) {
             return Ok(Rc::clone(found));
+        }
+        // Count distinct misses too. Already cached revisions remain usable.
+        if cache.len() >= MAX_RESOLUTIONS {
+            return Err(DiagnosticCode::ResolutionLimit);
         }
         if self.cache_remaining == 0 {
             return Err(DiagnosticCode::ByteLimit);

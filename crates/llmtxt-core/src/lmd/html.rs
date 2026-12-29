@@ -104,7 +104,6 @@ fn document(
         source,
         &original,
         state,
-        prefix,
         allow_embeds,
         options,
         &mut result.diagnostics,
@@ -166,6 +165,18 @@ fn issue(code: DiagnosticCode, span: Span, line: usize) -> Diagnostic {
     }
 }
 
+// Check before template encoding. Hosts may decode path separators before
+// interpreting dot segments, including separators supplied as escapes.
+fn dot_segment(address: &str) -> bool {
+    address
+        .to_ascii_lowercase()
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .replace("%2e", ".")
+        .split(['/', '\\', '#'])
+        .any(|part| matches!(part, "." | ".."))
+}
+
 fn reference_html(
     r: &Reference<'_>,
     state: Option<&mut Expansion<'_>>,
@@ -212,7 +223,10 @@ fn reference_html(
         };
         if let Some(code) = failure {
             missing = code == DiagnosticCode::Missing;
-            diagnostics.push(issue(code, r.span.clone(), r.line));
+            if code != DiagnosticCode::ResolutionLimit || !state.resolution_limit_reported {
+                diagnostics.push(issue(code, r.span.clone(), r.line));
+                state.resolution_limit_reported |= code == DiagnosticCode::ResolutionLimit;
+            }
         }
     }
     let mut address = r.address.to_owned();
@@ -233,7 +247,7 @@ fn reference_html(
         if let Some(template) = options.embed_url_template {
             let encoded: String = form_urlencoded::byte_serialize(address.as_bytes()).collect();
             let url = template.replace("{ref}", &encoded.replace('+', "%20"));
-            if !matches!(r.address, "." | "..")
+            if !dot_segment(&address)
                 && let Some(url) = safe_url(&url, options.base_url)
             {
                 attr(&mut out, "hx-get", &url);
@@ -319,7 +333,6 @@ fn slots(
     source: &str,
     doc: &LmdDoc<'_>,
     mut state: Option<&mut Expansion<'_>>,
-    prefix: &str,
     allow_embeds: bool,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -353,13 +366,6 @@ fn slots(
             });
         }
     }
-    for id in &doc.block_ids {
-        slots.push(Slot {
-            span: id.span.clone(),
-            html: format!("<span id=\"{prefix}b-{}\"></span>", escaped(id.id)),
-            placement: Placement::Inline,
-        });
-    }
     for r in &doc.references {
         slots.push(Slot {
             span: r.span.clone(),
@@ -371,8 +377,37 @@ fn slots(
             },
         });
     }
-    slots.sort_by_key(|slot| slot.span.start);
     slots
+}
+
+fn block_anchors(
+    doc: &LmdDoc<'_>,
+    prefix: &str,
+    slots: &mut Vec<Slot>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    let mut counts = HashMap::new();
+    let mut anchors = Vec::with_capacity(doc.block_ids.len());
+    for id in &doc.block_ids {
+        let mut anchor = format!("{prefix}b-{}", escaped(id.id));
+        let count = counts.entry(id.id).or_insert(0usize);
+        *count += 1;
+        if *count > 1 {
+            anchor.push_str(&format!("~{count}"));
+            diagnostics.push(issue(
+                DiagnosticCode::DuplicateBlockId,
+                id.span.clone(),
+                id.line,
+            ));
+        }
+        slots.push(Slot {
+            span: id.span.clone(),
+            html: format!("<span id=\"{anchor}\"></span>"),
+            placement: Placement::Inline,
+        });
+        anchors.push(anchor);
+    }
+    anchors
 }
 
 // Mask extension syntax without moving a single byte offset. This makes a
@@ -381,11 +416,13 @@ fn render_events(
     source: &str,
     body: usize,
     doc: &LmdDoc<'_>,
-    slots: Vec<Slot>,
+    mut slots: Vec<Slot>,
     options: &RenderOptions<'_>,
     prefix: &str,
     result: &mut Rendered,
 ) {
+    let anchors = block_anchors(doc, prefix, &mut slots, &mut result.diagnostics);
+    slots.sort_by_key(|slot| slot.span.start);
     let mut masked = source.as_bytes().to_vec();
     for slot in &slots {
         let bytes = &mut masked[slot.span.clone()];
@@ -415,6 +452,7 @@ fn render_events(
     let mut blocks = blocks.into_iter().peekable();
     let mut inline = inline.into_iter().peekable();
     let mut headings = HashMap::new();
+    let mut footnotes = HashMap::new();
     let mut attached_marker = None;
     let mut links = Vec::new();
     let mut events = Vec::new();
@@ -470,8 +508,9 @@ fn render_events(
                 if let Some(id) = doc.block_ids.get(index)
                     && id.block.start == span.start
                     && id.span.end <= span.end
+                    && let Some(anchor) = anchors.get(index)
                 {
-                    event = Event::Html(format!("<p id=\"{prefix}b-{}\">", escaped(id.id)).into());
+                    event = Event::Html(format!("<p id=\"{anchor}\">").into());
                     attached_marker = Some(id.span.start);
                 }
             }
@@ -483,7 +522,14 @@ fn render_events(
                     .filter(|h| h.span.start == span.start)
                 {
                     let level = *level as u8;
-                    let anchor = if level == 2 {
+                    // Only the literal section opener owns its section ID.
+                    let anchor = if level == 2
+                        && h.section_id.as_ref() != "s0"
+                        && doc
+                            .sections
+                            .binary_search_by_key(&span.start, |s| s.span.start)
+                            .is_ok()
+                    {
                         h.section_id.to_string()
                     } else {
                         let base = format!("h{level}-{}", slug(h.title));
@@ -506,7 +552,19 @@ fn render_events(
                     *id = Some(anchor.into());
                 }
             }
-            Event::Start(Tag::FootnoteDefinition(id)) | Event::FootnoteReference(id) => {
+            Event::Start(Tag::FootnoteDefinition(id)) => {
+                let count = footnotes.entry(id.to_string()).or_insert(0usize);
+                *count += 1;
+                // Labels can contain "~2". Keep repeated definitions in a
+                // separate namespace so references always reach the first.
+                *id = if *count == 1 {
+                    format!("{prefix}fn-{id}")
+                } else {
+                    format!("{prefix}fn{count}-{id}")
+                }
+                .into();
+            }
+            Event::FootnoteReference(id) => {
                 *id = format!("{prefix}fn-{id}").into();
             }
             Event::Start(Tag::Table(alignments)) => alignments.clear(),
