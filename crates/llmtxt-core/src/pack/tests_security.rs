@@ -672,7 +672,7 @@ fn large_flat_pack_over_256_mib_reads_every_object_under_default_limits() {
         // Fill with deterministic distinct pattern (first 16 bytes + stride stamps)
         buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         buf[OBJ_SIZE - 8..OBJ_SIZE].copy_from_slice(&((i as u64) ^ 0xA5A5_5A5A).to_le_bytes());
-        for off in (0..OBJ_SIZE).step_by(4096) {
+        for off in (4096..OBJ_SIZE).step_by(4096) {
             buf[off] = ((i.wrapping_mul(31) ^ (off >> 12)) & 0xFF) as u8;
         }
         expected_shas.push(builder.add_object(buf));
