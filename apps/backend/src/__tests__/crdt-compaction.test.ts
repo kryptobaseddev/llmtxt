@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { after, before, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
@@ -109,6 +110,27 @@ async function read(sectionId: string) {
   const rows = await db.select().from(updates).where(eq(updates.sectionId, sectionId));
   return { text: crdt_get_text(state.crdtState), clock: state.clock, pending: rows.length };
 }
+
+it('quarantines a reused peer counter instead of pruning a different edit', async () => {
+  const { Loro } = createRequire(import.meta.resolve('llmtxt/crdt-primitives'))('loro-crdt');
+  const edit = (value: string) => {
+    const doc = new Loro();
+    doc.import(base);
+    doc.setPeerId(42n);
+    const from = doc.version();
+    doc.getText('content').insert(0, value);
+    return Buffer.from(doc.export({ mode: 'update', from }));
+  };
+  const left = edit('L');
+  const right = edit('R');
+  await seed('collision', [left, right]);
+  assert.equal(await compactSection('doc', 'collision'), 1);
+  assert.equal((await read('collision')).text, 'Loriginal');
+  const [row] = await db.select().from(updates).where(eq(updates.sectionId, 'collision'));
+  assert.equal(row.pendingHash, 'quarantined');
+  assert.ok(right.equals(row.updateBlob));
+  await assert.rejects(persistCrdtUpdate('doc', 'collision', right, 'owner'), /conflicting peer history/);
+});
 
 it('compacts concurrent deltas against their base before pruning the log', async () => {
   await seed('ok', [a, b]);

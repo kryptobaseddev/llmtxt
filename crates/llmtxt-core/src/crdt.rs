@@ -23,7 +23,7 @@
 //! All items are `#[cfg(feature = "crdt")]` — zero cost when disabled.
 
 #[cfg(feature = "crdt")]
-use loro::{ExportMode, LoroDoc, VersionVector};
+use loro::{ExportMode, IdSpan, LoroDoc, VersionVector};
 
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
@@ -138,13 +138,67 @@ pub fn crdt_merge_updates(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     merge_into(doc, updates)
 }
 
+// Loro silently skips already-known IDs, even if their payloads differ.
+// Decode overlapping history independently, supplying only the dependencies
+// that precede the submitted spans. Compare operations, not rendered text.
+#[cfg(feature = "crdt")]
+fn verify_history(doc: &LoroDoc, update: &[u8]) -> Result<(), String> {
+    const CONFLICT: &str = "Invalid Loro update: conflicting peer history";
+    let independent = LoroDoc::new();
+    let status = independent.import(update).map_err(|_| CONFLICT)?;
+    let mut spans = status.success;
+    if let Some(pending) = status.pending {
+        for (&peer, &(start, end)) in pending.iter() {
+            spans.extends_to_include_id_span(IdSpan::new(peer, start, end));
+        }
+        let mut prefix = doc.oplog_vv();
+        for (&peer, &(start, _)) in spans.iter() {
+            prefix.insert(peer, start);
+        }
+        // Never supply a competing operation to the independent decoder.
+        let deps = doc
+            .export(ExportMode::updates_till(&prefix))
+            .map_err(|e| e.to_string())?;
+        independent.import(&deps).map_err(|_| CONFLICT)?;
+    }
+    let actual = independent.oplog_vv();
+    for (&peer, &(start, end)) in spans.iter() {
+        if start < 0 || start >= end || actual.get(&peer).copied().unwrap_or(0) < end {
+            return Err(CONFLICT.into());
+        }
+        let history = |source: &LoroDoc| {
+            let mut changes = source.export_json_in_id_span(IdSpan::new(peer, start, end));
+            for change in &mut changes {
+                change.deps.sort_unstable_by_key(|id| (id.peer, id.counter));
+            }
+            serde_json::to_value(changes).map_err(|e| e.to_string())
+        };
+        if history(doc)? != history(&independent)? {
+            return Err(CONFLICT.into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "crdt")]
 fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut required = doc.oplog_vv();
+    let mut verify = Vec::new();
     for &update in updates {
+        let meta = LoroDoc::decode_import_blob_meta(update, true)
+            .map_err(|e| format!("Invalid Loro update: {e}"))?;
+        let same_peer = meta
+            .partial_end_vv
+            .iter()
+            .any(|(peer, _)| required.get(peer).is_some());
         let status = doc
             .import(update)
             .map_err(|e| format!("Invalid Loro update: {e}"))?;
+        // An earlier pending frame can also be shadowed by a later import.
+        if same_peer || status.pending.is_some() {
+            verify.push(update);
+        }
+        required.merge(&meta.partial_end_vv);
         // Later frames can satisfy earlier dependencies. Check all ranges at the end.
         for range in std::iter::once(status.success).chain(status.pending) {
             required.extend_to_include_vv(range.iter().map(|(peer, (_, end))| (peer, end)));
@@ -161,6 +215,9 @@ fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     // A valid empty-document snapshot has bytes but requires zero operations.
     if !exported.includes_vv(&required) {
         return Err("Incomplete Loro merge: missing base or pending updates".into());
+    }
+    for update in verify {
+        verify_history(&doc, update)?;
     }
     Ok(snapshot)
 }
@@ -388,6 +445,26 @@ mod tests {
             text, "server content",
             "client should converge to server state"
         );
+    }
+
+    #[test]
+    fn reused_peer_id_must_match_the_original_operations() {
+        let base = make_state_with_text("base");
+        let edit = |value: &str| {
+            let doc = load_doc(&base).unwrap();
+            doc.set_peer_id(42).unwrap();
+            let from = doc.oplog_vv();
+            doc.get_text("content").insert(4, value).unwrap();
+            doc.export(ExportMode::updates(&from)).unwrap()
+        };
+        let a = edit("A");
+        let b = edit("B");
+        let state = crdt_apply_update(&base, &a).unwrap();
+        assert!(crdt_apply_update(&state, &a).is_ok());
+        assert!(crdt_apply_update(&state, &b).is_err());
+        assert!(crdt_merge_updates(&[&a, &b, &base]).is_err());
+        let other = crdt_apply_update(&base, &b).unwrap();
+        assert!(crdt_merge_updates(&[&state, &other]).is_err());
     }
 
     #[test]

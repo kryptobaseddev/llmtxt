@@ -147,6 +147,24 @@ describe("crdt_apply_update", () => {
 // ── 4. crdt_merge_updates ───────────────────────────────────────────────────
 
 describe("crdt_merge_updates", () => {
+	it("rejects different content at the same peer and counter", () => {
+		const base = crdt_make_state("base");
+		const edit = (text: string) => {
+			const fork = new Loro();
+			fork.import(base);
+			fork.setPeerId(42n);
+			const from = fork.version();
+			fork.getText("content").insert(4, text);
+			return Buffer.from(fork.export({ mode: "update", from }));
+		};
+		const a = edit("A");
+		const b = edit("B");
+		const state = crdt_apply_update(base, a);
+		assert.equal(crdt_get_text(crdt_apply_update(state, a)), "baseA");
+		assert.throws(() => crdt_apply_update(state, b), /conflicting peer history/);
+		assert.throws(() => crdt_merge_updates([a, b], base), /conflicting peer history/);
+	});
+
 	it("preserves both concurrent edits to a shared 32 KiB base (issue #17)", () => {
 		const content = "x".repeat(32 * 1024);
 		const base = crdt_make_state(content);
