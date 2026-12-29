@@ -30,7 +30,8 @@ use wasm_bindgen::prelude::*;
 
 mod text;
 pub use text::{
-    CrdtIndexUnit, CrdtTextOp, crdt_convert_text_index, crdt_diff_text, crdt_make_text_update,
+    CrdtDiffTooLarge, CrdtIndexUnit, CrdtTextOp, crdt_convert_text_index, crdt_diff_text,
+    crdt_make_text_update,
 };
 
 // ── Helper: create and optionally import a LoroDoc ──────────────────────────

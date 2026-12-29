@@ -197,8 +197,15 @@ Deletes cover `[index, index + length)`. Both endpoints must fall on extended
 grapheme boundaries. For browser selections, convert both endpoints with
 `crdt_convert_text_index(text, offset, "utf16", "scalar")` before subtracting.
 
-When the editor supplies only before and after text, use
-`crdt_make_text_update(base, crdt_diff_text(crdt_get_text(base), after))`.
+Concurrent inserts into an empty section keep both texts in deterministic
+CRDT order. There is no separator. Share an initialized snapshot when both
+editors should start with the same seed text.
+
+When the editor supplies only before and after text, call
+`crdt_diff_text(crdt_get_text(base), after)`. If either input exceeds 4096
+UTF-8 bytes, it returns `"too_large"` before running Myers. Retain the edit
+and supply positional editor operations directly. Otherwise, pass the
+returned array to `crdt_make_text_update(base, ops)`.
 The shortest script counts whole graphemes and preserves unchanged runs.
 Apply the resulting update to the same base or a descendant. Missing history
 raises an error, so retain the update until its dependencies are available.

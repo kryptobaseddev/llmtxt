@@ -60,9 +60,19 @@ pub fn crdt_convert_text_index(
     Ok(target)
 }
 
+/// The synchronous diff budget was exceeded. Submit editor operations directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrdtDiffTooLarge;
+
 /// Return a shortest insert/delete script in whole graphemes. Offsets and lengths
 /// count Unicode scalars in `before`. Equal runs keep their original CRDT history.
-pub fn crdt_diff_text(before: &str, after: &str) -> Vec<CrdtTextOp> {
+///
+/// # Errors
+/// Reject either input above 4096 UTF-8 bytes before segmenting or running Myers.
+pub fn crdt_diff_text(before: &str, after: &str) -> Result<Vec<CrdtTextOp>, CrdtDiffTooLarge> {
+    if before.len().max(after.len()) > 4096 {
+        return Err(CrdtDiffTooLarge);
+    }
     let old: Vec<_> = before.graphemes(true).collect();
     let new: Vec<_> = after.graphemes(true).collect();
     let mut ops = Vec::new();
@@ -86,7 +96,7 @@ pub fn crdt_diff_text(before: &str, after: &str) -> Vec<CrdtTextOp> {
         }
         index += length;
     }
-    ops
+    Ok(ops)
 }
 
 /// Export only the edits to the base snapshot's `content` text. At the same
@@ -152,7 +162,10 @@ mod wasm {
 
     #[wasm_bindgen(js_name = crdt_diff_text)]
     pub fn diff_text(before: &str, after: &str) -> Result<String, String> {
-        serde_json::to_string(&crdt_diff_text(before, after)).map_err(|e| e.to_string())
+        match crdt_diff_text(before, after) {
+            Ok(ops) => serde_json::to_string(&ops).map_err(|e| e.to_string()),
+            Err(CrdtDiffTooLarge) => Ok(r#""too_large""#.into()),
+        }
     }
 
     fn unit(name: &str) -> Result<CrdtIndexUnit, String> {
@@ -206,9 +219,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_section_keeps_both_initial_inserts_in_peer_order() {
+        let state = base("");
+        let a = crdt_make_text_update(&[], &[insert(0, "left")]).unwrap();
+        let b = crdt_make_text_update(&[], &[insert(0, "right")]).unwrap();
+        let merged = crdt_merge_updates(&[&a, &b]).unwrap();
+        let text = crdt_get_text(&merged).unwrap();
+        assert!(matches!(text.as_str(), "leftright" | "rightleft"));
+        assert_convergence(&state, &a, &b, &text);
+    }
+
+    #[test]
+    fn diff_budget_counts_bytes_before_segmentation() {
+        let exact = "😀".repeat(1024);
+        assert!(crdt_diff_text(&exact, &exact).unwrap().is_empty());
+        let over = exact + "a";
+        assert_eq!(crdt_diff_text(&over, ""), Err(CrdtDiffTooLarge));
+        assert_eq!(crdt_diff_text("", &over), Err(CrdtDiffTooLarge));
+    }
+
+    #[test]
     fn minimal_diff_preserves_the_middle_for_a_concurrent_editor() {
         let state = base("a middle b");
-        let ops = crdt_diff_text("a middle b", "XX middle Y");
+        let ops = crdt_diff_text("a middle b", "XX middle Y").unwrap();
         assert_eq!(
             ops,
             vec![
@@ -296,7 +329,7 @@ mod tests {
             )
             .is_err()
         );
-        let ops = crdt_diff_text(s, "a😀e\u{308}z");
+        let ops = crdt_diff_text(s, "a😀e\u{308}z").unwrap();
         assert_eq!(
             ops,
             vec![
@@ -359,7 +392,7 @@ mod tests {
             ("one\r\ntwo", "one\ntwo"),
         ] {
             let state = base(before);
-            let ops = crdt_diff_text(before, after);
+            let ops = crdt_diff_text(before, after).unwrap();
             if before == after {
                 assert!(ops.is_empty());
             }

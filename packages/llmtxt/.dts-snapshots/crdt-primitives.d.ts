@@ -161,9 +161,10 @@ export type CrdtTextOp = {
 export declare function crdt_convert_text_index(text: string, index: number, from: CrdtIndexUnit, to: CrdtIndexUnit): number;
 /**
  * Compute a shortest insert/delete script over whole graphemes.
+ * Returns "too_large" if either input exceeds 4096 UTF-8 bytes.
  * Use the exact text of the base snapshot as before, without normalization.
  */
-export declare function crdt_diff_text(before: string, after: string): CrdtTextOp[];
+export declare function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "too_large";
 /**
  * Export one section's edits as an incremental Loro update against the base snapshot.
  * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,

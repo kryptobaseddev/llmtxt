@@ -22,10 +22,29 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 }
 
 describe("positional section updates through WASM", () => {
+	it("keeps both peers' initial text in deterministic order", () => {
+		const base = Buffer.alloc(0);
+		const first = (text: string) => crdt_make_text_update(base, [{ op: "insert", index: 0, text }]);
+		const a = first("left");
+		const b = first("right");
+		const merged = crdt_get_text(crdt_merge_updates([a, b]));
+		assert.match(merged, /^(leftright|rightleft)$/);
+		converges(base, a, b, merged);
+	});
+
+	it("returns a typed refusal above the UTF-8 budget on either side", () => {
+		const exact = "😀".repeat(1024);
+		assert.deepEqual(crdt_diff_text(exact, exact), []);
+		assert.equal(crdt_diff_text(exact + "x", ""), "too_large");
+		assert.equal(crdt_diff_text("", exact + "x"), "too_large");
+		assert.equal(crdt_diff_text("", "x".repeat(4097)), "too_large");
+	});
+
 	it("preserves a concurrent edit in the middle of a minimal before/after diff", () => {
 		const before = "a middle b";
 		const base = crdt_make_state(before);
 		const ops = crdt_diff_text(before, "XX middle Y");
+		assert.ok(Array.isArray(ops));
 		assert.deepEqual(ops, [
 			{ op: "delete", index: 0, length: 1 },
 			{ op: "insert", index: 0, text: "XX" },
@@ -68,6 +87,7 @@ describe("positional section updates through WASM", () => {
 		assert.equal(crdt_convert_text_index(text, end, "scalar", "utf8"), 8);
 		assert.equal(crdt_convert_text_index(text, 8, "utf8", "utf16"), 5);
 		const ops = crdt_diff_text(text, "a😀e\u0308z");
+		assert.ok(Array.isArray(ops));
 		assert.deepEqual(ops, [
 			{ op: "delete", index: start, length: end - start },
 			{ op: "insert", index: start, text: "e\u0308" },

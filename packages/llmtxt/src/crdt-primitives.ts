@@ -309,9 +309,11 @@ export function crdt_convert_text_index(
 
 /**
  * Compute a shortest insert/delete script over whole graphemes.
+ * Returns "too_large" if either input exceeds 4096 UTF-8 bytes.
  * Use the exact text of the base snapshot as before, without normalization.
  */
-export function crdt_diff_text(before: string, after: string): CrdtTextOp[] {
+export function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "too_large" {
+	if (before.length > 4096 || after.length > 4096) return "too_large";
 	return JSON.parse(wasmModule.crdt_diff_text(validText(before), validText(after)));
 }
 
