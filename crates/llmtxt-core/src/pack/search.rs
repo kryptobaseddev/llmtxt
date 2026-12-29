@@ -447,4 +447,110 @@ impl VocabFreeHybridIndex {
             q_planes,
         })
     }
+
+    /// Export this index as SQL-portable [`crate::pack::SearchIndexRow`] rows (one per group).
+    pub fn to_rows(&self, scope: &str) -> Vec<crate::pack::manifest::SearchIndexRow> {
+        let tok_pb = (self.tok_buckets as usize) / 8;
+        let bg_pb = (self.bg_buckets as usize) / 8;
+        let q_pb = (self.q_buckets as usize) / 8;
+        let mut out = Vec::with_capacity(self.num_groups as usize);
+        for g in 0..self.num_groups as usize {
+            out.push(crate::pack::manifest::SearchIndexRow {
+                scope: scope.to_string(),
+                group_id: g as u32,
+                tok_buckets: self.tok_buckets,
+                bg_buckets: self.bg_buckets,
+                q_buckets: self.q_buckets,
+                q: self.q,
+                win: self.win,
+                tok_plane: self.tok_planes[g * tok_pb..(g + 1) * tok_pb].to_vec(),
+                bg_plane: self.bg_planes[g * bg_pb..(g + 1) * bg_pb].to_vec(),
+                q_plane: self.q_planes[g * q_pb..(g + 1) * q_pb].to_vec(),
+            });
+        }
+        out
+    }
+
+    /// Reconstruct a [`VocabFreeHybridIndex`] for `scope` from SQL [`crate::pack::SearchIndexRow`] rows.
+    pub fn from_rows(
+        rows: &[crate::pack::manifest::SearchIndexRow],
+        scope: &str,
+        limits: &Limits,
+    ) -> Result<Option<Self>, PackError> {
+        let mut scoped: Vec<&crate::pack::manifest::SearchIndexRow> =
+            rows.iter().filter(|r| r.scope == scope).collect();
+        if scoped.is_empty() {
+            return Ok(None);
+        }
+        scoped.sort_by_key(|r| r.group_id);
+        let num_groups = scoped.len();
+        if num_groups > limits.max_blocks {
+            return Err(PackError::AllocationLimitExceeded("search index rows"));
+        }
+        let first = scoped[0];
+        for &b in &[first.tok_buckets, first.bg_buckets, first.q_buckets] {
+            if b != 0 && (!b.is_power_of_two() || !(8..=(1 << 24)).contains(&b)) {
+                return Err(PackError::CorruptData(format!(
+                    "invalid search index bucket count: {b}"
+                )));
+            }
+        }
+        if first.q == 0 || first.win == 0 {
+            return Err(PackError::CorruptData(
+                "search index q/win must be >= 1".into(),
+            ));
+        }
+        let tok_pb = (first.tok_buckets as usize) / 8;
+        let bg_pb = (first.bg_buckets as usize) / 8;
+        let q_pb = (first.q_buckets as usize) / 8;
+        let total_plane_bytes =
+            num_groups.saturating_mul(tok_pb.saturating_add(bg_pb).saturating_add(q_pb));
+        if total_plane_bytes > limits.max_table_len {
+            return Err(PackError::AllocationLimitExceeded("search index planes"));
+        }
+        let mut tok_planes = Vec::with_capacity(num_groups * tok_pb);
+        let mut bg_planes = Vec::with_capacity(num_groups * bg_pb);
+        let mut q_planes = Vec::with_capacity(num_groups * q_pb);
+
+        for (expected_gid, row) in scoped.into_iter().enumerate() {
+            if row.group_id as usize != expected_gid {
+                return Err(PackError::CorruptData(
+                    "non-sequential search_index group_id".into(),
+                ));
+            }
+            if row.tok_buckets != first.tok_buckets
+                || row.bg_buckets != first.bg_buckets
+                || row.q_buckets != first.q_buckets
+                || row.q != first.q
+                || row.win != first.win
+            {
+                return Err(PackError::CorruptData(
+                    "inconsistent search_index geometry across groups".into(),
+                ));
+            }
+            if row.tok_plane.len() != tok_pb
+                || row.bg_plane.len() != bg_pb
+                || row.q_plane.len() != q_pb
+            {
+                return Err(PackError::CorruptData(
+                    "search_index plane byte length mismatch".into(),
+                ));
+            }
+            tok_planes.extend_from_slice(&row.tok_plane);
+            bg_planes.extend_from_slice(&row.bg_plane);
+            q_planes.extend_from_slice(&row.q_plane);
+        }
+
+        Ok(Some(Self {
+            num_groups: num_groups as u32,
+            tok_buckets: first.tok_buckets,
+            bg_buckets: first.bg_buckets,
+            q_buckets: first.q_buckets,
+            q: first.q,
+            win: first.win,
+            tok_planes,
+            bg_planes,
+            q_planes,
+        }))
+    }
 }

@@ -130,6 +130,52 @@ impl From<SourceError> for PackError {
     }
 }
 
+/// Explicit, non-conflated outcome of reading an object or byte range from a pack.
+///
+/// Callers can always distinguish absent objects, corrupt data, incomplete packs
+/// (e.g. unknown stage/codec id), and objects requiring an external [`crate::pack::Source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// Object or requested byte range was found, verified, and restored.
+    Found(Vec<u8>),
+    /// Requested object digest or manifest alias does not exist in this pack.
+    Absent,
+    /// Stored bytes failed integrity, framing, or limit verification.
+    Corrupt(String),
+    /// Pack cannot decode this object with current registries or has truncated data
+    /// (e.g. unknown stage id or unknown block codec id).
+    Incomplete(String),
+    /// Object (or a chunk borrowed by it) requires a host [`crate::pack::Source`] that
+    /// was not supplied or could not supply the blob.
+    ExternalNeeded {
+        /// Declared external source kind (e.g. `"blob"`, `"git"`).
+        kind: String,
+        /// Human-readable reason the external source could not satisfy the read.
+        reason: String,
+    },
+}
+
+impl ReadOutcome {
+    /// Classify a [`PackError`] from a read operation into the corresponding [`ReadOutcome`].
+    pub fn from_error(err: PackError) -> Self {
+        match err {
+            PackError::ObjectNotFound(_) => ReadOutcome::Absent,
+            PackError::UnknownStage(s) => ReadOutcome::Incomplete(format!("unknown stage: {s}")),
+            PackError::UnknownCodec(c) => ReadOutcome::Incomplete(format!("unknown codec: {c}")),
+            PackError::Truncated => ReadOutcome::Incomplete("truncated pack data".to_string()),
+            PackError::ExternalSourceMissing { kind } => ReadOutcome::ExternalNeeded {
+                reason: format!("no external Source provided for kind '{kind}'"),
+                kind,
+            },
+            PackError::ExternalSourceError(e) => ReadOutcome::ExternalNeeded {
+                kind: "external".to_string(),
+                reason: e.to_string(),
+            },
+            other => ReadOutcome::Corrupt(other.to_string()),
+        }
+    }
+}
+
 /// Resource and safety limits enforced when decoding untrusted LTXP v2 inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -149,6 +195,8 @@ pub struct Limits {
     pub max_unwrap_depth: usize,
     /// Maximum total expanded bytes allowed during unwrap of one object (default: 32 MiB).
     pub max_unwrap_expanded: usize,
+    /// Maximum distinct blocks a single read operation may decompress (default: 64).
+    pub max_blocks_per_read: usize,
 }
 
 impl Default for Limits {
@@ -162,6 +210,7 @@ impl Default for Limits {
             max_blocks: 65_536,
             max_unwrap_depth: 4,
             max_unwrap_expanded: 32 * 1024 * 1024,
+            max_blocks_per_read: 64,
         }
     }
 }

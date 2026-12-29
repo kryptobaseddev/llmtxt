@@ -36,7 +36,7 @@ jobs:
 
       - name: Run pack tests (pack-full)
         working-directory: crates/llmtxt-core
-        run: cargo test --features pack-full --lib pack::tests
+        run: cargo test --features pack-full --lib pack::tests -- --nocapture
 
       - name: Run pack tests (pack, zstd-only)
         working-directory: crates/llmtxt-core

@@ -1,4 +1,4 @@
-//! Harness-compatible LTXP v2 CLI example built purely on `llmtxt_core::pack` (T853).
+//! Harness-compatible LTXP v2 CLI example built purely on `llmtxt_core::pack` (T853 / T868).
 //!
 //! Supports the full `bench/compression-challenge/harness.py` contract:
 //!   ltxp pack    <corpus_dir> <store>
@@ -8,12 +8,12 @@
 //!   ltxp search  <store> <literal>
 //!
 //! Modes (configured via environment variables):
-//! - Default: self-contained single-file SQLite store (`sqlite_store: true`), `xz/1` (if built with
-//!   `pack-xz`) or `zstd/1` solid blocks.
+//! - Default (standalone, Cleo Docs source of truth): self-contained single-file SQLite store,
+//!   zero external dependencies, `zstd/1` (default) or `xz/1` (optional `pack-xz` feature).
 //! - Flat-file backend: `LTXP_FORMAT=flat` writes raw `LTXPACK2 ... LTXPEND2` bytes.
-//! - Project-conditional mode: set `LTXP_GIT_REPO` (or `SELF_INDEX_GIT_REPO`) and `LTXP_GIT_MAP`
-//!   (or `SELF_INDEX_GIT_MAP`) to resolve git-identical objects through a read-only `Source`
-//!   using pinned `base_commit` + `ls-tree` compact locators and single-pipe `git cat-file --batch`.
+//! - Experimental external-source mode (OFF by default): explicitly setting
+//!   `LTXP_EXPERIMENTAL_GIT_REPO` + `LTXP_EXPERIMENTAL_GIT_MAP` (or legacy `LTXP_GIT_REPO` /
+//!   `LTXP_GIT_MAP`) attaches a read-only external `Source` for benchmark comparison only.
 
 use llmtxt_core::pack::{
     BlockRow, CODEC_XZ_1, CODEC_ZSTD_1, CodecRegistry, Limits, PackBuilder, PackError, PackOptions,
@@ -422,7 +422,8 @@ fn open_reader(store_path: &Path) -> Result<(PackReader, Option<GitSource>), Str
             .map_err(|e| e.to_string())?
     };
 
-    let git_repo = std::env::var("LTXP_GIT_REPO")
+    let git_repo = std::env::var("LTXP_EXPERIMENTAL_GIT_REPO")
+        .or_else(|_| std::env::var("LTXP_GIT_REPO"))
         .or_else(|_| std::env::var("SELF_INDEX_GIT_REPO"))
         .ok()
         .map(PathBuf::from);
@@ -496,11 +497,13 @@ fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
     }
     names.sort();
 
-    let git_repo = std::env::var("LTXP_GIT_REPO")
+    let git_repo = std::env::var("LTXP_EXPERIMENTAL_GIT_REPO")
+        .or_else(|_| std::env::var("LTXP_GIT_REPO"))
         .or_else(|_| std::env::var("SELF_INDEX_GIT_REPO"))
         .ok()
         .map(PathBuf::from);
-    let git_map_path = std::env::var("LTXP_GIT_MAP")
+    let git_map_path = std::env::var("LTXP_EXPERIMENTAL_GIT_MAP")
+        .or_else(|_| std::env::var("LTXP_GIT_MAP"))
         .or_else(|_| std::env::var("SELF_INDEX_GIT_MAP"))
         .ok()
         .map(PathBuf::from);

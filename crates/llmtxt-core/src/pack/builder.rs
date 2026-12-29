@@ -11,7 +11,9 @@ use crate::pack::chunk::{
 };
 use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
 use crate::pack::error::{Limits, PackError, sha256_bytes};
+use crate::pack::history::plan_history_layout;
 use crate::pack::ids::{IdentDict, escape_high_bytes};
+use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
 use crate::pack::stage::{
     STAGE_B64_1, STAGE_CHUNK_1, STAGE_DEFLATE_1, STAGE_DERIVE_1, STAGE_IDS_1, STAGE_OBJREF_1,
@@ -138,6 +140,8 @@ pub struct PackBuilder {
     codecs: CodecRegistry,
     /// Deduplicated by SHA-256 (duplicates stored once; deterministic BTreeMap order).
     objects: BTreeMap<[u8; 32], PendingObject>,
+    manifest: Vec<ManifestRow>,
+    ref_graph: Vec<RefEdgeRow>,
     extra_meta: BTreeMap<String, Vec<u8>>,
 }
 
@@ -153,6 +157,8 @@ impl PackBuilder {
             options,
             codecs,
             objects: BTreeMap::new(),
+            manifest: Vec::new(),
+            ref_graph: Vec::new(),
             extra_meta: BTreeMap::new(),
         }
     }
@@ -166,6 +172,52 @@ impl PackBuilder {
             external: None,
         });
         sha
+    }
+
+    /// Add a versioned document body together with its logical manifest row.
+    ///
+    /// Multiple `(task, slug, version_uid)` aliases may name the same body bytes;
+    /// the body is deduplicated and stored once while every manifest alias is preserved.
+    pub fn add_version(
+        &mut self,
+        task: impl Into<String>,
+        slug: impl Into<String>,
+        version_uid: impl Into<String>,
+        parent_version_uid: Option<String>,
+        mime: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> [u8; 32] {
+        let byte_size = bytes.len() as u64;
+        let sha256 = self.add_object(bytes);
+        self.manifest.push(ManifestRow {
+            task: task.into(),
+            slug: slug.into(),
+            version_uid: version_uid.into(),
+            parent_version_uid,
+            mime: mime.into(),
+            sha256,
+            byte_size,
+        });
+        sha256
+    }
+
+    /// Add a logical [`ManifestRow`] alias referencing an existing or newly added object.
+    pub fn add_manifest_row(&mut self, row: ManifestRow) {
+        self.manifest.push(row);
+    }
+
+    /// Add a host-supplied directed edge to the optional `ref_graph` index table.
+    pub fn add_ref_edge(
+        &mut self,
+        from_id: impl Into<String>,
+        to_id: impl Into<String>,
+        kind: impl Into<String>,
+    ) {
+        self.ref_graph.push(RefEdgeRow {
+            from_id: from_id.into(),
+            to_id: to_id.into(),
+            kind: kind.into(),
+        });
     }
 
     /// Add an external object backed by a host [`crate::pack::Source`].
@@ -201,7 +253,7 @@ impl PackBuilder {
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
     pub fn build_tables(&self) -> Result<(PackTables, PackStats), PackError> {
         let mut ext_objs: Vec<&PendingObject> = Vec::new();
-        let mut pack_objs: Vec<&PendingObject> = Vec::new();
+        let mut raw_pack_objs: Vec<&PendingObject> = Vec::new();
         let mut raw_bytes = 0usize;
 
         for obj in self.objects.values() {
@@ -209,12 +261,43 @@ impl PackBuilder {
             if obj.external.is_some() {
                 ext_objs.push(obj);
             } else {
-                pack_objs.push(obj);
+                raw_pack_objs.push(obj);
             }
         }
 
-        // Canonical object table ordering: all packed objects (by SHA-256), then all external objects (by SHA-256).
-        // `self.objects` is a BTreeMap<[u8; 32], _>, so both vecs are ALREADY deterministically sorted by SHA-256!
+        // Canonicalize manifest & ref_graph deterministically
+        let mut manifest = self.manifest.clone();
+        manifest.sort();
+        manifest.dedup();
+        let mut ref_graph = self.ref_graph.clone();
+        ref_graph.sort();
+        ref_graph.dedup();
+
+        // Two-tier history layout:
+        // - Tier 0: HEAD / standalone objects interned first into Head Blocks
+        // - Tier 1: History-only chunks grouped by document family (newest-to-oldest)
+        // - Table order: families contiguous newest-to-oldest for compact slice_chunks encoding
+        let raw_pack_shas: Vec<[u8; 32]> = raw_pack_objs.iter().map(|o| o.sha256).collect();
+        let raw_pack_bodies: Vec<&[u8]> =
+            raw_pack_objs.iter().map(|o| o.bytes.as_slice()).collect();
+        let history_plan = plan_history_layout(&raw_pack_shas, &raw_pack_bodies, &manifest);
+
+        let pack_objs: Vec<&PendingObject> = history_plan
+            .table_order
+            .iter()
+            .map(|&old_i| raw_pack_objs[old_i])
+            .collect();
+        let mut old_to_new = vec![0usize; pack_objs.len()];
+        for (new_i, &old_i) in history_plan.table_order.iter().enumerate() {
+            old_to_new[old_i] = new_i;
+        }
+        let pack_order: Vec<usize> = history_plan
+            .chunk_order
+            .iter()
+            .map(|&old_i| old_to_new[old_i])
+            .collect();
+        let head_tier_obj_count = history_plan.head_count;
+
         let total_objects = pack_objs.len() + ext_objs.len();
         let mut all_shas: Vec<[u8; 32]> = Vec::with_capacity(total_objects);
         for o in &pack_objs {
@@ -252,18 +335,15 @@ impl PackBuilder {
             None
         };
 
-        // 2. Order packed objects by SimHash-TSP so relatives share solid blocks!
+        // 2. Classify packed objects (order already computed by two-tier head-first planner!)
         let pack_kinds: Vec<DocKind> = pack_objs
             .iter()
             .map(|o| DocKind::classify(&o.bytes))
             .collect();
-        let pack_sizes: Vec<usize> = pack_objs.iter().map(|o| o.bytes.len()).collect();
-        let pack_shs: Vec<u64> = pack_objs.iter().map(|o| simhash64(&o.bytes)).collect();
-        let pack_shas: Vec<[u8; 32]> = pack_objs.iter().map(|o| o.sha256).collect();
-        let pack_order = order_by_similarity(&pack_kinds, &pack_sizes, &pack_shs, &pack_shas);
 
-        // 3. Stage 1 (Unwrap) + Stage 2 (Chunk + External Borrowing) in similarity order!
+        // 3. Stage 1 (Unwrap) + Stage 2 (Chunk + External Borrowing) in head-first order!
         let mut dedup = ChunkDedup::new();
+        let mut head_chunk_boundary = 0usize;
         let mut per_pack_slices: Vec<Vec<Vec<ChunkRef>>> = vec![Vec::new(); pack_objs.len()];
         let mut per_pack_unwrap: Vec<Option<crate::pack::unwrap::StoredUnwrapTree>> =
             vec![None; pack_objs.len()];
@@ -272,7 +352,10 @@ impl PackBuilder {
         let mut borrowed_chunks = 0usize;
         let mut borrowed_bytes = 0usize;
 
-        for &pi in &pack_order {
+        for (step_idx, &pi) in pack_order.iter().enumerate() {
+            if step_idx == head_tier_obj_count {
+                head_chunk_boundary = dedup.chunks.len();
+            }
             let obj = pack_objs[pi];
             let kind = pack_kinds[pi];
 
@@ -370,6 +453,11 @@ impl PackBuilder {
             per_pack_slices[pi] = slice_chunk_lists;
         }
 
+        if head_tier_obj_count >= pack_order.len() {
+            head_chunk_boundary = dedup.chunks.len();
+        }
+        let raw_chunk_lens: Vec<u32> = dedup.chunks.iter().map(|c| c.len() as u32).collect();
+
         // 4. Stage 3 & 4 (`objref/1` + `ids/1`) + Stage 5 (`wrt/1`) with pack-time inverse verification!
         let use_ident_layer = self.options.enable_ids || self.options.enable_objref;
         let mut ident_dict = if use_ident_layer {
@@ -434,14 +522,18 @@ impl PackBuilder {
 
         let local_unique_chunks = encoded_chunks.len();
 
-        // 5. Pack encoded chunks into solid blocks!
+        // 5. Pack encoded chunks into solid blocks (flushing a clean tier boundary between
+        //    Tier 0 Head chunks and Tier 1 Family-History chunks so HEAD reads stay O(1) blocks!).
         let mut blocks_raw: Vec<Vec<u8>> = Vec::new();
         let mut chunk_locs: Vec<ChunkLoc> = Vec::with_capacity(local_unique_chunks);
         let target = self.options.block_target_bytes.max(4096);
         let mut cur_buf: Vec<u8> = Vec::with_capacity(target.min(16 * 1024 * 1024));
 
-        for chunk in &encoded_chunks {
-            if !cur_buf.is_empty() && cur_buf.len() + chunk.len() > target {
+        for (cid, chunk) in encoded_chunks.iter().enumerate() {
+            let crossing_history_tier = cid == head_chunk_boundary && head_chunk_boundary > 0;
+            if !cur_buf.is_empty()
+                && (crossing_history_tier || cur_buf.len() + chunk.len() > target)
+            {
                 blocks_raw.push(std::mem::take(&mut cur_buf));
                 cur_buf = Vec::with_capacity(target.min(16 * 1024 * 1024));
             }
@@ -452,6 +544,7 @@ impl PackBuilder {
                 block_id: bid,
                 offset: off,
                 len: chunk.len() as u32,
+                decoded_len: raw_chunk_lens[cid],
             });
         }
         if !cur_buf.is_empty() {
@@ -628,8 +721,16 @@ impl PackBuilder {
             Vec::new()
         };
 
+        // Assemble optional, rebuildable search_index rows (SQL table)
+        let mut search_index: Vec<SearchIndexRow> = Vec::new();
+        if let Some(ref sidx) = pack_sidx {
+            search_index.extend(sidx.to_rows("pack"));
+        }
+        if let Some(ref esidx) = ext_sidx {
+            search_index.extend(esidx.to_rows("external"));
+        }
+
         // Assemble meta key-value pairs
-        let mcodec = self.codecs.get(&self.options.meta_codec)?;
         let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
         meta.push(("format".to_string(), b"ltxp/2".to_vec()));
         meta.push((
@@ -642,20 +743,6 @@ impl PackBuilder {
         ));
         if let Some(ref wrt) = wrt_dict_opt {
             meta.push(("wrt_dict".to_string(), wrt.serialize()));
-        }
-        if let Some(ref sidx) = pack_sidx {
-            let raw = sidx.serialize();
-            let mut framed = Vec::with_capacity(4 + raw.len());
-            framed.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            framed.extend_from_slice(&mcodec.compress(&raw)?);
-            meta.push(("pack_search_index".to_string(), framed));
-        }
-        if let Some(ref esidx) = ext_sidx {
-            let raw = esidx.serialize();
-            let mut framed = Vec::with_capacity(4 + raw.len());
-            framed.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            framed.extend_from_slice(&mcodec.compress(&raw)?);
-            meta.push(("ext_search_index".to_string(), framed));
         }
         for (k, v) in &self.extra_meta {
             meta.push((k.clone(), v.clone()));
@@ -677,7 +764,10 @@ impl PackBuilder {
             blocks,
             chunks: chunk_locs,
             objects: objects_rows,
+            manifest,
             identifiers,
+            ref_graph,
+            search_index,
             references,
             meta,
         };

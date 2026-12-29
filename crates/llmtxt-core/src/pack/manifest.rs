@@ -1,0 +1,319 @@
+//! Logical manifest, reference graph, and search-index row types for LTXP v2 (T868).
+//!
+//! All three tables are SQL-portable (SQLite / Postgres) and deterministically serialized
+//! inside the flat-file `tables_blob`. Listing the manifest never decompresses any block.
+
+use crate::pack::error::{
+    CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed, encode_varint_u32,
+    encode_varint_u64,
+};
+use std::collections::{BTreeMap, HashMap};
+
+/// One logical document/version alias in the pack manifest (`manifest` SQL table).
+///
+/// Separate from payload deduplication: multiple aliases may reference the same `sha256`
+/// body while storing the body once. Listing never decompresses a block.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ManifestRow {
+    /// Owning task or namespace identifier (e.g. `"T868"`).
+    pub task: String,
+    /// Logical document slug within `task`.
+    pub slug: String,
+    /// Unique version identifier for this save (e.g. `"v1"`, ULID, UUID).
+    pub version_uid: String,
+    /// Parent version identifier (`None` for the initial save of a document).
+    pub parent_version_uid: Option<String>,
+    /// MIME media type (e.g. `"text/markdown"`, `"application/json"`).
+    pub mime: String,
+    /// 32-byte SHA-256 of the body bytes referenced by this alias.
+    pub sha256: [u8; 32],
+    /// Exact byte length of the referenced body.
+    pub byte_size: u64,
+}
+
+/// Alias metadata supplied alongside body bytes when adding a version or loose object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestAlias {
+    /// Owning task or namespace identifier.
+    pub task: String,
+    /// Logical document slug within `task`.
+    pub slug: String,
+    /// Unique version identifier for this save.
+    pub version_uid: String,
+    /// Optional parent version identifier.
+    pub parent_version_uid: Option<String>,
+    /// MIME media type.
+    pub mime: String,
+}
+
+/// One directed edge in the host-supplied reference graph (`ref_graph` SQL table).
+///
+/// Optional and rebuildable from the pack. Enables fast agent graph traversal in SQL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RefEdgeRow {
+    /// Source document/object identifier (e.g. version_uid, slug, or hex SHA-256).
+    pub from_id: String,
+    /// Target document/object identifier.
+    pub to_id: String,
+    /// Edge relationship kind (e.g. `"pull-in"`, `"sha256"`, `"link"`, `"supersedes"`).
+    pub kind: String,
+}
+
+/// One group bit-plane row of the optional, rebuildable literal-search index (`search_index` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchIndexRow {
+    /// Index scope: `"pack"` (packed blocks) or `"external"` (external source groups).
+    pub scope: String,
+    /// Group or block ordinal (`0..num_groups`).
+    pub group_id: u32,
+    /// Token bit-plane bucket count (power of 2, or 0 if disabled).
+    pub tok_buckets: u32,
+    /// Adjacent token bigram bit-plane bucket count (power of 2, or 0 if disabled).
+    pub bg_buckets: u32,
+    /// Winnowed q-gram bit-plane bucket count (power of 2, or 0 if disabled).
+    pub q_buckets: u32,
+    /// Shingle width `q`.
+    pub q: u8,
+    /// Winnowing window `win`.
+    pub win: u8,
+    /// Bit-plane bytes for interior tokens (`tok_buckets / 8` bytes).
+    pub tok_plane: Vec<u8>,
+    /// Bit-plane bytes for adjacent token bigrams (`bg_buckets / 8` bytes).
+    pub bg_plane: Vec<u8>,
+    /// Bit-plane bytes for winnowed q-grams (`q_buckets / 8` bytes).
+    pub q_plane: Vec<u8>,
+}
+
+/// Encode `manifest` rows compactly using string dictionaries + `obj_id` lookup (no duplicate SHAs).
+pub(crate) fn encode_manifest_section(
+    manifest: &[ManifestRow],
+    sha_to_obj_id: &HashMap<[u8; 32], u32>,
+    out: &mut Vec<u8>,
+) {
+    let mut tasks: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut slugs: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut mimes: BTreeMap<&str, u32> = BTreeMap::new();
+    for m in manifest {
+        tasks.entry(m.task.as_str()).or_insert(0);
+        slugs.entry(m.slug.as_str()).or_insert(0);
+        mimes.entry(m.mime.as_str()).or_insert(0);
+    }
+    let write_dict = |dict: &mut BTreeMap<&str, u32>, out: &mut Vec<u8>| {
+        encode_varint_u32(dict.len() as u32, out);
+        for (idx, (s, slot)) in dict.iter_mut().enumerate() {
+            *slot = idx as u32;
+            encode_len_prefixed(s.as_bytes(), out);
+        }
+    };
+    write_dict(&mut tasks, out);
+    write_dict(&mut slugs, out);
+    write_dict(&mut mimes, out);
+
+    encode_varint_u32(manifest.len() as u32, out);
+    for m in manifest {
+        encode_varint_u32(tasks[m.task.as_str()], out);
+        encode_varint_u32(slugs[m.slug.as_str()], out);
+        encode_len_prefixed(m.version_uid.as_bytes(), out);
+        match &m.parent_version_uid {
+            Some(p) => {
+                out.push(1);
+                encode_len_prefixed(p.as_bytes(), out);
+            }
+            None => out.push(0),
+        }
+        encode_varint_u32(mimes[m.mime.as_str()], out);
+        if let Some(&oid) = sha_to_obj_id.get(&m.sha256) {
+            out.push(1);
+            encode_varint_u32(oid, out);
+        } else {
+            out.push(0);
+            out.extend_from_slice(&m.sha256);
+        }
+        encode_varint_u64(m.byte_size, out);
+    }
+}
+
+/// Decode `manifest` rows safely with strict bounds checks.
+pub(crate) fn decode_manifest_section(
+    r: &mut CursorReader<'_>,
+    object_shas: &[[u8; 32]],
+    limits: &Limits,
+) -> Result<Vec<ManifestRow>, PackError> {
+    let read_dict =
+        |r: &mut CursorReader<'_>, label: &'static str| -> Result<Vec<String>, PackError> {
+            let n = r.read_varint_u32()? as usize;
+            let mut dict = checked_vec_capacity(n, limits.max_objects, r.remaining(), 1, label)?;
+            for _ in 0..n {
+                dict.push(r.read_len_prefixed_str(1024, label)?);
+            }
+            Ok(dict)
+        };
+    let tasks = read_dict(r, "manifest tasks")?;
+    let slugs = read_dict(r, "manifest slugs")?;
+    let mimes = read_dict(r, "manifest mimes")?;
+
+    let n = r.read_varint_u32()? as usize;
+    let max_aliases = limits.max_objects.saturating_mul(4);
+    let mut rows = checked_vec_capacity(n, max_aliases, r.remaining(), 6, "manifest rows")?;
+    for _ in 0..n {
+        let ti = r.read_varint_u32()? as usize;
+        let si = r.read_varint_u32()? as usize;
+        let task = tasks
+            .get(ti)
+            .ok_or(PackError::OutOfRangeOrdinal("manifest task index"))?
+            .clone();
+        let slug = slugs
+            .get(si)
+            .ok_or(PackError::OutOfRangeOrdinal("manifest slug index"))?
+            .clone();
+        let version_uid = r.read_len_prefixed_str(512, "manifest version_uid")?;
+        let has_parent = r.read_u8()?;
+        let parent_version_uid = match has_parent {
+            0 => None,
+            1 => Some(r.read_len_prefixed_str(512, "manifest parent_version_uid")?),
+            _ => {
+                return Err(PackError::CorruptData(
+                    "invalid manifest parent flag".into(),
+                ));
+            }
+        };
+        let mi = r.read_varint_u32()? as usize;
+        let mime = mimes
+            .get(mi)
+            .ok_or(PackError::OutOfRangeOrdinal("manifest mime index"))?
+            .clone();
+        let sha_mode = r.read_u8()?;
+        let sha256 = match sha_mode {
+            1 => {
+                let oid = r.read_varint_u32()? as usize;
+                *object_shas
+                    .get(oid)
+                    .ok_or(PackError::OutOfRangeOrdinal("manifest obj_id"))?
+            }
+            0 => r.read_array::<32>()?,
+            _ => {
+                return Err(PackError::CorruptData(
+                    "invalid manifest sha encoding".into(),
+                ));
+            }
+        };
+        let byte_size = r.read_varint_u64()?;
+        rows.push(ManifestRow {
+            task,
+            slug,
+            version_uid,
+            parent_version_uid,
+            mime,
+            sha256,
+            byte_size,
+        });
+    }
+    Ok(rows)
+}
+
+/// Encode `ref_graph` rows deterministically.
+pub(crate) fn encode_ref_graph_section(edges: &[RefEdgeRow], out: &mut Vec<u8>) {
+    let mut kinds: BTreeMap<&str, u32> = BTreeMap::new();
+    for e in edges {
+        kinds.entry(e.kind.as_str()).or_insert(0);
+    }
+    encode_varint_u32(kinds.len() as u32, out);
+    for (idx, (k, slot)) in kinds.iter_mut().enumerate() {
+        *slot = idx as u32;
+        encode_len_prefixed(k.as_bytes(), out);
+    }
+    encode_varint_u32(edges.len() as u32, out);
+    for e in edges {
+        encode_len_prefixed(e.from_id.as_bytes(), out);
+        encode_len_prefixed(e.to_id.as_bytes(), out);
+        encode_varint_u32(kinds[e.kind.as_str()], out);
+    }
+}
+
+/// Decode `ref_graph` rows safely with bounds checks.
+pub(crate) fn decode_ref_graph_section(
+    r: &mut CursorReader<'_>,
+    limits: &Limits,
+) -> Result<Vec<RefEdgeRow>, PackError> {
+    let nk = r.read_varint_u32()? as usize;
+    let mut kinds = checked_vec_capacity(nk, 4096, r.remaining(), 1, "ref_graph kinds")?;
+    for _ in 0..nk {
+        kinds.push(r.read_len_prefixed_str(256, "ref_graph kind")?);
+    }
+    let ne = r.read_varint_u32()? as usize;
+    let max_edges = limits.max_chunks;
+    let mut edges = checked_vec_capacity(ne, max_edges, r.remaining(), 3, "ref_graph edges")?;
+    for _ in 0..ne {
+        let from_id = r.read_len_prefixed_str(512, "ref_graph from_id")?;
+        let to_id = r.read_len_prefixed_str(512, "ref_graph to_id")?;
+        let ki = r.read_varint_u32()? as usize;
+        let kind = kinds
+            .get(ki)
+            .ok_or(PackError::OutOfRangeOrdinal("ref_graph kind index"))?
+            .clone();
+        edges.push(RefEdgeRow {
+            from_id,
+            to_id,
+            kind,
+        });
+    }
+    Ok(edges)
+}
+
+/// Encode `search_index` rows deterministically.
+pub(crate) fn encode_search_index_section(rows: &[SearchIndexRow], out: &mut Vec<u8>) {
+    encode_varint_u32(rows.len() as u32, out);
+    for row in rows {
+        encode_len_prefixed(row.scope.as_bytes(), out);
+        encode_varint_u32(row.group_id, out);
+        encode_varint_u32(row.tok_buckets, out);
+        encode_varint_u32(row.bg_buckets, out);
+        encode_varint_u32(row.q_buckets, out);
+        out.push(row.q);
+        out.push(row.win);
+        encode_len_prefixed(&row.tok_plane, out);
+        encode_len_prefixed(&row.bg_plane, out);
+        encode_len_prefixed(&row.q_plane, out);
+    }
+}
+
+/// Decode `search_index` rows safely with strict bounds checks.
+pub(crate) fn decode_search_index_section(
+    r: &mut CursorReader<'_>,
+    limits: &Limits,
+) -> Result<Vec<SearchIndexRow>, PackError> {
+    let n = r.read_varint_u32()? as usize;
+    let max_rows = limits.max_blocks.saturating_mul(2);
+    let mut rows = checked_vec_capacity(n, max_rows, r.remaining(), 8, "search_index rows")?;
+    for _ in 0..n {
+        let scope = r.read_len_prefixed_str(64, "search_index scope")?;
+        let group_id = r.read_varint_u32()?;
+        let tok_buckets = r.read_varint_u32()?;
+        let bg_buckets = r.read_varint_u32()?;
+        let q_buckets = r.read_varint_u32()?;
+        let q = r.read_u8()?;
+        let win = r.read_u8()?;
+        let tok_plane = r
+            .read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?
+            .to_vec();
+        let bg_plane = r
+            .read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?
+            .to_vec();
+        let q_plane = r
+            .read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?
+            .to_vec();
+        rows.push(SearchIndexRow {
+            scope,
+            group_id,
+            tok_buckets,
+            bg_buckets,
+            q_buckets,
+            q,
+            win,
+            tok_plane,
+            bg_plane,
+            q_plane,
+        });
+    }
+    Ok(rows)
+}

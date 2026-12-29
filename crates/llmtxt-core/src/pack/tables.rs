@@ -10,7 +10,13 @@ use crate::pack::error::{
     encode_varint_u64, sha256_bytes,
 };
 use crate::pack::ids::IdentifierRow;
+use crate::pack::manifest::{
+    ManifestRow, RefEdgeRow, SearchIndexRow, decode_manifest_section, decode_ref_graph_section,
+    decode_search_index_section, encode_manifest_section, encode_ref_graph_section,
+    encode_search_index_section,
+};
 use crate::pack::unwrap::StoredUnwrapTree;
+use std::collections::HashMap;
 
 /// 8-byte flat-file header magic (`LTXPACK2`).
 pub const FLAT_HEADER_MAGIC: &[u8; 8] = b"LTXPACK2";
@@ -36,7 +42,10 @@ pub struct BlockRow {
 pub struct ChunkLoc {
     pub block_id: u32,
     pub offset: u32,
+    /// Encoded byte length inside the block (post-`ids/1` and post-`wrt/1`).
     pub len: u32,
+    /// Raw decoded byte length of this chunk before `ids/1`/`wrt/1` (enables O(range) `read_range`).
+    pub decoded_len: u32,
 }
 
 /// One stored object row (maps to SQL `objects` table).
@@ -78,7 +87,15 @@ pub struct PackTables {
     pub blocks: Vec<BlockRow>,
     pub chunks: Vec<ChunkLoc>,
     pub objects: Vec<ObjectRow>,
+    /// Logical manifest rows (separate from payload dedup; listing never decodes blocks).
+    pub manifest: Vec<ManifestRow>,
+    /// Optional, rebuildable binary identifier dictionary rows (`identifiers` SQL table).
     pub identifiers: Vec<IdentifierRow>,
+    /// Optional, rebuildable host-supplied reference graph edges (`ref_graph` SQL table).
+    pub ref_graph: Vec<RefEdgeRow>,
+    /// Optional, rebuildable literal-search index bit-plane rows (`search_index` SQL table).
+    pub search_index: Vec<SearchIndexRow>,
+    /// Generic external-source references (`ext_references` SQL table; empty by default).
     pub references: Vec<ReferenceRow>,
     pub meta: Vec<(String, Vec<u8>)>,
 }
@@ -105,6 +122,9 @@ impl PackTables {
         }
         for c in &self.chunks {
             encode_varint_u32(c.len, &mut out);
+        }
+        for c in &self.chunks {
+            encode_varint_u32(c.decoded_len, &mut out);
         }
 
         // 2. Stage string dictionary (deduplicate ASCII stage IDs across all objects!)
@@ -232,6 +252,17 @@ impl PackTables {
             encode_len_prefixed(v, &mut out);
         }
 
+        // 7. Logical manifest (separate from payload dedup)
+        let sha_to_oid: HashMap<[u8; 32], u32> =
+            self.objects.iter().map(|o| (o.sha256, o.id)).collect();
+        encode_manifest_section(&self.manifest, &sha_to_oid, &mut out);
+
+        // 8. Reference graph (optional, rebuildable)
+        encode_ref_graph_section(&self.ref_graph, &mut out);
+
+        // 9. Literal-search index rows (optional, rebuildable)
+        encode_search_index_section(&self.search_index, &mut out);
+
         out
     }
 
@@ -276,8 +307,16 @@ impl PackTables {
                 block_id: bid,
                 offset: blk_off,
                 len,
+                decoded_len: 0,
             });
             blk_off = end;
+        }
+        for c in &mut chunks {
+            let dlen = r.read_varint_u32()?;
+            if dlen as usize > limits.max_object_len {
+                return Err(PackError::AllocationLimitExceeded("chunk decoded_len"));
+            }
+            c.decoded_len = dlen;
         }
 
         // 2. Stage string dictionary
@@ -484,6 +523,15 @@ impl PackTables {
             meta.push((k, v));
         }
 
+        let (manifest, ref_graph, search_index) = if r.remaining() == 0 {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let m = decode_manifest_section(&mut r, &shas, limits)?;
+            let rg = decode_ref_graph_section(&mut r, limits)?;
+            let si = decode_search_index_section(&mut r, limits)?;
+            (m, rg, si)
+        };
+
         if r.remaining() != 0 {
             return Err(PackError::CorruptData(
                 "trailing bytes in tables blob".into(),
@@ -494,7 +542,10 @@ impl PackTables {
             blocks,
             chunks,
             objects,
+            manifest,
             identifiers,
+            ref_graph,
+            search_index,
             references,
             meta,
         })

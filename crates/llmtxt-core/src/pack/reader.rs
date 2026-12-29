@@ -22,23 +22,24 @@ pub type VerifiedObject = ([u8; 32], Vec<u8>);
 
 /// Verified reader for LTXP v2 packs (pure bytes-in, bytes-out; zero I/O).
 pub struct PackReader {
-    tables: PackTables,
-    codecs: CodecRegistry,
-    stages: StageRegistry,
-    limits: Limits,
-    sha_to_obj: HashMap<[u8; 32], usize>,
-    obj_to_ref: HashMap<u32, usize>,
-    pack_groups: Vec<Vec<usize>>,
-    ext_groups: Vec<Vec<usize>>,
-    ident_dict: Option<IdentDict>,
-    wrt_dict: Option<WrtDict>,
-    has_ident_encoding: bool,
-    has_wrt_encoding: bool,
-    pack_search: Option<VocabFreeHybridIndex>,
-    ext_search: Option<VocabFreeHybridIndex>,
-    block_cache: HashMap<u32, Vec<u8>>,
-    chunk_cache: HashMap<u32, Vec<u8>>,
-    ext_cache: HashMap<usize, Vec<u8>>,
+    pub(crate) tables: PackTables,
+    pub(crate) codecs: CodecRegistry,
+    pub(crate) stages: StageRegistry,
+    pub(crate) limits: Limits,
+    pub(crate) sha_to_obj: HashMap<[u8; 32], usize>,
+    pub(crate) obj_to_ref: HashMap<u32, usize>,
+    pub(crate) pack_groups: Vec<Vec<usize>>,
+    pub(crate) ext_groups: Vec<Vec<usize>>,
+    pub(crate) ident_dict: Option<IdentDict>,
+    pub(crate) wrt_dict: Option<WrtDict>,
+    pub(crate) has_ident_encoding: bool,
+    pub(crate) has_wrt_encoding: bool,
+    pub(crate) pack_search: Option<VocabFreeHybridIndex>,
+    pub(crate) ext_search: Option<VocabFreeHybridIndex>,
+    pub(crate) block_cache: HashMap<u32, Vec<u8>>,
+    pub(crate) chunk_cache: HashMap<u32, Vec<u8>>,
+    pub(crate) ext_cache: HashMap<usize, Vec<u8>>,
+    pub(crate) blocks_decoded: usize,
 }
 
 impl PackReader {
@@ -187,23 +188,31 @@ impl PackReader {
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or(CODEC_ZSTD_1);
 
-        let pack_search = match tables.meta_get("pack_search_index") {
-            Some(framed) => {
-                let mc = codecs.get(meta_codec_id)?;
-                let raw = decompress_framed_meta(mc, framed, &limits)?;
-                Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
-            }
-            None => None,
-        };
+        let pack_search =
+            match VocabFreeHybridIndex::from_rows(&tables.search_index, "pack", &limits)? {
+                Some(idx) => Some(idx),
+                None => match tables.meta_get("pack_search_index") {
+                    Some(framed) => {
+                        let mc = codecs.get(meta_codec_id)?;
+                        let raw = decompress_framed_meta(mc, framed, &limits)?;
+                        Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
+                    }
+                    None => None,
+                },
+            };
 
-        let ext_search = match tables.meta_get("ext_search_index") {
-            Some(framed) => {
-                let mc = codecs.get(meta_codec_id)?;
-                let raw = decompress_framed_meta(mc, framed, &limits)?;
-                Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
-            }
-            None => None,
-        };
+        let ext_search =
+            match VocabFreeHybridIndex::from_rows(&tables.search_index, "external", &limits)? {
+                Some(idx) => Some(idx),
+                None => match tables.meta_get("ext_search_index") {
+                    Some(framed) => {
+                        let mc = codecs.get(meta_codec_id)?;
+                        let raw = decompress_framed_meta(mc, framed, &limits)?;
+                        Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
+                    }
+                    None => None,
+                },
+            };
 
         Ok(Self {
             tables,
@@ -223,6 +232,7 @@ impl PackReader {
             block_cache: HashMap::new(),
             chunk_cache: HashMap::new(),
             ext_cache: HashMap::new(),
+            blocks_decoded: 0,
         })
     }
 
@@ -234,6 +244,18 @@ impl PackReader {
     /// Return all object SHA-256 digests in deterministic ordinal order.
     pub fn list_objects(&self) -> Vec<[u8; 32]> {
         self.tables.objects.iter().map(|o| o.sha256).collect()
+    }
+
+    /// Total number of block decompressions performed by this reader (excluding cache hits).
+    pub fn blocks_decoded(&self) -> usize {
+        self.blocks_decoded
+    }
+
+    /// Reset the block decompression counter and clear block/chunk decode caches (for measuring cold reads).
+    pub fn reset_decode_cache(&mut self) {
+        self.block_cache.clear();
+        self.chunk_cache.clear();
+        self.blocks_decoded = 0;
     }
 
     /// Look up a metadata entry by key.
@@ -472,7 +494,7 @@ impl PackReader {
         }
     }
 
-    fn prefetch_externals(
+    pub(crate) fn prefetch_externals(
         &mut self,
         ref_idxs: &[usize],
         source: Option<&dyn Source>,
@@ -526,7 +548,11 @@ impl PackReader {
         Ok(())
     }
 
-    fn get_block(&mut self, block_id: u32) -> Result<&[u8], PackError> {
+    pub(crate) fn get_block_bounded(
+        &mut self,
+        block_id: u32,
+        limits: &Limits,
+    ) -> Result<&[u8], PackError> {
         if !self.block_cache.contains_key(&block_id) {
             let row = self
                 .tables
@@ -534,23 +560,28 @@ impl PackReader {
                 .get(block_id as usize)
                 .ok_or(PackError::OutOfRangeOrdinal("block_id"))?;
             let codec = self.codecs.get(&row.method)?;
-            let dec = codec.decompress(&row.data, row.raw_len as usize, &self.limits)?;
+            let dec = codec.decompress(&row.data, row.raw_len as usize, limits)?;
             if sha256_bytes(&dec) != row.sha256 {
                 return Err(PackError::BlockDigestMismatch { block_id });
             }
+            self.blocks_decoded += 1;
             self.block_cache.insert(block_id, dec);
         }
         Ok(self.block_cache.get(&block_id).unwrap().as_slice())
     }
 
-    fn get_decoded_chunk(&mut self, cid: u32) -> Result<&[u8], PackError> {
+    pub(crate) fn get_decoded_chunk_bounded(
+        &mut self,
+        cid: u32,
+        limits: &Limits,
+    ) -> Result<&[u8], PackError> {
         if !self.chunk_cache.contains_key(&cid) {
             let loc = *self
                 .tables
                 .chunks
                 .get(cid as usize)
                 .ok_or(PackError::OutOfRangeOrdinal("chunk_id"))?;
-            self.get_block(loc.block_id)?;
+            self.get_block_bounded(loc.block_id, limits)?;
             let blk = self.block_cache.get(&loc.block_id).unwrap();
             let start = loc.offset as usize;
             let end = start
@@ -565,7 +596,7 @@ impl PackReader {
                     .wrt_dict
                     .as_ref()
                     .ok_or(PackError::CorruptData("missing wrt_dict".into()))?;
-                wrt.decode(raw_slice, &self.limits)?
+                wrt.decode(raw_slice, limits)?
             } else {
                 raw_slice.to_vec()
             };
@@ -575,15 +606,20 @@ impl PackReader {
                     .ident_dict
                     .as_ref()
                     .ok_or(PackError::CorruptData("missing ident_dict".into()))?;
-                idict.decode_chunk(&after_wrt, &self.limits)?
+                idict.decode_chunk(&after_wrt, limits)?
             } else if self.has_wrt_encoding {
-                unescape_high_bytes(&after_wrt, &self.limits)?
+                unescape_high_bytes(&after_wrt, limits)?
             } else {
                 after_wrt
             };
             self.chunk_cache.insert(cid, decoded);
         }
         Ok(self.chunk_cache.get(&cid).unwrap().as_slice())
+    }
+
+    fn get_decoded_chunk(&mut self, cid: u32) -> Result<&[u8], PackError> {
+        let lim = self.limits;
+        self.get_decoded_chunk_bounded(cid, &lim)
     }
 
     fn reconstruct_object(
