@@ -368,8 +368,8 @@ describe('lmd leaves and agent view', () => {
     assert.deepEqual([same.source, same.changes, same.preserved], [source, [], ids]);
     const edit = ok(fromAgentView(source, ids, view.replace('Last', 'Énd'), 'utf16'));
     assert.equal(edit.source, source.replace('Last', 'Énd'));
-    assert.equal(slice(source, edit.changes[0].oldSpan), 'Last');
-    assert.equal(slice(edit.source, edit.changes[0].newSpan), 'Énd');
+    assert.equal(slice(source, edit.changes[0].oldSpan), 'Last\n');
+    assert.equal(slice(edit.source, edit.changes[0].newSpan), 'Énd\n');
     assert.deepEqual(edit.preserved, idsOf(edit.source));
     assert.equal(conflict(fromAgentView(`${source}x`, ids, view)).kind, 'baseMismatch');
     assert.equal(conflict(fromAgentView(source, ids, view.replace('!', '!0'))).kind, 'invalidView');
