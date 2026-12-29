@@ -144,9 +144,11 @@ package. Local `pnpm --filter llmtxt test` uses the files on disk as well.
 
 On every PR to main, **WASM drift check** rebuilds from `crates/llmtxt-core`
 on Ubuntu 24.04 with Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
-and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). It compares
-the raw and Node function exports and the whole generated directory byte for
-byte, catching changes that preserve the API. **Production image WASM parity**
+and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). The release
+profile strips the optional WASM `producers` metadata because wasm-bindgen
+can include a build-specific Git revision. CI compares the raw and Node
+function exports and the whole generated directory byte for byte, catching
+changes that preserve the API. **Production image WASM parity**
 builds the root Dockerfile, loads the bindings inside the final image and
 checks its exports and binary hash against the SDK test input.
 
