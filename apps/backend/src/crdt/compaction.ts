@@ -14,10 +14,10 @@
  *  - CRDT_COMPACT_IDLE_MS   (default 30000) — used by the periodic job
  */
 
-import { and, eq, inArray, lt } from 'drizzle-orm';
+import { and, eq, lt } from 'drizzle-orm';
 import { db, dbDriver, schema } from '../db/index.js';
 import { loadSectionState } from './persistence.js';
-import { checkStored, replayable, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
+import { checkStored, replayable, replayUpdates, reportPending, sectionLock, verifiedPrune, type UpdateRow } from './replay.js';
 
 export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOLD ?? '100', 10);
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
@@ -46,8 +46,7 @@ export async function compactSection(
     updatedAt: dbDriver === 'postgres' ? new Date() : Date.now(),
   }).where(section)
     .returning({ crdtState: states.crdtState });
-  const prune = (tx: typeof db) => tx.delete(updates)
-    .where(and(log, inArray(updates.id, applied.map(row => row.id))));
+  const prune = (tx: typeof db) => verifiedPrune(tx, documentId, sectionId, applied.map(row => row.id));
   const read = (tx: typeof db) => tx.select({ crdtState: states.crdtState, clock: states.clock })
     .from(states).where(section);
   const unchanged = (row: { crdtState: Buffer; clock: number } | undefined) =>
@@ -60,12 +59,16 @@ export async function compactSection(
       if (!unchanged(row)) return 0;
       const [stored] = await save(tx);
       checkStored(stored, state);
-      return (await prune(tx).returning({ id: updates.id })).length;
+      const { mark, remove, check } = prune(tx);
+      await mark;
+      return check((await remove.returning({ id: updates.id })).length);
     });
   }
   return db.transaction((tx: typeof db) => {
     if (!unchanged(read(tx).get())) return 0;
     checkStored(save(tx).get(), state);
-    return prune(tx).run().changes;
+    const { mark, remove, check } = prune(tx);
+    mark.run();
+    return check(remove.run().changes);
   }, { behavior: 'immediate' });
 }

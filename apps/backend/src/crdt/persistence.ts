@@ -1,8 +1,8 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { hashBlob } from 'llmtxt';
 import { db, dbDriver, schema } from '../db/index.js';
 import { crdt_new_doc } from './primitives.js';
-import { checkStored, pendingRows, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
+import { checkStored, pendingRows, replayUpdates, reportPending, sectionLock, verifiedPrune, type UpdateRow } from './replay.js';
 
 const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
 
@@ -77,7 +77,7 @@ export async function persistCrdtUpdate(
         .onConflictDoUpdate({ target: [states.documentId, states.sectionId], set: value })
         .returning({ crdtState: states.crdtState });
     };
-    const prune = (tx: typeof db) => tx.delete(updates).where(and(log, inArray(updates.id, verified)));
+    const prune = (tx: typeof db) => verifiedPrune(tx, documentId, sectionId, verified);
 
     const seq = dbDriver === 'postgres'
       ? await db.transaction(async (tx: typeof db) => {
@@ -91,7 +91,11 @@ export async function persistCrdtUpdate(
           if (inserted?.id !== incoming.id) throw new Error('Failed to store CRDT update');
           const [stored] = await save(tx, current?.clock ?? 0);
           checkStored(stored, newState);
-          if (verified.length) await prune(tx);
+          if (verified.length) {
+            const { mark, remove, check } = prune(tx);
+            await mark;
+            check((await remove.returning({ id: updates.id })).length);
+          }
           return seq;
         })
       : db.transaction((tx: typeof db) => {
@@ -101,7 +105,11 @@ export async function persistCrdtUpdate(
           const { seq } = next(tx).get();
           if (insert(tx, seq).get()?.id !== incoming.id) throw new Error('Failed to store CRDT update');
           checkStored(save(tx, current?.clock ?? 0).get(), newState);
-          if (verified.length) prune(tx).run();
+          if (verified.length) {
+            const { mark, remove, check } = prune(tx);
+            mark.run();
+            check(remove.run().changes);
+          }
           return BigInt(seq);
         }, { behavior: 'immediate' });
 

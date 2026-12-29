@@ -117,3 +117,18 @@ export async function replayUpdates(
   }
   return { state, applied, pending: remaining };
 }
+
+// Both statements must run after checkStored inside the same transaction. Even
+// a legacy replica with BYPASSRLS hits the deletion trigger without this mark.
+export function verifiedPrune(tx: typeof db, documentId: string, sectionId: string, ids: string[]) {
+  const u = schema.sectionCrdtUpdates;
+  const selected = and(eq(u.documentId, documentId), eq(u.sectionId, sectionId), inArray(u.id, ids));
+  return {
+    mark: tx.update(u).set({ pendingHash: 'verified-prune' }).where(and(selected, replayable())),
+    remove: tx.delete(u).where(and(selected, eq(u.pendingHash, 'verified-prune'))),
+    check(count: number) {
+      if (count !== ids.length) throw new Error(`CRDT prune expected ${ids.length} rows, deleted ${count}`);
+      return count;
+    },
+  };
+}

@@ -313,3 +313,19 @@ it('rolls back the SQLite log insert if the state upsert fails', { skip: Boolean
   assert.deepEqual(await read('rollback'), { text: 'original', clock: 1, pending: 1 });
   assert.deepEqual(await retained('rollback'), []);
 });
+
+it('blocks legacy compaction and six-hour cleanup after a pending acknowledgement', async () => {
+  const sid = 'deploy-overlap';
+  await persistCrdtUpdate('doc', sid, base, 'owner');
+  const orphan = crdt_make_incremental_update(crdt_apply_update(base, a), ' later');
+  await assert.rejects(persistCrdtUpdate('doc', sid, orphan, 'owner'),
+    (err: unknown) => err instanceof PendingCrdtUpdate && err.stored);
+  const [row] = await db.select().from(updates).where(eq(updates.sectionId, sid)).orderBy(updates.seq).offset(1).limit(1);
+  // Legacy compaction targets IDs, cleanup targets a sequence range.
+  await assert.rejects(async () => db.delete(updates).where(eq(updates.id, row.id)));
+  await assert.rejects(async () => db.delete(updates).where(sql`section_id = ${sid} AND seq < 99`));
+  assert.deepEqual(await retained(sid), [orphan]);
+  const { newState } = await persistCrdtUpdate('doc', sid, a, 'owner');
+  assert.equal(crdt_get_text(newState), 'original edit-A later');
+  assert.equal(await compactSection('doc', sid), 2);
+});
