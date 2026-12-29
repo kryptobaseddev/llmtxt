@@ -69,8 +69,8 @@ pub enum RetentionTier {
 
 /// A single retention policy definition.
 ///
-/// Policies are typically loaded from `docs/compliance/pii-inventory.md` at
-/// server startup and applied nightly by the retention job.
+/// Use [`canonical_policies`] for the default policies or supply a custom
+/// policy for each table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetentionPolicy {
     /// Human-readable name (e.g., `"audit_logs"`, `"sessions"`).
@@ -224,9 +224,6 @@ pub fn retention_apply_wasm(rows_json: &str, policy_json: &str, now_ms: f64) -> 
 // ── Default policies (canonical PII inventory) ────────────────────────────────
 
 /// Returns the canonical retention policies for all PII tiers in LLMtxt.
-///
-/// These are the authoritative defaults referenced by `docs/compliance/pii-inventory.md`.
-/// The retention job loads these at startup.
 pub fn canonical_policies() -> Vec<RetentionPolicy> {
     vec![
         RetentionPolicy {

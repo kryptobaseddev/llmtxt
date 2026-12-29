@@ -82,7 +82,7 @@ required. The `decompress()` function inspects the first 4 bytes:
 - Backend adds 4 new tests (703 total passing).
 
 ### Documentation
-- `docs/security/headers.md` updated to reflect the new `style-src` / `font-src`
+- Updated the archived security headers guide to reflect the new `style-src` / `font-src`
   policies, list the new test files, and document the CSRF client architecture
   (token cache, single-flight, retry semantics).
 

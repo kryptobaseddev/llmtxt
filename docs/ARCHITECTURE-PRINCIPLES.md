@@ -115,12 +115,11 @@ NAPI-RS bindings are deferred. Reactivation trigger: benchmark evidence that WAS
 
 ## Principle 3 — apps/backend is a Deployment, Not a Product
 
-The hosted api.llmtxt.my is **one possible deployment** of the SDK. It exists to:
-- Provide a reference HTTP transport
-- Host the canonical public instance
-- Drive the frontend at www.llmtxt.my
+The archived service was **one possible deployment** of the SDK. It provided
+a reference HTTP transport and served the public web app. Integrators supply
+their own server address, such as `https://your-server.example`.
 
-It does **NOT** own any logic that another backend integrator would want. Everything agent-facing is in the SDK.
+Everything agent-facing is in the SDK.
 
 ### What this means practically
 

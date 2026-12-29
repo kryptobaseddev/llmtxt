@@ -6,7 +6,6 @@
  * postgres and drizzle-orm peers to use this backend.
  *
  * @see packages/llmtxt/src/core/backend.ts for the full interface definition.
- * @see docs/specs/T353-backend-coverage-map.md for the route→method mapping.
  *
  * @module
  */

@@ -105,7 +105,7 @@ in T386.
   Agent D (Local) ────── Agent E (Local)
 ```
 
-The server (`api.llmtxt.my`, PostgresBackend) MAY participate as a mesh peer
+The server (`https://your-server.example`, PostgresBackend) MAY participate as a mesh peer
 in hybrid mode (P3 Phase 3 spec, DR-P3-06).
 
 **Use when**: Offline-first P2P collaboration, air-gapped environments, small
@@ -143,7 +143,7 @@ export interface StandaloneConfig {
 export interface HubSpokeConfig {
   topology: 'hub-spoke';
   /**
-   * URL of the hub API instance (e.g. 'https://api.llmtxt.my').
+   * URL of the hub API instance (e.g. 'https://your-server.example').
    * REQUIRED — validation MUST fail fast if absent.
    */
   hubUrl: string;

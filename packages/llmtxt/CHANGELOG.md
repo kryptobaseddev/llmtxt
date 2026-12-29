@@ -68,8 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Developer Experience & Ecosystem (T766-T768)
 
-- **T766**: Auto-generated Postman v2.1 collection (93 requests / 31 folders) under `docs/api/postman/`; CI regenerates on `openapi.json` change.
-- **T767**: Error catalog (`docs/api/error-codes.md`) — 113 error codes across 12 HTTP status codes.
+- **T766**: CI generated the archived Postman v2.1 collection (93 requests / 31 folders) from the OpenAPI schema.
+- **T767**: The archived error catalog covered 113 error codes across 12 HTTP status codes.
 - **T768**: OpenAPI prod fix — `/openapi.json` and `/docs/api` now return 200 on prod (image copy added); 76 paths, 93 operations, 0 validation errors.
 
 ### Added — Aggregate Documentation (T770)
@@ -162,7 +162,7 @@ All subpaths are tree-shakeable and covered by a dedicated contract test suite.
 
 ### Added — Strict Release Runbook (T158)
 
-- `docs/RELEASE-RUNBOOK.md`: gate-by-gate checklist (migrations verified, CI green, npm dry-run, crates.io dry-run, changelog entry, git tag, publish).
+- The archived release runbook included a gate-by-gate checklist (migrations verified, CI green, npm dry-run, crates.io dry-run, changelog entry, git tag, publish).
 - CI enforces CHANGELOG entry presence before any publish step.
 
 ### Added — OpenAPI 3.1 (T169)
@@ -200,10 +200,10 @@ All subpaths are tree-shakeable and covered by a dedicated contract test suite.
 
 ### Added — SOC 2 Type 1 Readiness (T184/T185/T188)
 
-- Sub-processor list published at `docs/legal/sub-processors.md`.
-- Data Processing Agreement (DPA) template at `docs/legal/dpa-template.md`.
+- Published a sub-processor list for the hosted service.
+- Added a Data Processing Agreement (DPA) template for the hosted service.
 - Data residency controls: `DATA_RESIDENCY_REGION` env var routes Postgres connections and S3 bucket writes to a named region.
-- `docs/compliance/soc2-readiness.md` documents control mapping against TSC CC6–CC9.
+- The archived SOC 2 readiness guide mapped controls to TSC CC6–CC9.
 
 ### Added — Monetization Foundation (T009/T010/T011)
 
