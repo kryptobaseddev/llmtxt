@@ -91,6 +91,96 @@ fn build_atlas_fixture() -> (PackTables, Vec<u8>, Vec<RefEdgeRow>, [u8; 32], [u8
     (tables, flat, host_refs, sha1_v1, sha1_v2)
 }
 
+fn fragment_fixture(text: &str) -> (IndexWeb, PackReader) {
+    let mut builder = PackBuilder::new(PackOptions::live());
+    builder.add_version(
+        "T875",
+        "alpha",
+        "v1",
+        None,
+        "text/markdown",
+        text.as_bytes().to_vec(),
+    );
+    let (tables, _) = builder.build_tables().unwrap();
+    let web = IndexWeb::rebuild(&tables, &[], None, &Limits::default()).unwrap();
+    (web, PackReader::from_tables(tables).unwrap())
+}
+
+#[test]
+fn t902_c_titles_are_not_chunk_numbers() {
+    let expected = "## cache policy\nBody.\n";
+    let (web, mut reader) = fragment_fixture(&format!("Intro.\n{expected}## c9999\nTail.\n"));
+    for title in ["cache policy", "cache-policy", "h-cache-policy"] {
+        let addr = format!("T875/alpha@v1#{title}");
+        let res = read_address(
+            &web,
+            &mut reader,
+            &addr,
+            4096,
+            None,
+            None,
+            &Limits::default(),
+        );
+        assert_eq!(res.stop_reason, StopReason::Complete, "{addr}");
+        assert_eq!(res.bytes, expected.as_bytes());
+    }
+    let missing = read_address(
+        &web,
+        &mut reader,
+        "T875/alpha#c9999",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(missing.stop_reason, StopReason::NotFound);
+}
+
+#[test]
+fn t902_numbered_sections_follow_literal_h2_boundaries() {
+    // The expected bytes are fixed independently of the LMD scanner.
+    let first = "## Notes\nOne.\n# Still here\n~~~\n";
+    let second = "## Notes\nInside a fence.\n~~~\n";
+    for intro in ["", "Preamble.\n"] {
+        let (web, mut reader) = fragment_fixture(&format!("{intro}{first}{second}## End\n"));
+        for (id, expected) in [("s1", first), ("s2", second), ("h-notes~2", second)] {
+            let addr = format!("T875/alpha#{id}");
+            let res = read_address(
+                &web,
+                &mut reader,
+                &addr,
+                4096,
+                None,
+                None,
+                &Limits::default(),
+            );
+            assert_eq!(res.stop_reason, StopReason::Complete, "{addr}");
+            assert_eq!(res.bytes, expected.as_bytes(), "{addr}");
+            assert_eq!(res.sha256, Some(sha256_bytes(expected.as_bytes())));
+        }
+    }
+}
+
+#[test]
+fn t902_outline_and_links_reject_another_pack() {
+    let (tables, _, refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &refs, None, &Limits::default()).unwrap();
+    let (_, reader) = fragment_fixture("Same document id, different pack.");
+    assert_ne!(web.pack_digest, reader.pack_digest());
+    let out = outline(&web, "T875/alpha", None, None, 4096, None);
+    let forward = links(&web, "T875/alpha", None, None, 4096, None);
+    let reverse = backlinks(&web, "T875/alpha", None, None, 4096, None);
+    assert_eq!(
+        [out.stop_reason, forward.stop_reason, reverse.stop_reason],
+        [StopReason::Error; 3]
+    );
+    for error in [out.error, forward.error, reverse.error] {
+        assert!(error.unwrap().contains("pack_digest mismatch"));
+    }
+    assert!(out.entries.is_empty() && forward.items.is_empty() && reverse.items.is_empty());
+    assert_eq!(reader.blocks_decoded(), 0);
+}
+
 #[test]
 fn index_web_rebuild_equals_stored_rows_and_pack_digest() {
     let (tables, flat, host_refs, _, _) = build_atlas_fixture();
