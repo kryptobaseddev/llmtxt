@@ -1,6 +1,8 @@
 //! Caller IDs are external to the document. Validate the entire snapshot before
 //! using a single anchor, then return a map tied to the edited bytes.
-use super::{Block, EditConflict, Rewrite, SectionEdit, Span, SpanChange, edit, scan};
+use super::{
+    Block, EditConflict, ReferenceKind, Rewrite, SectionEdit, Span, SpanChange, edit, scan,
+};
 use crate::hash_content;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
@@ -89,9 +91,19 @@ impl BlockIdMap {
         source: &str,
         mapping: &BTreeMap<K, V>,
     ) -> Result<TrackedEdit<Rewrite>, EditConflict> {
+        self.rewrite_references_in(source, ReferenceKind::Link, None, mapping)
+    }
+
+    pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
+        &self,
+        source: &str,
+        kind: ReferenceKind,
+        scheme: Option<&str>,
+        mapping: &BTreeMap<K, V>,
+    ) -> Result<TrackedEdit<Rewrite>, EditConflict> {
         let doc = scan(source);
         self.validate(source, &doc.blocks)?;
-        self.track_rewrite(edit::rewrite(source, mapping, doc.references))
+        self.track_rewrite(edit::rewrite(source, mapping, doc.references, kind, scheme)?)
     }
 
     pub(super) fn track_rewrite(
@@ -123,13 +135,7 @@ impl BlockIdMap {
             .into_iter()
             .find(|s| s.id.as_ref() == section_id)
             .ok_or(EditConflict::UnknownSection)?;
-        let edit = edit::replace(
-            source,
-            section.span,
-            section.sha256,
-            new_text,
-            expected_sha256,
-        )?;
+        let edit = edit::replace_section(source, section, new_text, expected_sha256)?;
         let after = scan(&edit.source);
         let change = SpanChange::from(&edit);
         let unchanged = source == edit.source;
@@ -227,7 +233,7 @@ fn project<'a>(span: &Span, changes: &[SpanChange], blocks: &'a [Block]) -> Dest
 }
 
 // A section replacement has no per-block operation log. Match exact, unique
-// moves first. Only a single remaining one-to-one replacement is identifiable.
+// moves only. Unmatched insertions never inherit a removed block’s ID.
 fn section_moves<'a>(
     old: &[Block],
     new: &'a [Block],
@@ -243,21 +249,19 @@ fn section_moves<'a>(
         groups
     }
     let before = by_hash(old, &change.old_span);
-    let mut after = by_hash(new, &change.new_span);
+    let after = by_hash(new, &change.new_span);
     let mut moves = HashMap::new();
     let mut unmatched = Vec::new();
     // Extra copies or a replacement merged across the section boundary may
     // also be the result of an edit to an otherwise unmatched block.
-    let mut lost_copies = false;
     let mut extra_candidates = new.iter().any(|b| {
         b.span.start < change.new_span.end
             && change.new_span.start < b.span.end
             && (b.span.start < change.new_span.start || b.span.end > change.new_span.end)
     });
     for (hash, originals) in before {
-        if let Some(candidates) = after.remove(hash) {
+        if let Some(candidates) = after.get(hash) {
             extra_candidates |= candidates.len() > originals.len();
-            lost_copies |= candidates.len() < originals.len();
             let dest = match (originals.as_slice(), candidates.as_slice()) {
                 ([_], [b]) => Destination::Block(b),
                 _ => Destination::Ambiguous,
@@ -269,11 +273,10 @@ fn section_moves<'a>(
             unmatched.extend(originals);
         }
     }
-    let mut added = after.into_values().flatten();
-    let dest = match (unmatched.len(), added.next(), added.next()) {
-        (_, None, _) if !extra_candidates => Destination::Deleted,
-        (1, Some(block), None) if !extra_candidates && !lost_copies => Destination::Block(block),
-        _ => Destination::Ambiguous,
+    let dest = if extra_candidates {
+        Destination::Ambiguous
+    } else {
+        Destination::Deleted
     };
     for block in unmatched {
         moves.insert(block.span.start, dest);

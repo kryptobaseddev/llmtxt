@@ -1,8 +1,9 @@
 //! Checked wikilinks carry an immutable version and the exact UTF-8 range
 //! of a passage in that version. Nothing here searches a newer document.
-use super::{Reference, Resolver, Span, scan};
+use super::{DiagnosticCode, ExpandOptions, Reference, Resolver, Span, expand::Expansion, scan};
 use crate::hash_content;
 use serde::Serialize;
+use std::sync::Arc;
 
 /// An AKB counter must round-trip through a JavaScript safe integer. Digest
 /// pins are opaque even when every digit happens to be decimal.
@@ -59,6 +60,20 @@ impl<'a> Reference<'a> {
     }
 }
 
+/// A literal at-sign is valid in ordinary wikilink titles, email addresses
+/// and dotted package versions. Reserved namespaces never fall back.
+pub(super) fn ordinary_at(base: &str, suffix: &str) -> bool {
+    if base.starts_with("ref:") || base.starts_with("project:") || base.contains('@') {
+        return false;
+    }
+    base.is_empty()
+        || base.contains(char::is_whitespace)
+        || suffix.contains('.') && suffix.split('.').all(|s| !s.is_empty())
+        || !suffix.is_empty()
+            && !suffix.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-'))
+            && !digest(suffix)
+}
+
 /// Only plain LMD permits symbolic revisions. A malformed numeric pin must
 /// never be interpreted as a symbolic or unpinned address.
 pub(super) fn valid_revision(base: &str, revision: &str) -> bool {
@@ -113,11 +128,6 @@ impl<'a> Passage<'a> {
             end_span,
         })
     }
-
-    pub(super) fn verify<'t>(&self, text: &'t str) -> Option<&'t str> {
-        text.get(self.bytes.clone())
-            .filter(|s| hash_content(s) == self.sha256)
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -171,9 +181,12 @@ pub enum RevisionState {
 pub enum CitationStatus {
     Current,
     Changed,
-    Replaced { successor: String },
+    Replaced { successor: Arc<str> },
     Missing,
     PassageNotFound,
+    DigestMismatch,
+    ResolutionLimit,
+    ByteLimit,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,38 +195,32 @@ pub struct CheckedCitation<'a> {
     pub span: Span,
     pub status: CitationStatus,
     /// Only the verified passage, including when the pin is outdated.
-    pub text: Option<String>,
+    pub text: Option<Arc<str>>,
 }
 
-pub(super) fn target(resolver: &dyn Resolver, r: &Reference<'_>) -> Option<CitationTarget> {
-    resolver
-        .resolve_citation(r)
-        .filter(|t| Some(t.revision.as_str()) == r.revision)
-}
-
-/// Check each fingerprinted link in source order. Stream results so repeated
-/// citations cannot force the engine to retain every resolved passage.
+/// Stream fingerprinted passages and whole-document digest pins. The
+/// bounded cache and all authority decisions expire with this iterator.
 pub fn check_citations<'a>(
     source: &'a str,
     resolver: &'a dyn Resolver,
 ) -> impl Iterator<Item = CheckedCitation<'a>> {
+    let mut state = Expansion::new(resolver, ExpandOptions::default(), source.len(), true);
     scan(source).references.into_iter().filter_map(move |r| {
-        let passage = r.passage.as_ref()?;
-        let (status, text) = match target(resolver, &r) {
-            None => (CitationStatus::Missing, None),
-            Some(doc) => match passage.verify(&doc.text) {
-                None => (CitationStatus::PassageNotFound, None),
-                Some(text) => (
-                    match doc.state {
-                        RevisionState::Current => CitationStatus::Current,
-                        RevisionState::Changed => CitationStatus::Changed,
-                        RevisionState::Replaced { successor } => {
-                            CitationStatus::Replaced { successor }
-                        }
-                    },
-                    Some(text.to_owned()),
-                ),
-            },
+        if r.passage.is_none() && !matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
+            return None;
+        }
+        let (status, text) = match state.lookup(&r) {
+            Ok(result) => (result.status, result.text),
+            Err(code) => (
+                match code {
+                    DiagnosticCode::PassageNotFound => CitationStatus::PassageNotFound,
+                    DiagnosticCode::DigestMismatch => CitationStatus::DigestMismatch,
+                    DiagnosticCode::ResolutionLimit => CitationStatus::ResolutionLimit,
+                    DiagnosticCode::ByteLimit => CitationStatus::ByteLimit,
+                    _ => CitationStatus::Missing,
+                },
+                None,
+            ),
         };
         Some(CheckedCitation {
             address: r.address,
@@ -222,4 +229,53 @@ pub fn check_citations<'a>(
             text,
         })
     })
+}
+
+/// A candidate from the host's authorized snapshot. The address identifies
+/// this particular revision, even when two records have the same subject.
+#[derive(Debug)]
+pub struct SubjectRecord<'a> {
+    pub subject: &'a str,
+    pub scope: &'a str,
+    pub address: &'a str,
+    pub target: &'a CitationTarget,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SubjectLookup<'a> {
+    Missing,
+    Found {
+        address: &'a str,
+        revision: &'a str,
+        text: &'a str,
+    },
+    Conflict {
+        addresses: Vec<&'a str>,
+    },
+}
+
+/// Match both keys exactly. Never pick a winner by version or input order.
+pub fn lookup_subject<'a>(
+    records: &[SubjectRecord<'a>],
+    subject: &str,
+    scope: &str,
+) -> SubjectLookup<'a> {
+    let mut live = records.iter().filter(|r| {
+        r.subject == subject && r.scope == scope && matches!(r.target.state, RevisionState::Current)
+    });
+    let Some(first) = live.next() else {
+        return SubjectLookup::Missing;
+    };
+    let Some(second) = live.next() else {
+        return SubjectLookup::Found {
+            address: first.address,
+            revision: &first.target.revision,
+            text: &first.target.text,
+        };
+    };
+    let mut addresses = vec![first.address, second.address];
+    addresses.extend(live.map(|r| r.address));
+    addresses.sort_unstable();
+    SubjectLookup::Conflict { addresses }
 }

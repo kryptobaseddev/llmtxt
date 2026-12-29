@@ -25,12 +25,13 @@ pub use agent::{AgentViewOptions, agent_view, from_agent_view};
 pub use blocks::{Block, BlockKind, Fence};
 pub use citations::{
     AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, Passage, RevisionState,
-    check_citations, cite,
+    SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
 };
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
-    component_manifest, edit_block, edit_section, rewrite_references,
+    component_manifest, edit_block, edit_block_at, edit_section, rewrite_references,
+    rewrite_references_in,
 };
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
@@ -140,6 +141,7 @@ pub struct Component<'a> {
 pub enum DiagnosticCode {
     Missing,
     PassageNotFound,
+    DigestMismatch,
     DuplicateBlockId,
     ResolutionLimit,
     UnsafeUrl,
@@ -198,6 +200,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
 mod agent_tests;
 #[cfg(test)]
 mod citation_tests;
+#[cfg(test)]
+mod edit_review;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
