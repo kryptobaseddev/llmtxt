@@ -271,46 +271,56 @@ impl Store {
     // Compare against private source data without including any of it in receipts.
     pub fn leaks(&self, host: &Host, req: &Request, output: &str) -> Vec<&'static str> {
         let mut leaks = Vec::new();
-        let Some(doc) = host.pin.as_deref().and_then(|id| self.version(id).ok()) else {
-            return leaks;
-        };
-        if output.contains(&doc.doc_uid)
-            || output.contains(&doc.version_uid)
-            || doc.decision_id.as_ref().is_some_and(|d| output.contains(d))
-        {
-            leaks.push("document identity");
-        }
-        if output.contains(&doc.source_sha256)
-            || doc
-                .artifact_sha256
-                .as_ref()
-                .is_some_and(|h| output.contains(h))
-        {
-            leaks.push("source or artifact digest");
-        }
-        let fields = doc
-            .fields
-            .iter()
-            .flat_map(|v| v.as_object())
-            .flat_map(|map| map.values());
-        let sections = doc.sections.iter().flatten().map(|s| &s[&req.field]);
-        for text in fields.chain(sections).filter_map(Value::as_str) {
-            if output.contains(text) || output.contains(&hash_content(text)) {
-                leaks.push("field text or field digest");
+        let origin = host.pin.as_deref();
+        let resolved = host
+            .resolved_version_uid
+            .as_deref()
+            .filter(|id| Some(*id) != origin);
+        for id in origin.into_iter().chain(resolved) {
+            if output.contains(id) {
+                leaks.push("version identity");
             }
-            let n = text.len();
-            if [
-                format!("{n} bytes"),
-                format!("length\":{n}"),
-                format!("bytes\":{n}"),
-                format!("size\":{n}"),
-                format!("length=\\\"{n}"),
-                format!("size=\\\"{n}"),
-            ]
-            .iter()
-            .any(|marker| output.contains(marker))
+            let Ok(doc) = self.version(id) else { continue };
+            if output.contains(&doc.doc_uid)
+                || doc
+                    .citation()
+                    .is_some_and(|citation| output.contains(&citation))
+                || doc.decision_id.as_ref().is_some_and(|d| output.contains(d))
             {
-                leaks.push("field length");
+                leaks.push("document identity");
+            }
+            if output.contains(&doc.source_sha256)
+                || doc
+                    .artifact_sha256
+                    .as_ref()
+                    .is_some_and(|h| output.contains(h))
+            {
+                leaks.push("source or artifact digest");
+            }
+            let fields = doc
+                .fields
+                .iter()
+                .flat_map(|v| v.as_object())
+                .flat_map(|map| map.values());
+            let sections = doc.sections.iter().flatten().map(|s| &s[&req.field]);
+            for text in fields.chain(sections).filter_map(Value::as_str) {
+                if output.contains(text) || output.contains(&hash_content(text)) {
+                    leaks.push("field text or field digest");
+                }
+                let n = text.len();
+                if [
+                    format!("{n} bytes"),
+                    format!("length\":{n}"),
+                    format!("bytes\":{n}"),
+                    format!("size\":{n}"),
+                    format!("length=\\\"{n}"),
+                    format!("size=\\\"{n}"),
+                ]
+                .iter()
+                .any(|marker| output.contains(marker))
+                {
+                    leaks.push("field length");
+                }
             }
         }
         leaks

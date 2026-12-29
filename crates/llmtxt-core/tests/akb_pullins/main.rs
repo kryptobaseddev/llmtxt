@@ -97,7 +97,51 @@ fn revision(args: &[&str]) -> Result<String, &'static str> {
     Ok(id)
 }
 
+// Run on public CI even when there is no private fixture.
+fn successor_leak_control() {
+    let doc = |id: &str| {
+        json!({
+            "project":"demo", "docUid":format!("doc-{id}"), "docVersion":1, "versionUid":format!("version-{id}"),
+            "key":format!("key-{id}"), "projectionRev":1, "decisionId":format!("decision-{id}"),
+            "fields":{"body":format!("text-{id}")}, "sourceSha256":format!("source-{id}"),
+            "artifactSha256":format!("artifact-{id}")
+        })
+    };
+    let store: Store = serde_json::from_value(json!({
+        "sources":[doc("v1"),doc("v2")], "decisionSnapshots":{}, "predecessors":{}
+    }))
+    .unwrap();
+    let req: Request = serde_json::from_value(json!({
+        "actor":"reader","project":"demo","target":"[[project:demo/key-v1@1]]",
+        "field":"body","purpose":"follow-current"
+    }))
+    .unwrap();
+    for pin in [Some("version-v1"), Some("missing"), None] {
+        let host: Host = serde_json::from_value(json!({
+            "snapshot":"current","outcome":"deny","pin":pin,"resolvedVersionUid":"version-v2"
+        }))
+        .unwrap();
+        assert!(store.leaks(&host, &req, "…").is_empty());
+        for leak in [
+            "version-v2",
+            "doc-v2",
+            "project:demo/key-v2@1",
+            "decision-v2",
+            "text-v2",
+            "source-v2",
+            "artifact-v2",
+            &llmtxt_core::hash_content("text-v2"),
+        ] {
+            assert!(
+                !store.leaks(&host, &req, leak).is_empty(),
+                "missed successor leak"
+            );
+        }
+    }
+}
+
 fn main() -> Result<(), &'static str> {
+    successor_leak_control();
     // Independent synthetic controls exercise the checksum and the parser.
     let wrong_digest = matches!(load(b"{}"), Err("pull-in fixture SHA-256 mismatch"));
     let malformed = matches!(parse(b"{"), Err("malformed pull-in fixture"));
