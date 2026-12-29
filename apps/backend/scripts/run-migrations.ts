@@ -25,6 +25,10 @@ const DB_URL = process.env.DATABASE_URL || './data.db';
 const isPostgres =
   DB_URL.startsWith('postgres://') || DB_URL.startsWith('postgresql://');
 
+if (process.argv.includes('--postgres') && !isPostgres) {
+  throw new Error('db:migrate:pg requires a PostgreSQL DATABASE_URL');
+}
+
 const MIGRATIONS_FOLDER = path.resolve(
   __dirname,
   isPostgres ? '../src/db/migrations-pg' : '../src/db/migrations',

@@ -16,14 +16,10 @@
 import crypto from 'node:crypto';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { asc, isNotNull } from 'drizzle-orm';
 import * as schema from '../src/db/schema-pg.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATIONS_FOLDER = path.resolve(__dirname, '../src/db/migrations-pg');
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -62,7 +58,12 @@ async function main() {
   const db = drizzle(client, { schema });
 
   console.log('[ci-audit-chain] Applying migrations...');
-  await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+  // Use the deploy runner. Drizzle wraps concurrent index builds in a transaction.
+  const runner = fileURLToPath(new URL('./run-migrations.ts', import.meta.url));
+  execFileSync(process.execPath, ['--import', 'tsx/esm', runner, '--postgres'], {
+    env: { ...process.env, DATABASE_URL: dbUrl },
+    stdio: 'inherit',
+  });
 
   // ── Seed 10 audit log rows with correct chain ────────────────────────────
   console.log('[ci-audit-chain] Seeding 10 audit events...');

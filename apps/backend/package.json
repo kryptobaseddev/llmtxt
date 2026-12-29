@@ -15,7 +15,7 @@
     "db:studio": "drizzle-kit studio",
     "test": "node --import tsx/esm --test src/__tests__/*.test.ts",
     "db:generate:pg": "drizzle-kit generate --config=drizzle-pg.config.ts",
-    "db:migrate:pg": "drizzle-kit migrate --config=drizzle-pg.config.ts",
+    "db:migrate:pg": "node --import tsx/esm scripts/run-migrations.ts --postgres",
     "db:push:pg": "drizzle-kit push --config=drizzle-pg.config.ts",
     "forge:check": "pnpm -w exec forge-ts check",
     "forge:test": "pnpm -w exec forge-ts test",
