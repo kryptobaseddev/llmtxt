@@ -62,7 +62,7 @@ import type { FastifyInstance } from "fastify";
 import { auth } from "../auth.js";
 import { loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
 import { compactSection } from "../crdt/compaction.js";
-import { pendingRows, replayUpdates, reportPending } from "../crdt/replay.js";
+import { InvalidCrdtUpdate, pendingRows, replayUpdates, reportPending } from "../crdt/replay.js";
 import {
 	crdt_diff_update,
 	crdt_encode_state_as_update,
@@ -367,9 +367,9 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 			// ── Load section state via backendCore ────────────────────────────────
 			const crdtState = await app.backendCore.getCrdtState(slug, sid);
 			const rows = await pendingRows(slug, sid);
-			const replay = await replayUpdates(Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows);
+			const replay = await replayUpdates(slug, sid, Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows);
 			let serverState = replay.state;
-			const unresolved = rows.length - replay.applied.length;
+			const unresolved = replay.pending.length;
 			if (unresolved) reportPending(slug, sid, unresolved);
 
 			// ── Register session ───────────────────────────────────────────────────
@@ -473,6 +473,10 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 						// Include retained operations unlocked by this write, even from another session.
 						broadcast = crdt_diff_update(serverState, previous);
 					} catch (err) {
+						if (err instanceof InvalidCrdtUpdate) {
+							socket.send(Buffer.from(JSON.stringify({ type: "crdt_status", status: "invalid_update", stored: false, applied: false })));
+							return;
+						}
 						if (err instanceof PendingCrdtUpdate) {
 							socket.send(Buffer.from(JSON.stringify({ type: "crdt_status", ...err.status })));
 							socket.send(framed(SYNC_STEP_1, crdt_state_vector(err.state)));

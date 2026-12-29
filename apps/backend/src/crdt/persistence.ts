@@ -42,7 +42,7 @@ export async function persistCrdtUpdate(
     const base = (await loadSectionState(documentId, sectionId))?.crdtState;
     const retained: UpdateRow[] = await pendingRows(documentId, sectionId);
     const incoming: UpdateRow = { id: crypto.randomUUID(), updateBlob, pendingHash: null };
-    const { state, applied } = await replayUpdates(base ?? Buffer.alloc(0), [incoming, ...retained]);
+    const { state, applied } = await replayUpdates(documentId, sectionId, base ?? Buffer.alloc(0), retained, incoming);
     const newState = state.length ? state : crdt_new_doc();
     const deferred = !applied.includes(incoming);
     const verified = applied.filter(row => row !== incoming).map(row => row.id);

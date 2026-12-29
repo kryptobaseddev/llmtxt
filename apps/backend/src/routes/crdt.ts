@@ -36,6 +36,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import { PendingCrdtUpdate } from '../crdt/persistence.js';
+import { InvalidCrdtUpdate } from '../crdt/replay.js';
 import { crdt_diff_update, crdt_state_vector } from '../crdt/primitives.js';
 import { requireAuth } from '../middleware/auth.js';
 import { publishCrdtUpdate } from '../realtime/redis-pubsub.js';
@@ -176,6 +177,9 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
           agentId: request.user!.id,
         });
       } catch (err) {
+        if (err instanceof InvalidCrdtUpdate) {
+          return reply.status(400).send({ status: 'invalid_update', stored: false, applied: false });
+        }
         if (!(err instanceof PendingCrdtUpdate)) throw err;
         return reply.status(err.stored ? 202 : 429).send({
           ...err.status,

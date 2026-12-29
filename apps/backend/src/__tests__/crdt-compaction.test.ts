@@ -23,7 +23,7 @@ if (pg) {
 const { db, schema, sqlite } = await import('../db/index.js');
 const { MAX_PENDING_ROWS, PendingCrdtUpdate, loadSectionState, persistCrdtUpdate } = await import('../crdt/persistence.js');
 const { pendingRows } = await import('../crdt/replay.js');
-const { crdtPendingTotal } = await import('../middleware/metrics.js');
+const { crdtPendingTotal, crdtQuarantinedTotal } = await import('../middleware/metrics.js');
 const { compactSection } = await import('../crdt/compaction.js');
 const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
 
@@ -107,10 +107,23 @@ it('prunes only verified rows, then compacts retained edits when their dependenc
   assert.deepEqual(await read('pending'), { text: expected, clock: 0, pending: 0 });
 });
 
-it('aborts compaction on corruption rather than treating it as missing history', async () => {
-  await seed('corrupt', [a, Buffer.from('invalid')]);
-  await assert.rejects(compactSection('doc', 'corrupt'));
-  assert.deepEqual(await read('corrupt'), { text: 'original', clock: 2, pending: 2 });
+it('isolates undecodable legacy rows without losing bytes or blocking a valid write', async () => {
+  const observed = async () => (await crdtQuarantinedTotal.get()).values[0].value;
+  const before = await observed();
+  const corrupt = Buffer.from('invalid');
+  await seed('corrupt', [corrupt, a, Buffer.alloc(0)]);
+  const { newState } = await persistCrdtUpdate('doc', 'corrupt', b, 'owner');
+  assert.equal(crdt_get_text(newState), crdt_get_text(crdt_apply_update(crdt_apply_update(base, a), b)));
+  assert.equal(await observed(), before + 2);
+  assert.equal(await compactSection('doc', 'corrupt'), 1);
+  assert.equal(await compactSection('doc', 'corrupt'), 0);
+  assert.equal(await observed(), before + 2);
+  const rows = await db.select().from(updates).where(eq(updates.sectionId, 'corrupt')).orderBy(updates.seq);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].pendingHash, 'quarantined');
+  assert.deepEqual(Buffer.from(rows[0].updateBlob), corrupt);
+  assert.equal(rows[1].updateBlob.length, 0);
+  await assert.rejects(persistCrdtUpdate('doc', 'corrupt', corrupt, 'owner'), /Invalid Loro update/);
 });
 
 it('keeps a damaged WS section connected and heals it from an authorized SyncStep2', async (t) => {
@@ -120,7 +133,7 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
   const client = crdt_apply_update(base, a);
   const orphan = crdt_make_incremental_update(client, ' dependent');
   const live = crdt_make_incremental_update(crdt_apply_update(client, orphan), ' live');
-  await seed('ws', [orphan]);
+  await seed('ws', [Buffer.from('undecodable'), orphan]);
   const observed = async () => (await crdtPendingTotal.get()).values[0].value;
   const before = await observed();
 
@@ -166,9 +179,9 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
     await handlers.message(Buffer.concat([Buffer.from([2]), diff]));
     const text = 'original edit-A dependent live';
     assert.deepEqual(await retained('ws'), []);
-    assert.deepEqual(await read('ws'), { text, clock: 1, pending: 1 });
+    assert.equal((await read('ws')).text, text);
     assert.equal(await compactSection('doc', 'ws'), 1);
-    assert.deepEqual(await read('ws'), { text, clock: 0, pending: 0 });
+    assert.deepEqual(await read('ws'), { text, clock: 0, pending: 1 });
     assert.equal(socket.close.mock.callCount(), 0);
     assert.equal(crdt_get_text(crdt_apply_update(base, frames.at(-1)!.subarray(1))), text);
   } finally {
@@ -226,6 +239,7 @@ it('reports retained HTTP posts and publishes all edits when the dependency arri
     server, params: { slug: 'doc', sid }, user: { id: 'owner' }, body: { updateBase64: blob.toString('base64') },
   }, { status: (code: number) => ({ send: (body: object) => ({ code, ...body }) }) });
   try {
+    assert.equal((await send(Buffer.from('invalid'))).code, 400);
     const deferred = await send(orphan);
     assert.deepEqual(deferred, {
       code: 202, status: 'pending_dependencies', stored: true, applied: false,

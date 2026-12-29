@@ -1,8 +1,8 @@
 import { setImmediate } from 'node:timers/promises';
-import { and, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { logger } from '../lib/logger.js';
-import { crdtPendingTotal } from '../middleware/metrics.js';
+import { crdtPendingTotal, crdtQuarantinedTotal } from '../middleware/metrics.js';
 import { crdt_apply_update, crdt_merge_updates } from './primitives.js';
 
 export function sectionLock(documentId: string, sectionId: string) {
@@ -38,26 +38,35 @@ export interface UpdateRow {
   pendingHash: string | null;
 }
 
+const QUARANTINED = 'quarantined';
+
+export function replayable() {
+  const { pendingHash } = schema.sectionCrdtUpdates;
+  return or(isNull(pendingHash), ne(pendingHash, QUARANTINED));
+}
+
+export class InvalidCrdtUpdate extends Error {}
+
 export function pendingRows(documentId: string, sectionId: string, tx = db, idsOnly = false) {
   const u = schema.sectionCrdtUpdates;
   return tx.select(idsOnly ? { id: u.id } : { id: u.id, updateBlob: u.updateBlob, pendingHash: u.pendingHash })
-    .from(u).where(and(eq(u.documentId, documentId), eq(u.sectionId, sectionId), isNotNull(u.pendingHash)))
+    .from(u).where(and(eq(u.documentId, documentId), eq(u.sectionId, sectionId), ne(u.pendingHash, QUARANTINED)))
     .orderBy(u.seq, u.id);
 }
 
-/** Check coverage before pruning. Yield between WASM calls on the partial recovery path. */
-export async function replayUpdates<T extends { updateBlob: Buffer }>(
-  base: Buffer, rows: T[],
-): Promise<{ state: Buffer; applied: T[] }> {
+/** Only isolate an individual bad input. Base, storage and export errors must still abort. */
+export async function replayUpdates(
+  documentId: string, sectionId: string, base: Buffer, rows: UpdateRow[], incoming?: UpdateRow,
+) {
   let state = base;
-  const applied: T[] = [];
-  let remaining = rows;
+  const applied: UpdateRow[] = [];
+  const invalid: UpdateRow[] = [];
+  let remaining = incoming ? [incoming, ...rows] : rows;
   while (remaining.length) {
-    const pending: T[] = [];
-    // Bound each packed merge even when replaying a large pre-migration log.
+    const pending: UpdateRow[] = [];
     for (let i = 0; i < remaining.length;) {
       if (i || remaining !== rows) await setImmediate();
-      const batch: T[] = [];
+      const batch: UpdateRow[] = [];
       let size = 0;
       do {
         const row = remaining[i++];
@@ -65,32 +74,46 @@ export async function replayUpdates<T extends { updateBlob: Buffer }>(
         size += row.updateBlob.length;
       } while (i < remaining.length && batch.length < 32 && size < 512 * 1024);
 
-      try {
-        state = batch.length === 1
-          ? crdt_apply_update(state, batch[0].updateBlob)
-          : crdt_merge_updates(batch.map(row => row.updateBlob), state);
-        applied.push(...batch);
-        continue;
-      } catch (err) {
-        if (!missingDependencies(err)) throw err;
-      }
-      if (batch.length === 1) {
-        pending.push(batch[0]);
-        continue;
+      if (batch.length > 1) {
+        try {
+          state = crdt_merge_updates(batch.map(row => row.updateBlob), state);
+          applied.push(...batch);
+          continue;
+        } catch {
+          // An aggregate error cannot identify the bad row. Retry each input below.
+        }
       }
       for (const row of batch) {
-        await setImmediate();
+        if (batch.length > 1) await setImmediate();
         try {
+          if (!row.updateBlob.length) throw new InvalidCrdtUpdate('Invalid Loro update: empty');
           state = crdt_apply_update(state, row.updateBlob);
           applied.push(row);
         } catch (err) {
-          if (!missingDependencies(err)) throw err;
-          pending.push(row);
+          if (missingDependencies(err)) {
+            pending.push(row);
+            continue;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          if (!message.startsWith('Invalid Loro update:')) throw err;
+          if (row === incoming) throw new InvalidCrdtUpdate(message);
+          invalid.push(row);
         }
       }
     }
     if (pending.length === remaining.length) break;
     remaining = pending;
   }
-  return { state, applied };
+
+  if (invalid.length) {
+    const u = schema.sectionCrdtUpdates;
+    const marked = await db.update(u).set({ pendingHash: QUARANTINED }).where(and(
+      eq(u.documentId, documentId), eq(u.sectionId, sectionId), replayable(), inArray(u.id, invalid.map(r => r.id)),
+    )).returning({ id: u.id });
+    if (marked.length) {
+      crdtQuarantinedTotal.inc(marked.length);
+      logger.error({ documentId, sectionId, count: marked.length, firstId: marked[0].id }, 'Quarantined CRDT update rows');
+    }
+  }
+  return { state, applied, pending: remaining };
 }

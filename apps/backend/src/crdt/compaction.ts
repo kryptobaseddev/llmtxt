@@ -17,7 +17,7 @@
 import { and, eq, inArray, lt } from 'drizzle-orm';
 import { db, dbDriver, schema } from '../db/index.js';
 import { loadSectionState } from './persistence.js';
-import { checkStored, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
+import { checkStored, replayable, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
 
 export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOLD ?? '100', 10);
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
@@ -32,17 +32,17 @@ export async function compactSection(
   const current = await loadSectionState(documentId, sectionId);
   if (!current) return 0;
 
-  const rows: UpdateRow[] = await db.select().from(updates).where(and(log,
+  const rows: UpdateRow[] = await db.select().from(updates).where(and(log, replayable(),
     beforeSeq === undefined ? undefined : lt(updates.seq, dbDriver === 'postgres' ? beforeSeq : Number(beforeSeq)),
   )).orderBy(updates.seq);
-  const { state, applied } = await replayUpdates(current.crdtState, rows);
-  if (rows.length > applied.length) reportPending(documentId, sectionId, rows.length - applied.length);
+  const { state, applied, pending } = await replayUpdates(documentId, sectionId, current.crdtState, rows);
+  if (pending.length) reportPending(documentId, sectionId, pending.length);
   if (!applied.length) return 0;
 
   // A racing writer wins. A later GC pass can retry safely against its newer state.
   const save = (tx: typeof db) => tx.update(states).set({
     crdtState: state,
-    clock: beforeSeq === undefined ? rows.length - applied.length : undefined,
+    clock: beforeSeq === undefined ? pending.length : undefined,
     updatedAt: dbDriver === 'postgres' ? new Date() : Date.now(),
   }).where(section)
     .returning({ crdtState: states.crdtState });

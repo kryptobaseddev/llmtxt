@@ -142,7 +142,9 @@ pub fn crdt_merge_updates(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
 fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut required = doc.oplog_vv();
     for &update in updates {
-        let status = doc.import(update).map_err(|e| e.to_string())?;
+        let status = doc
+            .import(update)
+            .map_err(|e| format!("Invalid Loro update: {e}"))?;
         // Later frames can satisfy earlier dependencies. Check all ranges at the end.
         for range in std::iter::once(status.success).chain(status.pending) {
             required.extend_to_include_vv(range.iter().map(|(peer, (_, end))| (peer, end)));
