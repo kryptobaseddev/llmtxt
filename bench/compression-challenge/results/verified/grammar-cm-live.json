@@ -1,0 +1,20 @@
+{
+  "codec": "entries/grammar-cm/live",
+  "objects": 5111,
+  "raw_bytes": 186999555,
+  "lossless": true,
+  "pack_seconds": 65.67,
+  "store_bytes": 9582592,
+  "asset_bytes": 0,
+  "ratio": 19.51,
+  "ratio_store_only": 19.51,
+  "sqlite_store": true,
+  "unpack_seconds": 2.65,
+  "warm_get_ms_avg": 2.712,
+  "cold_get_ms_p50": 278.53,
+  "cold_get_ms_max": 366.74,
+  "search_queries": 20,
+  "search_wrong": 0,
+  "search_ms_p50": 1845.01,
+  "search_ms_max": 2850.31
+}

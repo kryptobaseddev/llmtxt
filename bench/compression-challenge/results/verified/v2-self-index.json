@@ -1,0 +1,20 @@
+{
+  "codec": "entries/self-index/codec",
+  "objects": 14611,
+  "raw_bytes": 766496795,
+  "lossless": true,
+  "pack_seconds": 160.15,
+  "store_bytes": 12488704,
+  "asset_bytes": 0,
+  "ratio": 61.38,
+  "ratio_store_only": 61.38,
+  "sqlite_store": true,
+  "unpack_seconds": 3.79,
+  "warm_get_ms_avg": 2.592,
+  "cold_get_ms_p50": 285.4,
+  "cold_get_ms_max": 500.15,
+  "search_queries": 10,
+  "search_wrong": 0,
+  "search_ms_p50": 720.55,
+  "search_ms_max": 889.95
+}
