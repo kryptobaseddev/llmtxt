@@ -16,6 +16,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Check formatting
         working-directory: crates/llmtxt-core
@@ -28,6 +29,24 @@ jobs:
       - name: Run tests
         working-directory: crates/llmtxt-core
         run: cargo test
+
+      - name: Clippy (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo clippy --features pack-full --all-targets -- -D warnings
+
+      - name: Run pack tests (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo test --features pack-full --lib pack::tests
+
+      - name: Run pack tests (pack, zstd-only)
+        working-directory: crates/llmtxt-core
+        run: cargo test --no-default-features --features pack --lib pack::tests
+
+      - name: Build WASM (default features and pack)
+        working-directory: crates/llmtxt-core
+        run: |
+          cargo build --target wasm32-unknown-unknown
+          cargo build --target wasm32-unknown-unknown --features pack
 
   typescript:
     name: TypeScript (build + typecheck)
