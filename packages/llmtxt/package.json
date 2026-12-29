@@ -35,7 +35,11 @@
     },
     "./similarity": {
       "types": "./dist/similarity.d.ts",
-      "import": "./dist/similarity.js"
+      "import": "./dist/similarity/primitives.js"
+    },
+    "./hash": {
+      "types": "./dist/hash.d.ts",
+      "import": "./dist/hash.js"
     },
     "./graph": {
       "types": "./dist/graph.d.ts",

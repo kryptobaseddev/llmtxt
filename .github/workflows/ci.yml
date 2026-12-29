@@ -72,9 +72,21 @@ jobs:
         working-directory: packages/llmtxt
         run: pnpm run build:all
 
-      - name: Measure package entry points
+      - name: Guard and measure package entry points
         working-directory: packages/llmtxt
         run: node scripts/entry-points.mjs
+
+      - name: Bundle public identity, hashing and similarity imports with Vite
+        run: |
+          app="$RUNNER_TEMP/llmtxt-browser"
+          mkdir -p "$app/node_modules"
+          cp packages/llmtxt/scripts/browser/* "$app/"
+          ln -s "$PWD/packages/llmtxt" "$app/node_modules/llmtxt"
+          if node -e "process.exit(require('./packages/llmtxt/package.json').exports['./lmd'] ? 0 : 1)"; then
+            echo 'import { scan } from "llmtxt/lmd"; window.scan = scan' >> "$app/main.js"
+          fi
+          pnpm --dir apps/frontend exec vite build "$app"
+          if grep -rE 'WebAssembly|loro-crdt|llmtxt_core' "$app/dist"; then exit 1; fi
 
       - name: Typecheck
         working-directory: packages/llmtxt

@@ -172,10 +172,10 @@ function decodeAwarenessUpdate(bytes: Uint8Array): Array<[number, number, Awaren
 
 // ── Client ID generation ──────────────────────────────────────────────────────
 
-let _clientIdCounter = Math.floor(Math.random() * 0x7fffffff);
+let _clientIdCounter: number | undefined;
 
 function getLocalClientId(): number {
-  return _clientIdCounter;
+  return _clientIdCounter ??= Math.floor(Math.random() * 0x7fffffff);
 }
 
 // ── Clock tracking per connection ─────────────────────────────────────────────

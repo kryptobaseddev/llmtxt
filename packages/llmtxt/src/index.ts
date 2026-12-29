@@ -3,7 +3,7 @@
  * Primitives and SDK for LLM agent content workflows.
  * Compression, validation, progressive disclosure, signed URLs, caching,
  * collaborative document lifecycle, versioning, and retrieval planning.
- * Provider-agnostic. Only external dependency: zod.
+ * Provider-agnostic. Native drivers and WebAssembly load on demand.
  */
 
 // ── Compression & Encoding ──────────────────────────────────────
@@ -221,7 +221,7 @@ export type {
   AttachmentVersionResult,
 } from './client.js';
 
-// ── Similarity (WASM-backed, T121) ─────────────────────────────
+// ── Similarity (portable, T121) ─────────────────────────────
 export {
   contentSimilarity,
   extractNgrams,
@@ -339,7 +339,13 @@ export { AgentIdentity, bodyHashHex, buildCanonicalPayload, randomNonceHex } fro
 export type { SignatureHeaders, CanonicalPayloadOptions } from './identity.js';
 
 // ── CRDT Collaborative Editing (T211) ────────────────────────────────────────
-export { subscribeSection, getSectionText } from './crdt.js';
+import { collaboration } from './runtime.js';
+
+// Keep the root compatibility exports without evaluating the CRDT entry point.
+export const subscribeSection: typeof import('./crdt.js').subscribeSection =
+  (slug, sectionId, callback, options = {}) => collaboration().subscribeSection(slug, sectionId, callback, options);
+export const getSectionText: typeof import('./crdt.js').getSectionText =
+  (slug, sectionId, options = {}) => collaboration().getSectionText(slug, sectionId, options);
 export type { SectionDelta, Unsubscribe, SubscribeSectionOptions } from './crdt.js';
 
 // ── Awareness (T257) ─────────────────────────────────────────────────────────

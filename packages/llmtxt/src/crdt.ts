@@ -51,7 +51,8 @@
  * ```
  */
 
-import { Loro } from "loro-crdt";
+import type { Loro } from "loro-crdt";
+import { loro } from "./runtime.js";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -138,8 +139,6 @@ function unframe(data: Uint8Array): { msgType: number; payload: Uint8Array } {
  * Wraps a local Loro Doc and the WebSocket connection.
  */
 interface CrdtSection {
-	/** Local Loro Doc — receives imported updates and drives text reads. */
-	doc: Loro;
 	/** Active WebSocket (null before connect completes). */
 	ws: WebSocket | null;
 	/** Whether unsubscribe() has been called. */
@@ -190,15 +189,14 @@ export function subscribeSection(
 	const url = `${httpBase}/api/v1/documents/${encodeURIComponent(slug)}/sections/${encodeURIComponent(sectionId)}/collab${query}`;
 
 	const state: CrdtSection = {
-		doc: new Loro(),
 		ws: null,
 		closed: false,
 	};
 
-	// Ensure the "content" LoroText root exists in the local doc.
-	state.doc.getText("content");
-
-	function connect(): void {
+	function connect({ Loro }: typeof import("loro-crdt")): void {
+		if (state.closed) return;
+		const doc = new Loro();
+		doc.getText("content");
 		// loro-sync-v1 subprotocol — server rejects any client sending legacy
 		// yjs-sync-v1; do NOT downgrade to the legacy subprotocol.
 		state.ws = new WebSocket(url, ["loro-sync-v1"]);
@@ -208,7 +206,7 @@ export function subscribeSection(
 			if (!state.ws || state.closed) return;
 			// SyncStep1: encode our local VersionVector and send as 0x01 frame.
 			// This is Loro VersionVector bytes (NOT a Y.js state vector).
-			const vvBytes = encodeVersionVector(state.doc);
+			const vvBytes = encodeVersionVector(doc);
 			state.ws.send(framed(MSG_SYNC_STEP_1, vvBytes));
 		};
 
@@ -233,13 +231,13 @@ export function subscribeSection(
 			if (msgType === MSG_SYNC_STEP_2 || msgType === MSG_UPDATE) {
 				// Import Loro binary blob into local doc (idempotent per CRDT invariant).
 				try {
-					state.doc.import(payload);
+					doc.import(payload);
 				} catch {
 					// Malformed or incompatible bytes — drop silently.
 					return;
 				}
 
-				const text = state.doc.getText("content").toString();
+				const text = doc.getText("content").toString();
 				callback({
 					slug,
 					sectionId,
@@ -262,7 +260,14 @@ export function subscribeSection(
 		};
 	}
 
-	connect();
+	// Node callers expect the socket synchronously. Browsers load the ESM build on demand.
+	if (typeof process !== "undefined" && typeof process.getBuiltinModule === "function") {
+		connect(loro());
+	} else {
+		void import("loro-crdt").then(connect).catch((error: unknown) => {
+			if (!state.closed) onError?.(new ErrorEvent("error", { error }));
+		});
+	}
 
 	return () => {
 		state.closed = true;
@@ -327,6 +332,7 @@ export async function getSectionText(
 	);
 
 	// Import into a fresh Loro Doc and extract the "content" LoroText root.
+	const { Loro } = await import("loro-crdt");
 	const doc = new Loro();
 	doc.getText("content");
 	if (stateBytes.length > 0) {

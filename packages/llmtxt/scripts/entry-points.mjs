@@ -1,4 +1,5 @@
 // Exercise package self-references in clean Node processes, including CommonJS requires.
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -18,17 +19,42 @@ if (mode === 'time') {
       return mod;
     },
   });
-  await import(name);
+  for (const method of ['Module', 'Instance', 'instantiate', 'instantiateStreaming', 'compile', 'compileStreaming']) {
+    WebAssembly[method] = function () { assert.fail(name + ' initialized WebAssembly via ' + method); };
+  }
+  const listeners = () => process.eventNames().map(event => [event, process.listenerCount(event)]);
+  const original = listeners();
+  const api = await import(name);
+  assert.deepEqual(listeners(), original, name + ' registered a process listener');
   const files = [...urls].filter(url => url.startsWith('file:')).map(url => fileURLToPath(url));
   const deps = new Set(files.map(file => file.split('/node_modules/').at(-1))
     .filter(file => !file.startsWith('/')).map(file => file.match(/^(?:@[^/]+\/)?[^/]+/)[0]));
   const builtins = [...urls].filter(url => url.startsWith('node:'));
   const core = files.some(file => file.endsWith('/wasm/llmtxt_core.js'));
   const crdt = files.some(file => /\/dist\/crdt(?:-primitives)?\.js$/.test(file));
+  const forbidden = ['loro-crdt', 'yjs', 'onnxruntime-node', 'postgres'];
+  if (name !== 'llmtxt/local') forbidden.push('drizzle-orm');
+  assert(!core && !builtins.includes('node:sqlite'), name + ' eagerly loaded the core or SQLite');
+  assert(!crdt || ['llmtxt/crdt', 'llmtxt/crdt-primitives'].includes(name), name + ' loaded the CRDT entry');
+  for (const pkg of forbidden) assert(!deps.has(pkg), name + ' loaded ' + pkg);
+  if (deps.has('@noble/ed25519')) assert.equal((await import('@noble/ed25519')).hashes.sha512, undefined);
+  if (name === 'llmtxt' || name === 'llmtxt/hash') {
+    assert.equal(api.hashContent('abc'), api.hashBlob(new TextEncoder().encode('abc')));
+    assert.equal(api.fnv1aHash('hello'), 0x4f9f2cab);
+  }
+  if (name === 'llmtxt') assert(api.verifyContentHash('abc', api.hashContent('abc')));
+  if (name === 'llmtxt/blob') assert.equal(api.hashBlob(new Uint8Array()).length, 64);
+  if (name === 'llmtxt/similarity') {
+    assert.equal(api.textSimilarity, api.jaccardSimilarity);
+    assert.equal(api.contentSimilarity('one two', 'one two'), 1);
+    assert.equal(api.minHashFingerprint('abc').length, 64);
+  }
+  if (name === 'llmtxt/identity') assert.equal((await api.bodyHashHex('abc')).length, 64);
   console.log(JSON.stringify({ count: files.length, deps: [...deps].sort(), builtins, core, crdt }));
 } else {
   console.log('Node', process.version, process.platform, process.arch);
   for (const key of Object.keys(manifest.exports)) {
+    if (key.includes('*') || key.endsWith('.wasm')) continue;
     const specifier = manifest.name + key.slice(1);
     const run = arg => JSON.parse(execFileSync(process.execPath, [script, arg, specifier], { encoding: 'utf8' }));
     const graph = run('graph');
