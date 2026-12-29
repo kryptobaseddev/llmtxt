@@ -30,7 +30,7 @@ permissions:
 jobs:
   publish-npm:
     if: startsWith(github.ref_name, 'core-v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:16-alpine
@@ -55,14 +55,6 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
           registry-url: 'https://registry.npmjs.org'
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -99,9 +91,11 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo test
 
+      - uses: ./.github/actions/verify-wasm
+
       - name: Build consumer artifacts
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build
 
       - name: Typecheck
         working-directory: packages/llmtxt
@@ -196,9 +190,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Extract version from tag
         id: version
