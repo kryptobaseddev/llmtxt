@@ -17,7 +17,11 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import Fastify, { type FastifyInstance } from "fastify";
-import { apiRoutes } from "../routes/api.js";
+
+// The mock store creates no PostgreSQL rows for the route's background embedding job.
+process.env.DATABASE_PROVIDER = "sqlite";
+process.env.DATABASE_URL = ":memory:";
+const { apiRoutes } = await import("../routes/api.js");
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
