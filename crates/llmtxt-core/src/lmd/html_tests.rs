@@ -272,9 +272,14 @@ fn raw_tags_are_text_and_values_cannot_create_attributes() {
 // Check actual tags and quoted attributes. Escaped source examples can safely
 // include text like "onerror=" or "javascript:".
 fn assert_safe(output: &str) {
+    let mut stack = Vec::new();
     for start in output.split('<').skip(1) {
         let (tag, _) = start.split_once('>').expect("unterminated tag");
-        let tag = tag.trim_matches('/').trim();
+        if let Some(end) = tag.strip_prefix('/') {
+            assert_eq!(stack.pop(), Some(end), "mismatched tag in {output}");
+            continue;
+        }
+        let tag = tag.trim_end_matches('/').trim();
         let (name, mut attrs) = tag.split_once(' ').unwrap_or((tag, ""));
         assert!(
             matches!(
@@ -312,6 +317,9 @@ fn assert_safe(output: &str) {
             ),
             "unexpected tag in {output}"
         );
+        if !matches!(name, "br" | "hr" | "img" | "input") {
+            stack.push(name);
+        }
         while !attrs.is_empty() {
             let (key, tail) = attrs.split_once("=\"").expect("unquoted attribute");
             let (value, rest) = tail.split_once('"').expect("missing quote");
@@ -330,11 +338,54 @@ fn assert_safe(output: &str) {
                         | "hx-get"
                         | "hx-trigger"
                         | "hx-swap"
-                ) || (key.starts_with("data-")
-                    && !key.starts_with("data-hx-")
-                    && !key.contains(char::is_whitespace)),
+                        | "data-kind"
+                        | "data-scheme"
+                        | "data-target"
+                        | "data-revision"
+                        | "data-relation"
+                        | "data-fragment"
+                        | "data-ref"
+                        | "data-view"
+                        | "data-block"
+                        | "data-q"
+                ) || (key.starts_with("data-attr-") && !key.contains(char::is_whitespace)),
                 "unexpected attribute {key} in {output}"
             );
+            match key {
+                "class" => assert!(
+                    matches!(
+                        value,
+                        "lmd-block"
+                            | "lmd-page"
+                            | "footnote-definition"
+                            | "footnote-reference"
+                            | "footnote-definition-label"
+                            | "markdown-alert-note"
+                            | "markdown-alert-tip"
+                            | "markdown-alert-important"
+                            | "markdown-alert-warning"
+                            | "markdown-alert-caution"
+                    ) || matches!(
+                        value.strip_suffix(" lmd-missing").unwrap_or(value),
+                        "lmd-embed" | "lmd-ref" | "lmd-mention" | "lmd-tag"
+                    ) || (value.starts_with("language-") && !value.contains(char::is_whitespace)),
+                    "unexpected class {value} in {output}"
+                ),
+                "id" => assert!(value.starts_with("lmd-"), "unscoped id in {output}"),
+                "hx-get" => {
+                    let path = value
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .replace("%2e", ".");
+                    assert!(
+                        !path.split('/').any(|s| matches!(s, "." | "..")),
+                        "dot segment in {output}"
+                    );
+                }
+                _ => {}
+            }
             if matches!(key, "href" | "src" | "hx-get") {
                 let url = value.trim().to_ascii_lowercase();
                 let head = url.split(['/', '?', '#']).next().unwrap();
@@ -351,6 +402,7 @@ fn assert_safe(output: &str) {
             attrs = rest.trim_start();
         }
     }
+    assert!(stack.is_empty(), "unclosed tags in {output}");
 }
 
 #[test]
@@ -418,4 +470,236 @@ fn mutated_documents_never_emit_active_markup() {
             assert_safe(&rendered.html);
         }
     }
+}
+
+#[test]
+fn audit_fence_classes() {
+    for tab in ["\t", "&#9;"] {
+        let rendered = html(&format!(
+            "```x{tab}fixed{tab}inset-0{tab}z-50\nSession expired\n```"
+        ));
+        assert_safe(&rendered);
+        assert_eq!(
+            rendered,
+            "<pre><code class=\"language-x\">Session expired\n</code></pre>\n"
+        );
+    }
+}
+
+#[test]
+fn audit_component_balance() {
+    for source in [
+        "- a\n:::note\n  b\n\nc\n:::",
+        "- a\n:::a\n::::b\n  b\n\nc\n::::\n:::",
+        ":::a\n- a\n:::",
+        ":::a\n- a\n::::b\n  b\n\nc\n::::\n:::",
+    ] {
+        let rendered = html(source);
+        assert!(rendered.contains("class=\"lmd-block\""));
+        assert_safe(&rendered);
+    }
+}
+
+// An upper bound for the two 1 MB inputs, not a microbenchmark. Stop the test
+// early on a regression rather than waiting for billions of character checks.
+#[cfg(not(target_arch = "wasm32"))]
+fn bounded_scan(f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn audit_relation_prefix() {
+    bounded_scan(|| {
+        let input = "a".repeat(500_000) + &"::[[x]]".repeat(70_000);
+        let doc = scan(&input);
+        assert_eq!(doc.references.len(), 70_000);
+        assert_eq!(doc.references[0].kind, ReferenceKind::Relation);
+        assert!(
+            doc.references[1..]
+                .iter()
+                .all(|r| r.kind == ReferenceKind::Link)
+        );
+    });
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn audit_adjacent_attributes() {
+    bounded_scan(|| {
+        let input = ":::n {".to_owned() + &"a='x'".repeat(200_000) + "}";
+        assert_eq!(scan(&input).components[0].attributes["a"], "x");
+    });
+}
+
+struct Counting<'a> {
+    text: &'a str,
+    calls: std::cell::Cell<usize>,
+    limit: usize,
+}
+
+impl Resolver for Counting<'_> {
+    fn resolve(&self, r: &Reference<'_>) -> Resolution {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        assert!(n <= self.limit, "too many resolver calls: {n}");
+        if r.target == "missing" {
+            return Resolution::Missing;
+        }
+        Resolution::Found {
+            text: self.text.into(),
+            address: r.address.into(),
+            hash: "h".into(),
+        }
+    }
+}
+
+#[test]
+fn audit_small_views() {
+    let big = "# Big\n\nShort ^intro\n\n".to_owned() + &"x".repeat(1_000_000);
+    for syntax in [
+        "![[big|card]]",
+        "![[big|summary]]",
+        "![[big|outline]]",
+        "![[big#^intro]]",
+    ] {
+        let resolver = Counting {
+            text: &big,
+            calls: Default::default(),
+            limit: 6,
+        };
+        let count = if syntax == "![[big|card]]" {
+            10_000
+        } else {
+            10
+        };
+        let expanded = expand(&syntax.repeat(count), &resolver, ExpandOptions::default());
+        assert!(expanded.text.ends_with(syntax));
+        assert_eq!(expanded.diagnostics[0].code, DiagnosticCode::ByteLimit);
+        assert_eq!(expanded.diagnostics.len(), count - 5);
+    }
+}
+
+#[test]
+fn audit_embed_count() {
+    let resolver = Counting {
+        text: "",
+        calls: Default::default(),
+        limit: 256,
+    };
+    let input = "![[tiny]]".repeat(300);
+    let result = expand(&input, &resolver, ExpandOptions::default());
+    assert_eq!(result.diagnostics.len(), 44);
+    assert_eq!(result.text, "![[tiny]]".repeat(44));
+}
+
+#[test]
+fn audit_resolution_cache() {
+    let resolver = Counting {
+        text: "ok",
+        calls: Default::default(),
+        limit: 4,
+    };
+    let result = render_html(
+        &"[[doc]] [[doc#Intro|label]] @Ada #ops [[missing]] ".repeat(100),
+        RenderOptions {
+            resolver: Some(&resolver),
+            ..Default::default()
+        },
+    );
+    assert_eq!(resolver.calls.get(), 4);
+    assert_eq!(result.html.matches("lmd-missing").count(), 100);
+}
+
+#[test]
+fn audit_attribute_namespace() {
+    let rendered =
+        html(":::note {sse-connect=\"https://evil.example/s\" sse-swap=\"message\"}\n:::");
+    assert_safe(&rendered);
+    assert!(rendered.contains("data-attr-sse-connect=\"https://evil.example/s\""));
+    assert!(rendered.contains("data-attr-sse-swap=\"message\""));
+}
+
+#[test]
+fn audit_ids() {
+    let block = html("Hello ^config");
+    assert_safe(&block);
+    assert!(block.contains("id=\"lmd-b-config\""));
+    assert!(html("[go](#^config)").contains("href=\"#lmd-b-config\""));
+    let note = html("x[^app]\n\n[^app]: y");
+    assert_safe(&note);
+    assert!(note.contains("id=\"lmd-fn-app\""));
+    assert!(note.contains("href=\"#lmd-fn-app\""));
+    let section = html("## Notes\n\n[go](#h-notes)");
+    assert_safe(&section);
+    assert!(section.contains("id=\"lmd-h-notes\""));
+    assert!(section.contains("href=\"#lmd-h-notes\""));
+}
+
+#[test]
+fn audit_isolated_embeds() {
+    let source = "![[ext]]\n\nSee [login].\n\n[login]: https://good.example";
+    for text in ["[login]: https://evil.example", "```\nunterminated"] {
+        let resolver = Counting {
+            text,
+            calls: Default::default(),
+            limit: 1,
+        };
+        let result = render_html(
+            source,
+            RenderOptions {
+                resolver: Some(&resolver),
+                ..Default::default()
+            },
+        );
+        assert_safe(&result.html);
+        assert!(
+            result
+                .html
+                .contains("<a href=\"https://good.example\">login</a>"),
+            "{}",
+            result.html
+        );
+        assert!(!result.html.contains("evil.example"));
+    }
+}
+
+#[test]
+fn audit_dot_segments() {
+    for source in ["![[..]]", "![[.]]"] {
+        let result = render_html(
+            source,
+            RenderOptions {
+                embed_url_template: Some("/fragments/{ref}"),
+                ..Default::default()
+            },
+        );
+        assert_safe(&result.html);
+        assert!(!result.html.contains("hx-"));
+        assert_eq!(result.diagnostics[0].code, DiagnosticCode::UnsafeUrl);
+    }
+}
+
+#[test]
+fn audit_source_limit() {
+    let resolver = Counting {
+        text: "",
+        calls: Default::default(),
+        limit: 0,
+    };
+    let source = "@a ".repeat(crate::DEFAULT_MAX_CONTENT_BYTES as usize / 3 + 1);
+    let result = render_html(
+        &source,
+        RenderOptions {
+            resolver: Some(&resolver),
+            ..Default::default()
+        },
+    );
+    assert!(result.html.is_empty());
+    assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
 }
