@@ -1,5 +1,5 @@
 {
-  "codec": "/Users/keatonhoskins/orca/workspaces/llmtxt/council-self-index/bench/compression-challenge/entries/self-index/codec",
+  "codec": "entries/self-index/codec",
   "objects": 5111,
   "raw_bytes": 186999555,
   "lossless": true,

@@ -83,7 +83,7 @@ def main():
     rng = random.Random(1)
     work = tempfile.mkdtemp(prefix="llmtxt-bench-")
     store = os.path.join(work, "store")
-    result = {"codec": codec, "objects": len(names), "raw_bytes": raw, "lossless": False}
+    result = {"codec": args.codec, "objects": len(names), "raw_bytes": raw, "lossless": False}
 
     def fail(why):
         result["failed"] = why

@@ -191,7 +191,7 @@ In our `8,830,976 B` (`21.18x`) peak SQLite store:
 
 ## Project-Conditional Mode (`corpus-v1` + Read-Only Git Repository Reference)
 
-> **Scoring mode**: **Project-conditional** (reported separately from the primary self-contained numbers above). The read-only repository (`/Users/keatonhoskins/projects/cleocode`) is a declared external reference; `4,242` corpus objects (`68,230,458 B`) are byte-identical to git blobs (including all 4 embedded Base64-ZIP objects), leaving `869` objects (`118,769,097 B`: 191 JSON / 61.24 MB, 678 text / 57.53 MB) to pack, with free chunk borrowing from the 4,242 git blobs. All runs verified lossless (`lossless: true`, `sqlite_store: true`, `search_wrong: 0` across **all 5,111 objects**) via `harness.py` using `./codec-project-conditional`.
+> **Scoring mode**: **Project-conditional** (reported separately from the primary self-contained numbers above). The read-only repository (`$HOME/projects/cleocode`) is a declared external reference; `4,242` corpus objects (`68,230,458 B`) are byte-identical to git blobs (including all 4 embedded Base64-ZIP objects), leaving `869` objects (`118,769,097 B`: 191 JSON / 61.24 MB, 678 text / 57.53 MB) to pack, with free chunk borrowing from the 4,242 git blobs. All runs verified lossless (`lossless: true`, `sqlite_store: true`, `search_wrong: 0` across **all 5,111 objects**) via `harness.py` using `./codec-project-conditional`.
 
 ### Harness-Verified Project-Conditional Results (`corpus-v1`)
 
@@ -257,8 +257,8 @@ How to run project-conditional mode:
 ```bash
 cd bench/compression-challenge
 python3 harness.py --codec ./entries/self-index/codec-project-conditional --corpus ~/.cache/llmtxt-bench/corpus-v1 --json results/self-index-project-conditional.json
-./entries/self-index/target/release/self-index pc-ablation ~/.cache/llmtxt-bench/corpus-v1 /Users/keatonhoskins/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
-./entries/self-index/target/release/self-index pc-bench-indexes ~/.cache/llmtxt-bench/corpus-v1 /Users/keatonhoskins/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
+./entries/self-index/target/release/self-index pc-ablation ~/.cache/llmtxt-bench/corpus-v1 $HOME/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
+./entries/self-index/target/release/self-index pc-bench-indexes ~/.cache/llmtxt-bench/corpus-v1 $HOME/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
 ```
 
 ---
