@@ -41,7 +41,7 @@ pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 
 ## Editing
 
-`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
+`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other Rust functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
 
 Top-level blocks include paragraphs, headings, lists, tables, block quotes, thematic breaks, frontmatter, HTML, fenced code, components and `cleo-html`. A list or quote owns its children. The `other` kind covers unclassified content such as indented code, standalone separators, a BOM and blank lines. Concatenating all block slices reconstructs the input exactly.
 
@@ -216,6 +216,35 @@ The Rust `diagnostics` fields include reasons, source spans and enclosing addres
 `ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. One operation allows 256 embed attempts and 1,024 resolver calls across the document and its children, including misses and reserved delivery checks. Separate byte limits cover selected views and projected Markdown size. Each pass has the configured byte limit for whole targets and another for passages, plus 5 MiB for resolver metadata. A card or fragment charges the entire fetched document.
 
 Supply unique `(address, source)` pairs. Use `reader_graph` with authorized source documents and the reader’s resolver. It omits withheld edges, backlinks and dangling targets. Its offsets count the marker in place of the original token. Check `truncated` before treating the graph as complete. Use `reader_map` for the same access checks on map entries. Its `text` contains titles, IDs, lengths, hashes and counts derived from the reader projection. Raw `graph`, `map` and `read` operate on the unfiltered authoring corpus. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
+
+## JavaScript
+
+`llmtxt/lmd` loads its WASM on import and needs Node. `llmtxt/lmd/web` has the same functions for browsers and workers. It loads nothing on import, so server-side rendering can import it, and its functions throw until `init` completes.
+
+```ts
+import wasmUrl from 'llmtxt/lmd/web.wasm?url'; // Vite
+
+const lmd = await import('llmtxt/lmd/web');
+await lmd.init(wasmUrl);
+const { references } = lmd.scan(source, 'utf16');
+```
+
+`init` accepts a URL to fetch, the bytes (`BufferSource`) or a compiled `WebAssembly.Module`, and has no default. Serve the file as `application/wasm` from your own origin. With a Content Security Policy, allow `'wasm-unsafe-eval'` in `script-src`. Each worker calls `init` itself. Repeated calls share the first successful load.
+
+Names use camel case. Methods of `BlockIdMap` become `editTrackedSection`, `editTrackedBlock` and `rewriteTrackedReferences`. An `EditConflict` arrives as `{ ok: false, conflict }` and other errors are thrown.
+
+`expand`, `renderHtml`, `checkCitations`, `readerMap` and `readerGraph` take a `Resolver` with **synchronous** methods, because the engine asks again before delivery. A method that answers from data fetched earlier limits the second check to the age of that data. Results are safe for the reader. Pass `onDiagnostics` to receive the editor-only reasons separately.
+
+| Spans | Functions |
+| --- | --- |
+| In the unit you pass, `'utf8'` by default | `scan`, `lint`, `componentManifest`, `checkCitations`, `cite`, `graph`, all edits and rewrites, `fromAgentView` |
+| Always UTF-8 bytes | `Passage.bytes`, `BlockIdMap` including `preserved`, diagnostics from `onDiagnostics`, `Rendered.frontmatter`, `readerGraph` |
+
+`utf16Span(text, span)` converts a UTF-8 span when you hold the text that it indexes. Build a `BlockIdMap` from a `'utf8'` scan.
+
+JavaScript turns the record value `1.0` into `1` and rounds integers above 2^53. `humanView` and `agentView` refuse a leaf changed that way. Pass `{ source, ids }` to `agentView` to avoid the round trip.
+
+The npm package includes the fixtures below `llmtxt/fixtures/lmd/`, starting at `manifest.json`.
 
 T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
 
