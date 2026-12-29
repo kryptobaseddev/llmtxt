@@ -135,13 +135,17 @@ describe('computeAndStoreEmbeddings (SQLite no-op)', () => {
   it('returns without throwing on SQLite provider', async () => {
     // Temporarily ensure we're in SQLite mode for this test
     const originalProvider = process.env.DATABASE_PROVIDER;
+    const originalUrl = process.env.DATABASE_URL;
     process.env.DATABASE_PROVIDER = 'sqlite';
+    process.env.DATABASE_URL = ':memory:';
 
     try {
       const { computeAndStoreEmbeddings } = await import('../jobs/embeddings.js');
       // Should return silently since DATABASE_PROVIDER != postgresql
       await computeAndStoreEmbeddings('test-doc-id', '# Hello\n\nTest content here.');
     } finally {
+      if (originalUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = originalUrl;
       if (originalProvider !== undefined) {
         process.env.DATABASE_PROVIDER = originalProvider;
       } else {
