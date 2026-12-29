@@ -36,7 +36,22 @@ const unwrap = symbol => symbol.flags & ts.SymbolFlags.Alias ? checker.getAliase
 function surface(dir, entry) {
   const file = program.getSourceFile(resolve(dir, entry));
   if (!file?.symbol) throw new Error('Missing stable declaration ' + resolve(dir, entry));
-  return new Map(checker.getExportsOfModule(file.symbol).map(symbol => [symbol.name, unwrap(symbol)]));
+  // The value type of a namespace omits its type-only exports (e.g. local.schema.Document).
+  const exports = new Map();
+  const visiting = new Set();
+  function collect(module, prefix) {
+    if (visiting.has(module)) return;
+    visiting.add(module);
+    for (const member of checker.getExportsOfModule(module)) {
+      const symbol = unwrap(member);
+      const name = prefix + member.name;
+      exports.set(name, symbol);
+      if (symbol.flags & ts.SymbolFlags.Module) collect(symbol, name + '.');
+    }
+    visiting.delete(module);
+  }
+  collect(file.symbol, '');
+  return exports;
 }
 
 function equivalent(a, b) {
