@@ -126,10 +126,9 @@ fn reuse_bytes_only_after_each_check_and_only_for_one_render() {
                 // admission only (a later grant must still be checked), or all calls.
                 for (deny, checks, loads) in [
                     (None, 4, 1),
-                    // After a refusal, both copies are checked once more from the start.
-                    (Some(2), 3 + 2, 1),
-                    (Some(4), 4 + 2, 1),
-                    (Some(1), 3 + 2, 1),
+                    (Some(2), 3, 1),
+                    (Some(4), 4, 1),
+                    (Some(1), 3, 1),
                     (Some(0), 2, 0),
                 ] {
                     for split in [false, true] {
@@ -182,7 +181,7 @@ fn changed_identity_fails_before_loading_at_delivery() {
                 ..Host::default()
             };
             assert_eq!(render(output, &source, &host), missing);
-            assert_eq!((host.checks.get(), host.loads.get()), (4 + 2, 1));
+            assert_eq!((host.checks.get(), host.loads.get()), (4, 1));
         }
     }
 }
@@ -197,7 +196,7 @@ fn never_cache_a_failed_load_or_a_failed_pin() {
     let out = expand("![[chart]] ![[chart]]", &host, Default::default());
     assert_eq!(out.text, "… …");
     // The failed load withdraws the record, so nothing loads it again.
-    assert_eq!((host.checks.get(), host.loads.get()), (2 + 2, 1));
+    assert_eq!((host.checks.get(), host.loads.get()), (2, 1));
     for token in [
         cite("chart@7", "red", 0..3).unwrap(),
         format!("[[ref:chart@{}]]", hash_content("red")),
@@ -280,7 +279,7 @@ fn repeated_nested_checks_fill_the_budget_even_when_the_bytes_are_shared() {
         let missing = render(output, &source, &atlas(false, Some(0)));
         let granted = render(output, &source, &atlas(false, None));
         assert_ne!(granted, missing);
-        for (deny, checks) in [(None, 1020), (Some(2), 511 + 510), (Some(512), 1020 + 510)] {
+        for (deny, checks) in [(None, 1020), (Some(2), 511), (Some(512), 1020)] {
             for split in [false, true] {
                 let host = atlas(split, deny);
                 let actual = render(output, &source, &host);

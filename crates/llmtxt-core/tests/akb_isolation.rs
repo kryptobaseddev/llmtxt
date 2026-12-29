@@ -1,7 +1,7 @@
 //! A withheld inclusion must have the same effect as an absent one.
 use llmtxt_core::{hash_content, lmd::*};
 use serde_json::json;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const BEACON: &str = "# Lighthouse\n\nHarbour open. ⚓";
 
@@ -475,7 +475,6 @@ struct Pages {
     // Body of a page from its second load on.
     changed: Option<(String, String)>,
     loads: Cell<usize>,
-    unstable: bool,
 }
 
 impl Pages {
@@ -490,7 +489,6 @@ impl Pages {
             calls: Cell::new(0),
             changed: None,
             loads: Cell::new(0),
-            unstable: false,
         }
     }
 }
@@ -514,11 +512,7 @@ impl Resolver for Pages {
         }
         Resolution::Found {
             hash: hash_content(&text),
-            address: if self.unstable {
-                format!("secret-{n}")
-            } else {
-                r.target.into()
-            },
+            address: r.target.into(),
             text,
         }
     }
@@ -614,17 +608,40 @@ fn a_document_that_grows_does_not_withhold_its_neighbours() {
     assert_eq!(run(false), missing);
 }
 
+/// Refuses each document at its second check, so every try loses another one.
+#[derive(Default)]
+struct Unsettled {
+    seen: RefCell<Vec<String>>,
+    calls: Cell<usize>,
+}
+
+impl Resolver for Unsettled {
+    fn resolve(&self, r: &Reference<'_>) -> Resolution {
+        self.calls.set(self.calls.get() + 1);
+        let mut seen = self.seen.borrow_mut();
+        if seen.iter().any(|s| s == r.target) {
+            seen.clear();
+            return Resolution::Missing;
+        }
+        seen.push(r.target.into());
+        Resolution::Found {
+            text: "ok".into(),
+            address: format!("secret-{}", r.target),
+            hash: hash_content("ok"),
+        }
+    }
+}
+
 #[test]
 fn a_host_that_never_settles_gets_nothing_shown() {
-    let mut host = Pages::new(&[]);
-    host.unstable = true;
-    let source = "[[a]] ![[b]]";
-    let out = expand(source, &host, Default::default());
-    assert_eq!(out.text, "⟨incomplete⟩ ⟨incomplete⟩");
+    let source: String = (0..12).map(|i| format!("[[d{i}]] ")).collect();
+    let host = Unsettled::default();
+    let out = expand(&source, &host, Default::default());
+    assert_eq!(out.text, "⟨incomplete⟩ ".repeat(12));
     assert_eq!(out.incomplete, Some(DiagnosticCode::ResolutionLimit));
     assert!(out.sources.is_empty());
     assert!(out.diagnostics.iter().all(|d| d.address.is_none()));
-    assert!(host.calls.get() <= 4 * 1024);
-    let graph = reader_graph(&[("root", source)], &host);
+    assert!(host.calls.get() <= 4 * 24);
+    let graph = reader_graph(&[("root", &source)], &Unsettled::default());
     assert!(graph.truncated && graph.edges.is_empty());
 }

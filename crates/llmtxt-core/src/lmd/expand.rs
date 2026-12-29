@@ -195,6 +195,8 @@ pub(super) struct Expansion<'a> {
     cache_remaining: usize,
     cached_bytes: HashMap<Arc<SourceKey>, Arc<String>>,
     denied_requests: HashSet<String>,
+    // Refused in an earlier try. The host is not asked about these again.
+    refused: HashSet<String>,
     // Canonical addresses supplied for each request in this try.
     granted: HashMap<String, HashSet<String>>,
     // Granted and then refused. Later tries treat these as missing from the start.
@@ -512,6 +514,7 @@ impl<'a> Expansion<'a> {
             cache_remaining: options.max_bytes,
             cached_bytes: HashMap::new(),
             denied_requests: HashSet::new(),
+            refused: HashSet::new(),
             granted: HashMap::new(),
             withdrawn: HashSet::new(),
             tainted: false,
@@ -539,7 +542,10 @@ impl<'a> Expansion<'a> {
             for (_, plan) in roots.iter_mut() {
                 plan.0.iter_mut().for_each(Occurrence::reset);
             }
+            let mut refused = std::mem::take(&mut self.refused);
+            refused.extend(self.denied_requests.drain());
             *self = Self {
+                refused,
                 withdrawn: std::mem::take(&mut self.withdrawn),
                 ..Self::new(self.resolver, self.options, projected)
             };
@@ -704,7 +710,8 @@ impl<'a> Expansion<'a> {
                 (Err(_), Some(binding)) => binding,
                 _ => continue,
             };
-            match self.resolve_target(&item.reference(source), Some(binding)) {
+            let r = item.reference(source);
+            match self.resolve_target(&r, Some(binding)) {
                 Ok(fresh) if fresh.binding == *binding => continue,
                 // Only a changed document can overrun the budget that admission
                 // stayed within. After an earlier change, this one may be innocent.
@@ -716,6 +723,7 @@ impl<'a> Expansion<'a> {
                 }
                 _ => {}
             }
+            self.denied_requests.insert(r.address.into());
             self.withdrawn.insert(binding.address.clone());
             self.tainted = true;
         }
@@ -726,6 +734,9 @@ impl<'a> Expansion<'a> {
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
+        if self.refused.contains(r.address) {
+            return Err(DiagnosticCode::Missing);
+        }
         self.resolve_target(r, None)
     }
 
