@@ -8,6 +8,7 @@ Import `llmtxt_core::lmd`. The scanner borrows the original UTF-8 text. A `Span`
 pub fn scan(source: &str) -> LmdDoc<'_>
 pub fn lint(source: &str) -> Vec<Diagnostic>
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
+pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
 pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a>
 pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String
 pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
@@ -48,6 +49,27 @@ Wikilinks accept up to 256 Unicode code points between the brackets. Mentions an
 ## Components
 
 A `Component` has `name`, `attributes`, `span`, `body`, `line` and an optional `parent` index in `components`. The scanner recognizes nested `:::name` fences, a standalone `<CleoQuery q="open tasks" />` with only a double-quoted `q` (1–180 UTF-16 units), and code fences with the exact info string `cleo-html`. The latter exposes the sandboxed page as an opaque body span. Scanning never executes queries or HTML.
+
+## Rendering HTML
+
+```rust
+use llmtxt_core::lmd::{RenderOptions, render_html};
+
+let page = render_html("## Notes\n\n![[guide]]", RenderOptions {
+    include_toc: true,
+    base_url: Some("https://example.org/docs/"),
+    embed_url_template: Some("/fragment?ref={ref}"),
+    ..Default::default()
+});
+assert_eq!(page.toc[0].id, "h-notes");
+assert!(page.html.contains("hx-get=\"https://example.org/fragment?ref=guide\""));
+```
+
+`Rendered` contains the HTML fragment, diagnostics, the original frontmatter span, title and summary. The title falls back to the first heading and the summary to the description field. Treat metadata and TOC titles as plain text. With `include_toc`, the separate `toc` vector lists each heading's level, title and HTML ID in document order.
+
+Pass `resolver: Some(&resolver)` to inline authorized embeds with the default expansion limits and mark unavailable references with `lmd-missing`. Frontmatter stays out of the HTML, including in expanded documents. Without a resolver, references and embeds remain available for host handling. For an unexpanded embed, the optional host template substitutes a percent-encoded address for `{ref}` and enables HTMX loading on reveal.
+
+The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTTP, HTTPS, mailto, relative paths and fragments. An HTTP(S) `base_url` resolves relative links and images. Unsafe URLs produce an `UnsafeUrl` diagnostic and leave the label or alt text visible.
 
 ## Expansion and corpus access
 

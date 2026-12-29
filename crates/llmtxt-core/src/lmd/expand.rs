@@ -68,22 +68,37 @@ pub struct Expanded {
 
 /// Expand embeds only. Links and relations remain navigational references.
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded {
+    expand_inner(source, &scan(source), resolver, options, false).0
+}
+
+pub(super) fn expand_inner(
+    source: &str,
+    doc: &LmdDoc<'_>,
+    resolver: &dyn Resolver,
+    options: ExpandOptions,
+    for_html: bool,
+) -> (Expanded, Vec<usize>) {
     let mut state = Expansion {
         resolver,
         options,
+        for_html,
+        missing: Vec::new(),
         projected: source.len(),
         remaining: options.max_bytes,
         active: Vec::new(),
         used: HashSet::new(),
         result: Expanded::default(),
     };
-    state.render(source, &scan(source), 0..source.len());
-    state.result
+    state.render(source, doc, 0..source.len());
+    (state.result, state.missing)
 }
 
 struct Expansion<'a> {
     resolver: &'a dyn Resolver,
     options: ExpandOptions,
+    for_html: bool,
+    // Offsets in expanded text let HTML distinguish missing embeds from cycles.
+    missing: Vec<usize>,
     projected: usize,
     remaining: usize,
     active: Vec<Arc<str>>,
@@ -100,6 +115,9 @@ impl Expansion<'_> {
             }
             self.result.text.push_str(&text[cursor..r.span.start]);
             if let Err(code) = self.embed(r) {
+                if self.for_html && code == DiagnosticCode::Missing {
+                    self.missing.push(self.result.text.len());
+                }
                 self.result.text.push_str(&text[r.span.clone()]);
                 self.result.diagnostics.push(Diagnostic {
                     code,
@@ -140,13 +158,19 @@ impl Expansion<'_> {
             return Err(DiagnosticCode::ByteLimit);
         }
         let doc = scan(&text);
-        let span = if let Some(fragment) = reference.fragment.filter(|s| !s.is_empty()) {
+        let mut span = if let Some(fragment) = reference.fragment.filter(|s| !s.is_empty()) {
             fragment_span(&doc.fragments(text.len()), fragment)
                 .cloned()
                 .ok_or(DiagnosticCode::Missing)?
         } else {
             0..text.len()
         };
+        if self.for_html
+            && view == View::Full
+            && let Some(meta) = &doc.frontmatter
+        {
+            span.start = span.start.max(meta.end).min(span.end);
+        }
         let selected = &text[span.clone()];
         let replacement = match view {
             View::Full => Cow::Borrowed(selected),

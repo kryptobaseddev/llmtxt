@@ -4,6 +4,7 @@
 mod address;
 mod corpus;
 mod expand;
+mod html;
 mod reference;
 mod scan;
 
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
+pub use html::{RenderOptions, Rendered, TocEntry, render_html};
 pub use scan::scan;
 
 pub type Span = Range<usize>;
@@ -101,6 +103,7 @@ pub struct Component<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticCode {
     Missing,
+    UnsafeUrl,
     Cycle,
     DepthLimit,
     ByteLimit,
@@ -150,5 +153,7 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod html_tests;
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,14 @@ use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::{BTreeMap, HashMap};
 
+pub(super) fn markdown_options() -> Options {
+    Options::ENABLE_GFM
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
+}
+
 /// Scan without normalizing or copying the original Markdown.
 pub fn scan(source: &str) -> LmdDoc<'_> {
     let start = source
@@ -195,11 +203,7 @@ struct Markdown {
 impl Markdown {
     fn parse(source: &str, body: usize) -> Self {
         let mut md = Self::default();
-        let options = Options::ENABLE_GFM
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_STRIKETHROUGH;
-        let parser = Parser::new_ext(&source[body..], options);
+        let parser = Parser::new_ext(&source[body..], markdown_options());
         for (_, def) in parser.reference_definitions().iter() {
             md.opaque.push(body + def.span.start..body + def.span.end);
         }
