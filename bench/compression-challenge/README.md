@@ -68,3 +68,4 @@ One executable; see the docstring in `harness.py` for `pack`, `unpack`, `getmany
 | Entry | Track | Ratio | With assets | Warm read | Search | Verified by lead |
 |---|---|---:|---:|---|---|---|
 | identity | live | 1.0x | 1.0x | 0.8 ms | exact | yes |
+| self-index | live | 19.15x | 19.15x | 1.4 ms | exact | pending |
