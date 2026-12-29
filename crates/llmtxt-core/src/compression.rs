@@ -170,7 +170,6 @@ pub fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn test_compress_decompress_roundtrip() {
@@ -266,40 +265,14 @@ mod tests {
 
     #[test]
     fn test_bounded_zstd_ignores_lying_content_size() {
-        let input = vec![0; 4096];
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("encoder");
-        encoder
-            .set_pledged_src_size(Some(input.len() as u64))
-            .expect("set content size");
-        encoder.write_all(&input).expect("write frame");
-        let mut compressed = encoder.finish().expect("finish frame");
-
-        let descriptor = compressed[4];
-        let single_segment = descriptor & 0x20 != 0;
-        let content_size_len = match descriptor >> 6 {
-            0 if single_segment => 1,
-            0 => 0,
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-        let dictionary_id_len = match descriptor & 0x03 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        };
-        assert!(
-            content_size_len > 0,
-            "test frame must declare a content size"
-        );
-        let content_size_offset = 5 + usize::from(!single_segment) + dictionary_id_len;
-        let declared_size = (input.len() as u64) * 2;
-        compressed[content_size_offset..content_size_offset + content_size_len]
-            .copy_from_slice(&declared_size.to_le_bytes()[..content_size_len]);
-
-        let error = zstd_decompress_bounded(&compressed, 16).expect_err("cap must be enforced");
-        assert!(error.contains("exceeds 16-byte limit"));
+        // Sixteen declared bytes, with two four-byte raw blocks; the cap fires on block one.
+        let compressed = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, // header
+            0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // non-final raw block
+            0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // final raw block
+        ];
+        let error = zstd_decompress_bounded(&compressed, 3).expect_err("cap must be enforced");
+        assert!(error.contains("exceeds 3-byte limit"));
     }
 
     #[test]
