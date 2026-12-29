@@ -13,12 +13,16 @@ import sys
 
 
 TABLE_PURPOSE = {
-    "documents": "`entry`, `list` (in-force heads), `lookup` (by doc_id/slug), `outline`",
+    "packs": "32-byte `pack_digest` lookup table (1 row per pack; integer `pack_id` surrogate key)",
+    "objects": "32-byte `sha256` lookup table (stored once per unique object; integer `obj_id` surrogate key)",
+    "mimes": "MIME/kind string lookup table (integer `mime_id`/`kind_id` surrogate key)",
+    "ref_kinds": "edge/identifier kind lookup table (integer `kind_id` surrogate key)",
+    "documents": "`entry`, `list` (in-force heads), `lookup` (by doc_id/slug), `outline`, `corpus_map`",
     "versions": "`list` (superseded/history), `lookup` (by version_uid/sha), `read_address`, `search_atlas`",
-    "composition": "`outline` chunk spans, `#cN` addressing (optional/rebuildable; HEAD-only in Default)",
+    "composition": "`outline` chunk spans, `#cN` addressing (HEAD-only in Default; normalized with `obj_id`)",
     "version_changes": "`outline(doc, since_version)` zero-decode chunk diffs across history (Default profile)",
     "blocks": "block compression stats, SQL Q4 identical-block audit",
-    "refs": "`links`, `backlinks`, `entry` link-degree ranking, SQL Q1/Q2",
+    "refs": "`links`, `backlinks`, `entry` link-degree ranking, SQL Q1/Q2 (indexed by `idx_refs_backlinks`)",
     "identifiers": "fast pack-wide SHA-256 / SHA-1 / UUID lookup bitmasks",
     "ident_refs": "SQL Q3 identifier mention lookup (HEAD-only in Default)",
     "search_index": "vocab-free literal-search candidate pruning (Tier-0 HEAD blocks in Default)",
@@ -202,8 +206,11 @@ def main():
     bms = atlas["index_build_ms"]
     raw_b = totals["raw_bytes"]
     pack_b = totals["pack_alone_bytes"]
+    def_in_pack_b = totals["default_in_pack_index_bytes"]
     def_sqlite_b = profiles["default"]["sqlite_file_bytes"]
     full_sqlite_b = profiles["full"]["sqlite_file_bytes"]
+    sq_def_dbstat = profiles["default"].get("sqlite_dbstat_bytes", {})
+    sq_full_dbstat = profiles["full"].get("sqlite_dbstat_bytes", {})
 
     pg_def = sql_verify.get("imported_databases", {}).get("default", {}).get("postgres")
     pg_full = sql_verify.get("imported_databases", {}).get("full", {}).get("postgres")
@@ -215,70 +222,88 @@ def main():
         "",
         f"Public CI reference corpus: `{manifest_cfg['repo']}` @ `{pinned}` (`{full_objects:,}` objects, `{full_bytes:,}` raw bytes).",
         "",
-        "### 1. Real Storage Totals Side by Side (Public `cleo-full` Corpus)",
+        "### 1. Real Measured Storage Totals Side by Side (Public `cleo-full` Corpus)",
+        "",
+        "Every row below measures an actual written and read-back artifact (SQLite verified via `read_index_web_sqlite == web`; in-pack `meta[\"index_web/1\"]` verified via `IndexWeb::decode_compact == web` with zero dropped columns).",
         "",
         "| Storage Configuration | Index Bytes (% of Pack) | Total Bytes | Ratio vs Raw |",
         "|---|---:|---:|---:|",
         f"| **Plain baseline (`zstd-3` per object)** | — | {totals['plain_zstd3_bytes']:,} | {totals['plain_zstd3_ratio']}x |",
         f"| **Pack alone (`ltxp zstd/1`)** | 0 (0.0%) | {pack_b:,} | **{totals['pack_alone_ratio']}x** |",
-        f"| **Pack + Default IndexWeb (real SQLite + indexes)** | {def_sqlite_b:,} ({def_sqlite_b * 100.0 / max(1, pack_b):.2f}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
+        f"| **Pack + Default IndexWeb (real written & decoded in-pack `index_web/1`, full columns)** | {def_in_pack_b:,} ({totals['default_in_pack_pct_of_pack']}%) | {totals['pack_plus_default_in_pack_bytes']:,} | **{totals['pack_plus_default_in_pack_ratio']}x** |",
+        f"| **Pack + Default IndexWeb (real normalized SQLite DB)** | {def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
     ]
     if pg_def_total is not None:
         lines.append(
-            f"| **Pack + Default IndexWeb (real Postgres `pg_total_relation_size`)** | {pg_def_total:,} ({pg_def_total * 100.0 / max(1, pack_b):.2f}%) | {pack_b + pg_def_total:,} | **{fmt_ratio(raw_b, pack_b + pg_def_total)}** |"
+            f"| **Pack + Default IndexWeb (real normalized Postgres `pg_total_relation_size`)** | {pg_def_total:,} ({pg_def_total * 100.0 / max(1, pack_b):.2f}%) | {pack_b + pg_def_total:,} | **{fmt_ratio(raw_b, pack_b + pg_def_total)}** |"
         )
     lines.extend([
-        f"| Pack + Full IndexWeb (real SQLite + indexes) | {full_sqlite_b:,} ({full_sqlite_b * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_sqlite_bytes']:,} | {totals['pack_plus_full_sqlite_ratio']}x |",
+        f"| Pack + Full IndexWeb (real normalized SQLite DB) | {full_sqlite_b:,} ({full_sqlite_b * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_sqlite_bytes']:,} | {totals['pack_plus_full_sqlite_ratio']}x |",
     ])
     if pg_full_total is not None:
         lines.append(
-            f"| Pack + Full IndexWeb (real Postgres `pg_total_relation_size`) | {pg_full_total:,} ({pg_full_total * 100.0 / max(1, pack_b):.1f}%) | {pack_b + pg_full_total:,} | {fmt_ratio(raw_b, pack_b + pg_full_total)} |"
+            f"| Pack + Full IndexWeb (real normalized Postgres `pg_total_relation_size`) | {pg_full_total:,} ({pg_full_total * 100.0 / max(1, pack_b):.1f}%) | {pack_b + pg_full_total:,} | {fmt_ratio(raw_b, pack_b + pg_full_total)} |"
         )
 
     lines.extend([
         "",
-        "### 2. Per-Table Breakdown & What Each Table Buys (Public `cleo-full` Corpus)",
+        "### 2. Real Database Per-Table Breakdown (`cleo-full`, Normalized Integer Surrogate Keys)",
         "",
         f"IndexWeb rebuild time: **Minimal** = `{bms['minimal']} ms`, **Default** = `{bms['default']} ms`, **Full** = `{bms['full']} ms`.",
         "",
-        "| Table | Full Raw (B) | Default Raw (B) | Postgres Default (B) | Postgres Full (B) | What It Buys |",
+        "| Table / Index | SQLite Default `dbstat` (B) | SQLite Full `dbstat` (B) | Postgres Default (B) | Postgres Full (B) | What It Buys |",
         "|---|---:|---:|---:|---:|---|",
     ])
-    for tbl in ["documents", "versions", "composition", "version_changes", "blocks", "refs", "identifiers", "ident_refs", "search_index"]:
-        fr = profiles["full"]["raw_row_bytes"][tbl]
-        dr = profiles["default"]["raw_row_bytes"][tbl]
+    all_tables = [
+        "packs", "objects", "mimes", "ref_kinds",
+        "documents", "versions", "composition", "version_changes",
+        "blocks", "refs", "identifiers", "ident_refs", "search_index",
+    ]
+    for tbl in all_tables:
+        sqd = sq_def_dbstat.get(tbl, 0)
+        sqf = sq_full_dbstat.get(tbl, 0)
         pgd = f"{pg_def['per_table'].get(tbl, {}).get('total_bytes', 0):,}" if pg_def else "—"
         pgf = f"{pg_full['per_table'].get(tbl, {}).get('total_bytes', 0):,}" if pg_full else "—"
-        lines.append(f"| `{tbl}` | {fr:,} | {dr:,} | {pgd} | {pgf} | {TABLE_PURPOSE[tbl]} |")
+        lines.append(f"| `{tbl}` | {sqd:,} | {sqf:,} | {pgd} | {pgf} | {TABLE_PURPOSE[tbl]} |")
+    # Include any secondary/auto indexes reported by SQLite dbstat
+    for idx_name in sorted(set(sq_def_dbstat.keys()) | set(sq_full_dbstat.keys())):
+        if idx_name in all_tables or idx_name == "sqlite_schema":
+            continue
+        lines.append(
+            f"| *(index)* `{idx_name}` | {sq_def_dbstat.get(idx_name, 0):,} | {sq_full_dbstat.get(idx_name, 0):,} | *(included in table)* | *(included in table)* | SQLite index |"
+        )
     lines.append(
-        f"| **TOTAL** | **{profiles['full']['raw_row_bytes']['total']:,}** | **{profiles['default']['raw_row_bytes']['total']:,}** | **{f'{pg_def_total:,}' if pg_def_total is not None else '—'}** | **{f'{pg_full_total:,}' if pg_full_total is not None else '—'}** | SQLite Default={def_sqlite_b:,} B, Full={full_sqlite_b:,} B |"
+        f"| **TOTAL FILE / RELATION BYTES** | **{def_sqlite_b:,} ({totals['default_sqlite_pct_of_pack']}% of pack)** | **{full_sqlite_b:,}** | **{f'{pg_def_total:,}' if pg_def_total is not None else '—'}** | **{f'{pg_full_total:,}' if pg_full_total is not None else '—'}** | Embedded full-column `index_web/1` = {def_in_pack_b:,} B ({totals['default_in_pack_pct_of_pack']}% of pack) |"
     )
 
     lines.extend([
         "",
-        "### 3. Public Corpus Harness Results (Pack Alone + Pack With Real SQLite Index)",
+        "### 3. Public Corpus Harness Results (Pack Alone + Real Index Totals)",
         "",
-        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack + Default SQLite Index (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack + Default SQLite (Ratio) | Pack + Embedded `index_web/1` (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ])
     for r in harness_results:
         if r["corpus_label"] == "cleo-full":
-            comb = r["store_bytes"] + def_sqlite_b
-            comb_str = f"{comb:,} ({fmt_ratio(r['raw_bytes'], comb)})"
+            comb_sq = r["store_bytes"] + def_sqlite_b
+            comb_sq_str = f"{comb_sq:,} ({fmt_ratio(r['raw_bytes'], comb_sq)})"
+            comb_ip = r["store_bytes"] + def_in_pack_b
+            comb_ip_str = f"{comb_ip:,} ({fmt_ratio(r['raw_bytes'], comb_ip)})"
         else:
-            comb_str = "— (see cleo-full)"
+            comb_sq_str = "— (see cleo-full)"
+            comb_ip_str = "— (see cleo-full)"
         lines.append(
             f"| {r['corpus_label']} | {r['codec_label']} | {r['objects']:,} | {r['raw_bytes']:,} | "
-            f"{r['store_bytes']:,} (**{r['ratio']}x**) | {comb_str} | {r['pack_seconds']} | {r['unpack_seconds']} | "
+            f"{r['store_bytes']:,} (**{r['ratio']}x**) | {comb_sq_str} | {comb_ip_str} | {r['pack_seconds']} | {r['unpack_seconds']} | "
             f"{r['warm_get_ms_avg']} | {r['cold_get_ms_p50']} | {r.get('search_ms_p50', '-')} | {r['lossless']} |"
         )
 
     lines.extend([
         "",
-        "### 4. Deterministic Synthetic Workloads (Pack Alone vs Pack + Real SQLite vs Plain Baseline)",
+        "### 4. Deterministic Synthetic Workloads (Pack Alone vs Pack + Real Index vs Plain Baseline)",
         "",
-        "| Workload | Raw Bytes | Plain `zstd-3/obj` (Ratio) | Pack Alone (Ratio) | Pack + Default SQLite (Ratio) | Index Build (ms) | Append Cost | Latest Cold/Warm (ms) | Old Cold/Warm (ms) | Search (ms, exact) |",
-        "|---|---:|---:|---:|---:|---:|---|---|---|---|",
+        "| Workload | Raw Bytes | Plain `zstd-3/obj` (Ratio) | Pack Alone (Ratio) | Pack + Embedded `index_web/1` (Ratio) | Pack + Default SQLite (Ratio) | Index Build (ms) | Append Cost | Latest Cold/Warm (ms) | Old Cold/Warm (ms) | Search (ms, exact) |",
+        "|---|---:|---:|---:|---:|---:|---:|---|---|---|---|",
     ])
     for w in synth["workloads"]:
         append_s = (
@@ -289,6 +314,7 @@ def main():
         lines.append(
             f"| {w['workload']} | {w['raw_bytes']:,} | {w['zstd3_per_object_bytes']:,} ({w['zstd3_ratio']}x) | "
             f"{w['ltxp_pack_bytes']:,} (**{w['ltxp_ratio']}x**) | "
+            f"{w['ltxp_plus_in_pack_bytes']:,} ({w['ltxp_plus_in_pack_ratio']}x) | "
             f"{w['ltxp_plus_sqlite_bytes']:,} ({w['ltxp_plus_sqlite_ratio']}x) | {w['index_build_ms']} | {append_s} | "
             f"{w['cold_read_latest_ms']} ({w['cold_read_latest_blocks']} blk) / {w['warm_read_latest_ms']} | "
             f"{w['cold_read_old_ms']} ({w['cold_read_old_blocks']} blk) / {w['warm_read_old_ms']} | "
@@ -299,10 +325,11 @@ def main():
     sr_def = rp["default_index"]["search"]
     em = atlas["entry_map"]
     fl = atlas["full_listing"]
+    cm = atlas["corpus_map_levels"]
     j = atlas["journeys"]
     lines.extend([
         "",
-        "### 5. Read-Path Cost by Index Tier (Tokens / Bytes / Blocks Decoded)",
+        "### 5. Read-Path Cost by Index Tier & Budgeted `corpus_map` Level Degradation (T876 AC1)",
         "",
         "| Operation | No Index | Default Index (HEAD + `version_changes`) | Full Index |",
         "|---|---|---|---|",
@@ -312,17 +339,30 @@ def main():
         f"| `read` (matching chunk) | {rp['no_index']['read']['tokens']:,} tok ({rp['no_index']['read']['bytes']:,} B, {rp['no_index']['read']['blocks_decoded']} blk) | {rp['default_index']['read']['tokens']:,} tok ({rp['default_index']['read']['bytes']:,} B, 1 blk) | {rp['full_index']['read']['tokens']:,} tok ({rp['full_index']['read']['bytes']:,} B, 1 blk) |",
         f"| `search` (latest / old version) | {rp['no_index']['search']['tokens']:,} tok ({rp['no_index']['search']['blocks_decoded']} blk scan) | latest: {sr_def.get('latest_search_tokens', 0):,} tok ({sr_def.get('latest_search_blocks_decoded', 0)} blk, {sr_def.get('latest_search_ms', 0)} ms); old-version: {sr_def.get('old_version_search_tokens', 0):,} tok ({sr_def.get('old_version_search_blocks_decoded', 0)}/{sr_def.get('total_pack_blocks', 0)} blk, {sr_def.get('old_version_search_ms', 0)} ms) | identical to Default (pack search prunes blocks via hybrid bit-planes) |",
         "",
-        "### 6. Verified Complete Agent Map Journeys (`StopReason::Complete`, Zero Truncation)",
+        f"- **`corpus_map` level degradation on `cleo-full`**: `4,096` tok -> `{cm['budget_4096']['level']}` (`{cm['budget_4096']['tokens_used']:,}` tok, `degraded={cm['budget_4096']['degraded']}`); `250,000` tok -> `{cm['budget_250000']['level']}` (`{cm['budget_250000']['tokens_used']:,}` tok, all `{cm['budget_250000']['documents_returned']:,}` docs); `10,000,000` tok -> `{cm['budget_10000000']['level']}` (`{cm['budget_10000000']['tokens_used']:,}` tok, all `{cm['budget_10000000']['total_sections']:,}` sections).",
+        "",
+        "### 6. Verified Complete Agent Map Journeys & Real Postgres Corpus Query Parity",
         "",
         f"- **Entry map**: `{em['tokens']:,}` tokens (~`{em['bytes_est']:,}` B) covering `{em['documents']:,}` docs / `{em['versions']:,}` versions (`{em['stop_reason']}`).",
         f"- **Full listing**: `{fl['tokens']:,}` tokens (~`{fl['bytes_est']:,}` B) for `{fl['items']:,}` in-force items (`{fl['stop_reason']}`).",
         "",
-        "| Scripted Agent Journey | Atlas Tokens | Baseline Tokens | Reduction | Complete & Verified |",
-        "|---|---:|---:|---:|---|",
-        f"| 1. Known ID (`lookup` vs listing+doc) | {j['known_id']['atlas_tokens']:,} | {j['known_id']['naive_listing_plus_doc_tokens']:,} (doc alone: {j['known_id']['whole_doc_tokens']:,}) | {j['known_id']['naive_listing_plus_doc_tokens'] / max(1, j['known_id']['atlas_tokens']):.1f}x | `{j['known_id']['stop_reason']}` (`verified={j['known_id']['verified_complete']}`) |",
-        f"| 2. Find section by literal + read chunk | {j['find_section_by_literal']['atlas_tokens']:,} | {j['find_section_by_literal']['whole_docs_tokens']:,} | {j['find_section_by_literal']['whole_docs_tokens'] / max(1, j['find_section_by_literal']['atlas_tokens']):.1f}x | search=`{j['find_section_by_literal']['search_stop_reason']}`, chunk=`{j['find_section_by_literal']['chunk_stop_reason']}` (`verified={j['find_section_by_literal']['verified_complete']}`) |",
-        f"| 3. What changed since version (`outline` + ALL changed chunks) | {j['changed_since_version']['atlas_tokens']:,} | {j['changed_since_version']['whole_two_versions_tokens']:,} | {j['changed_since_version']['whole_two_versions_tokens'] / max(1, j['changed_since_version']['atlas_tokens']):.1f}x | `{j['changed_since_version']['outline_stop_reason']}` ({j['changed_since_version']['changed_chunks_read']}/{j['changed_since_version']['changed_chunks']} changed of {j['changed_since_version']['total_chunks']} chunks, `verified={j['changed_since_version']['verified_complete']}`) |",
+        "| Scripted Agent Journey | Atlas Tokens | Baseline Tokens | Notes & Reduction | Complete & Verified |",
+        "|---|---:|---:|---|---|",
+        f"| 1. Known ID (`lookup`) | {j['known_id']['atlas_tokens']:,} | {j['known_id']['whole_doc_tokens']:,} (direct doc read) | **No savings over reading doc directly** (+{j['known_id']['overhead_tokens_vs_direct_doc']} tok citation header; avoids full-listing discovery of {fl['tokens']:,} tok only if ID was unknown) | `{j['known_id']['stop_reason']}` (`verified={j['known_id']['verified_complete']}`) |",
+        f"| 2. Find section by literal + read chunk | {j['find_section_by_literal']['atlas_tokens']:,} | {j['find_section_by_literal']['whole_docs_tokens']:,} | **{j['find_section_by_literal']['whole_docs_tokens'] / max(1, j['find_section_by_literal']['atlas_tokens']):.1f}x** reduction | search=`{j['find_section_by_literal']['search_stop_reason']}`, chunk=`{j['find_section_by_literal']['chunk_stop_reason']}` (`verified={j['find_section_by_literal']['verified_complete']}`) |",
+        f"| 3. What changed since version (`outline` + ALL changed chunks) | {j['changed_since_version']['atlas_tokens']:,} | {j['changed_since_version']['whole_two_versions_tokens']:,} | **{j['changed_since_version']['whole_two_versions_tokens'] / max(1, j['changed_since_version']['atlas_tokens']):.1f}x** reduction | `{j['changed_since_version']['outline_stop_reason']}` ({j['changed_since_version']['changed_chunks_read']}/{j['changed_since_version']['changed_chunks']} changed of {j['changed_since_version']['total_chunks']} chunks; independent diff verified={j['changed_since_version']['independent_diff_verified']}, {j['changed_since_version']['independent_new_lines_covered']}/{j['changed_since_version']['independent_new_lines_total']} new lines covered) |",
     ])
+
+    # Report SQLite + Postgres query parity on both fixture AND real cleo-full benchmark corpus!
+    lines.extend(["", "**SQLite + Postgres SQL Query Parity (`INDEX_SCHEMA.md` Q1–Q5)**:"])
+    for label in ["default", "full"]:
+        db_info = sql_verify.get("imported_databases", {}).get(label)
+        if db_info and db_info.get("queries_verified"):
+            qs = ", ".join(
+                f"{q['query']}={q['sqlite_rows']} rows (pg={q['postgres_checked']}, identical={q['identical']})"
+                for q in db_info["queries_verified"]
+            )
+            lines.append(f"- `cleo-full` ({label}): {qs}")
 
     summary_md = "\n".join(lines) + "\n"
     open(os.path.join(args.out_dir, "SUMMARY.md"), "w", encoding="utf-8").write(summary_md)

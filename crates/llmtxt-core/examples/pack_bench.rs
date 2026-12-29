@@ -14,14 +14,16 @@
 //!   - complete, verified scripted Atlas journeys (`StopReason::Complete`, zero truncation).
 
 use llmtxt_core::pack::{
-    CODEC_ZSTD_1, CodecRegistry, IndexBuildOptions, IndexProfile, IndexTableSizes, IndexWeb,
-    Limits, ListFilter, LooseObject, ManifestAlias, PackBuilder, PackOptions, PackReader,
-    ReadOutcome, RefEdgeRow, SearchOptions, StopReason, backlinks, entry, estimate_tokens, list,
-    lookup, outline, read_address, repack_flat, search_atlas, sha256_bytes,
+    BlockIndexRow, CODEC_ZSTD_1, CodecRegistry, CompositionRow, DocumentIndexRow,
+    INDEX_WEB_META_KEY, IdentOccurrenceRow, IdentifierRow, IndexBuildOptions, IndexProfile,
+    IndexTableSizes, IndexWeb, Limits, ListFilter, LooseObject, ManifestAlias, MapLevel,
+    PackBuilder, PackOptions, PackReader, ReadOutcome, RefEdgeRow, SearchIndexRow, SearchOptions,
+    StampedRefRow, StopReason, VersionChangeRow, VersionIndexRow, backlinks, corpus_map, entry,
+    estimate_tokens, list, lookup, outline, read_address, repack_flat, search_atlas, sha256_bytes,
 };
 use rusqlite::{Connection, params};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
@@ -110,109 +112,149 @@ fn encode_delta_varints(ids: &[u32]) -> Vec<u8> {
     out
 }
 
+fn decode_delta_varints(blob: &[u8]) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev = 0u32;
+    while i < blob.len() {
+        let mut val = 0u32;
+        let mut shift = 0u32;
+        loop {
+            if i >= blob.len() {
+                return Err("truncated delta varint".into());
+            }
+            let b = blob[i];
+            i += 1;
+            val |= u32::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 28 {
+                return Err("delta varint overflow".into());
+            }
+        }
+        prev = prev.saturating_add(val);
+        out.push(prev);
+    }
+    Ok(out)
+}
+
 const INDEX_WEB_SQLITE_DDL: &str = r#"
+CREATE TABLE packs (
+    pack_id     INTEGER PRIMARY KEY,
+    pack_digest BLOB    NOT NULL UNIQUE
+);
+
+CREATE TABLE objects (
+    obj_id  INTEGER PRIMARY KEY,
+    pack_id INTEGER NOT NULL,
+    sha256  BLOB    NOT NULL
+);
+
+CREATE TABLE mimes (
+    mime_id INTEGER PRIMARY KEY,
+    mime    TEXT    NOT NULL UNIQUE
+);
+
+CREATE TABLE ref_kinds (
+    kind_id INTEGER PRIMARY KEY,
+    kind    TEXT    NOT NULL UNIQUE
+);
+
 CREATE TABLE documents (
-    pack_digest      BLOB    NOT NULL,
+    doc_pk           INTEGER PRIMARY KEY,
+    pack_id          INTEGER NOT NULL,
     doc_id           TEXT    NOT NULL,
-    task             TEXT    NOT NULL,
-    slug             TEXT    NOT NULL,
-    kind             TEXT    NOT NULL,
-    mime             TEXT    NOT NULL,
+    task_len         INTEGER NOT NULL,
+    kind_id          INTEGER NOT NULL,
+    mime_id          INTEGER NOT NULL,
     head_version_uid TEXT    NOT NULL,
-    head_sha256      BLOB    NOT NULL,
+    head_obj_id      INTEGER NOT NULL,
     head_size        BIGINT  NOT NULL,
     version_count    INTEGER NOT NULL,
     cold             INTEGER NOT NULL DEFAULT 0,
     links_in         INTEGER NOT NULL DEFAULT 0,
     links_out        INTEGER NOT NULL DEFAULT 0,
-    updated_rank     INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (pack_digest, doc_id)
+    updated_rank     INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_documents_kind ON documents (pack_digest, cold, kind);
 
 CREATE TABLE versions (
-    pack_digest        BLOB    NOT NULL,
-    doc_id             TEXT    NOT NULL,
-    version_uid        TEXT    NOT NULL,
-    parent_version_uid TEXT,
-    sha256             BLOB    NOT NULL,
-    byte_size          BIGINT  NOT NULL,
-    superseded         INTEGER NOT NULL DEFAULT 0,
-    cold               INTEGER NOT NULL DEFAULT 0,
-    mime               TEXT    NOT NULL,
-    seq_rank           INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (pack_digest, doc_id, version_uid)
+    ver_pk        INTEGER PRIMARY KEY,
+    pack_id       INTEGER NOT NULL,
+    doc_pk        INTEGER NOT NULL,
+    version_uid   TEXT    NOT NULL,
+    parent_ver_pk INTEGER,
+    obj_id        INTEGER NOT NULL,
+    byte_size     BIGINT  NOT NULL,
+    superseded    INTEGER NOT NULL DEFAULT 0,
+    cold          INTEGER NOT NULL DEFAULT 0,
+    mime_id       INTEGER NOT NULL,
+    seq_rank      INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_versions_sha256 ON versions (pack_digest, sha256);
 
 CREATE TABLE composition (
-    pack_digest      BLOB    NOT NULL,
-    object_sha256    BLOB    NOT NULL,
+    comp_pk          INTEGER PRIMARY KEY,
+    obj_id           INTEGER NOT NULL,
     chunk_seq        INTEGER NOT NULL,
     chunk_id         INTEGER NOT NULL,
     block_id         INTEGER NOT NULL,
     byte_offset      INTEGER NOT NULL,
     byte_len         INTEGER NOT NULL,
-    chunk_sha_prefix BLOB    NOT NULL,
-    PRIMARY KEY (pack_digest, object_sha256, chunk_seq)
+    chunk_sha_prefix BLOB    NOT NULL
 );
-CREATE INDEX idx_composition_chunk ON composition (pack_digest, chunk_id);
-CREATE INDEX idx_composition_block ON composition (pack_digest, block_id);
 
 CREATE TABLE version_changes (
-    pack_digest        BLOB NOT NULL,
-    doc_id             TEXT NOT NULL,
-    version_uid        TEXT NOT NULL,
-    parent_version_uid TEXT,
-    added_chunk_ids    BLOB NOT NULL,
-    removed_chunk_ids  BLOB NOT NULL,
-    PRIMARY KEY (pack_digest, doc_id, version_uid)
+    ver_pk            INTEGER PRIMARY KEY,
+    pack_id           INTEGER NOT NULL,
+    added_chunk_ids   BLOB    NOT NULL,
+    removed_chunk_ids BLOB    NOT NULL
 );
 
 CREATE TABLE blocks (
-    pack_digest BLOB    NOT NULL,
+    block_pk    INTEGER PRIMARY KEY,
+    pack_id     INTEGER NOT NULL,
     block_id    INTEGER NOT NULL,
     method      TEXT    NOT NULL,
     raw_len     INTEGER NOT NULL,
     comp_len    INTEGER NOT NULL,
     sha256      BLOB    NOT NULL,
-    chunk_count INTEGER NOT NULL,
-    PRIMARY KEY (pack_digest, block_id)
+    chunk_count INTEGER NOT NULL
 );
-CREATE INDEX idx_blocks_sha256 ON blocks (pack_digest, sha256);
 
 CREATE TABLE refs (
-    pack_digest BLOB NOT NULL,
-    from_id     TEXT NOT NULL,
-    to_id       TEXT NOT NULL,
-    kind        TEXT NOT NULL,
-    PRIMARY KEY (pack_digest, from_id, to_id, kind)
+    ref_pk      INTEGER PRIMARY KEY,
+    pack_id     INTEGER NOT NULL,
+    from_doc_pk INTEGER,
+    to_doc_pk   INTEGER,
+    from_ext    TEXT,
+    to_ext      TEXT,
+    kind_id     INTEGER NOT NULL
 );
-CREATE INDEX idx_refs_backlinks ON refs (pack_digest, to_id, kind);
+CREATE INDEX idx_refs_backlinks ON refs (pack_id, to_doc_pk, kind_id);
 
 CREATE TABLE identifiers (
-    pack_digest BLOB    NOT NULL,
+    ident_pk    INTEGER PRIMARY KEY,
+    pack_id     INTEGER NOT NULL,
     kind        TEXT    NOT NULL,
     width       INTEGER NOT NULL,
     entries     BLOB    NOT NULL,
     mask_width  INTEGER NOT NULL,
-    block_masks BLOB    NOT NULL,
-    PRIMARY KEY (pack_digest, kind)
+    block_masks BLOB    NOT NULL
 );
 
 CREATE TABLE ident_refs (
-    pack_digest   BLOB NOT NULL,
-    kind          TEXT NOT NULL,
-    value_hex     TEXT NOT NULL,
-    object_sha256 BLOB NOT NULL,
-    doc_id        TEXT NOT NULL,
-    version_uid   TEXT NOT NULL,
-    PRIMARY KEY (pack_digest, kind, value_hex, object_sha256, doc_id, version_uid)
+    ir_pk     INTEGER PRIMARY KEY,
+    pack_id   INTEGER NOT NULL,
+    kind_id   INTEGER NOT NULL,
+    value_hex TEXT    NOT NULL,
+    obj_id    INTEGER NOT NULL,
+    ver_pk    INTEGER NOT NULL
 );
-CREATE INDEX idx_ident_refs_value ON ident_refs (pack_digest, kind, value_hex);
 
 CREATE TABLE search_index (
-    pack_digest BLOB    NOT NULL,
+    si_pk       INTEGER PRIMARY KEY,
+    pack_id     INTEGER NOT NULL,
     scope       TEXT    NOT NULL,
     group_id    INTEGER NOT NULL,
     tok_buckets INTEGER NOT NULL,
@@ -222,14 +264,12 @@ CREATE TABLE search_index (
     win         INTEGER NOT NULL,
     tok_plane   BLOB    NOT NULL,
     bg_plane    BLOB    NOT NULL,
-    q_plane     BLOB    NOT NULL,
-    PRIMARY KEY (pack_digest, scope, group_id)
+    q_plane     BLOB    NOT NULL
 );
 "#;
 
-/// Materialize an [`IndexWeb`] into a real SQLite database using the exact `INDEX_SCHEMA.md` DDL
-/// and secondary indexes, run `VACUUM`, and return exact on-disk file bytes and optional per-object
-/// `dbstat` breakdown.
+/// Materialize an [`IndexWeb`] into a real SQLite database using the exact normalized surrogate-key
+/// `INDEX_SCHEMA.md` DDL, run `VACUUM`, and return exact on-disk file bytes and per-object `dbstat`.
 fn write_index_web_sqlite(
     web: &IndexWeb,
     path: &Path,
@@ -247,20 +287,119 @@ fn write_index_web_sqlite(
         .map_err(|e| e.to_string())?;
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let pack_id: i64 = 1;
+    tx.execute(
+        "INSERT INTO packs (pack_id, pack_digest) VALUES (?, ?)",
+        params![pack_id, web.pack_digest.as_slice()],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 1. Lookup tables: objects, mimes, ref_kinds
+    let mut sha_to_obj_id: HashMap<[u8; 32], i64> = HashMap::new();
+    let mut obj_shas: Vec<[u8; 32]> = Vec::new();
+    let mut intern_obj = |sha: [u8; 32]| -> i64 {
+        if let Some(&id) = sha_to_obj_id.get(&sha) {
+            id
+        } else {
+            let id = (obj_shas.len() + 1) as i64;
+            obj_shas.push(sha);
+            sha_to_obj_id.insert(sha, id);
+            id
+        }
+    };
+    for d in &web.documents {
+        intern_obj(d.head_sha256);
+    }
+    for v in &web.versions {
+        intern_obj(v.sha256);
+    }
+    for c in &web.composition {
+        intern_obj(c.object_sha256);
+    }
+    for ir in &web.ident_refs {
+        intern_obj(ir.object_sha256);
+    }
+    {
+        let mut st = tx
+            .prepare("INSERT INTO objects (obj_id, pack_id, sha256) VALUES (?, ?, ?)")
+            .map_err(|e| e.to_string())?;
+        for (i, sha) in obj_shas.iter().enumerate() {
+            st.execute(params![(i + 1) as i64, pack_id, sha.as_slice()])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    fn intern_str<'a>(map: &mut HashMap<&'a str, i64>, list: &mut Vec<&'a str>, s: &'a str) -> i64 {
+        if let Some(&id) = map.get(s) {
+            id
+        } else {
+            let id = (list.len() + 1) as i64;
+            list.push(s);
+            map.insert(s, id);
+            id
+        }
+    }
+
+    let mut mime_to_id: HashMap<&str, i64> = HashMap::new();
+    let mut mime_list: Vec<&str> = Vec::new();
+    for d in &web.documents {
+        intern_str(&mut mime_to_id, &mut mime_list, &d.kind);
+        intern_str(&mut mime_to_id, &mut mime_list, &d.mime);
+    }
+    for v in &web.versions {
+        intern_str(&mut mime_to_id, &mut mime_list, &v.mime);
+    }
+    {
+        let mut st = tx
+            .prepare("INSERT INTO mimes (mime_id, mime) VALUES (?, ?)")
+            .map_err(|e| e.to_string())?;
+        for (i, m) in mime_list.iter().enumerate() {
+            st.execute(params![(i + 1) as i64, m])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut rkind_to_id: HashMap<&str, i64> = HashMap::new();
+    let mut rkind_list: Vec<&str> = Vec::new();
+    for r in &web.refs {
+        intern_str(&mut rkind_to_id, &mut rkind_list, &r.kind);
+    }
+    for ir in &web.ident_refs {
+        intern_str(&mut rkind_to_id, &mut rkind_list, &ir.kind);
+    }
+    {
+        let mut st = tx
+            .prepare("INSERT INTO ref_kinds (kind_id, kind) VALUES (?, ?)")
+            .map_err(|e| e.to_string())?;
+        for (i, k) in rkind_list.iter().enumerate() {
+            st.execute(params![(i + 1) as i64, k])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 2. Documents
+    let mut doc_id_to_pk: HashMap<&str, i64> = HashMap::with_capacity(web.documents.len());
     {
         let mut st = tx
             .prepare("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for d in &web.documents {
+        for (i, d) in web.documents.iter().enumerate() {
+            let doc_pk = (i + 1) as i64;
+            doc_id_to_pk.insert(d.doc_id.as_str(), doc_pk);
+            let is_canonical = d.doc_id.len() == d.task.len() + 1 + d.slug.len()
+                && d.doc_id.starts_with(d.task.as_str())
+                && d.doc_id.as_bytes().get(d.task.len()) == Some(&b'/')
+                && d.doc_id.ends_with(d.slug.as_str());
+            let task_len = if is_canonical { d.task.len() as i64 } else { 0 };
             st.execute(params![
-                d.pack_digest.as_slice(),
+                doc_pk,
+                pack_id,
                 d.doc_id,
-                d.task,
-                d.slug,
-                d.kind,
-                d.mime,
+                task_len,
+                mime_to_id[d.kind.as_str()],
+                mime_to_id[d.mime.as_str()],
                 d.head_version_uid,
-                d.head_sha256.as_slice(),
+                sha_to_obj_id[&d.head_sha256],
                 d.head_size as i64,
                 d.version_count as i64,
                 i64::from(d.cold),
@@ -271,34 +410,49 @@ fn write_index_web_sqlite(
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 3. Versions
+    let mut ver_key_to_pk: HashMap<(&str, &str), i64> = HashMap::with_capacity(web.versions.len());
+    for (i, v) in web.versions.iter().enumerate() {
+        ver_key_to_pk.insert((v.doc_id.as_str(), v.version_uid.as_str()), (i + 1) as i64);
+    }
     {
         let mut st = tx
-            .prepare("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .prepare("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for v in &web.versions {
+        for (i, v) in web.versions.iter().enumerate() {
+            let ver_pk = (i + 1) as i64;
+            let doc_pk = doc_id_to_pk[v.doc_id.as_str()];
+            let parent_ver_pk: Option<i64> = v
+                .parent_version_uid
+                .as_deref()
+                .and_then(|p| ver_key_to_pk.get(&(v.doc_id.as_str(), p)).copied());
             st.execute(params![
-                v.pack_digest.as_slice(),
-                v.doc_id,
+                ver_pk,
+                pack_id,
+                doc_pk,
                 v.version_uid,
-                v.parent_version_uid,
-                v.sha256.as_slice(),
+                parent_ver_pk,
+                sha_to_obj_id[&v.sha256],
                 v.byte_size as i64,
                 i64::from(v.superseded),
                 i64::from(v.cold),
-                v.mime,
+                mime_to_id[v.mime.as_str()],
                 v.seq_rank as i64,
             ])
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 4. Composition
     {
         let mut st = tx
             .prepare("INSERT INTO composition VALUES (?,?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for c in &web.composition {
+        for (i, c) in web.composition.iter().enumerate() {
             st.execute(params![
-                c.pack_digest.as_slice(),
-                c.object_sha256.as_slice(),
+                (i + 1) as i64,
+                sha_to_obj_id[&c.object_sha256],
                 c.chunk_seq as i64,
                 c.chunk_id as i64,
                 c.block_id as i64,
@@ -309,31 +463,30 @@ fn write_index_web_sqlite(
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 5. Version changes
     {
         let mut st = tx
-            .prepare("INSERT INTO version_changes VALUES (?,?,?,?,?,?)")
+            .prepare("INSERT INTO version_changes VALUES (?,?,?,?)")
             .map_err(|e| e.to_string())?;
         for vc in &web.version_changes {
+            let ver_pk = ver_key_to_pk[&(vc.doc_id.as_str(), vc.version_uid.as_str())];
             let add_blob = encode_delta_varints(&vc.added_chunk_ids);
             let rem_blob = encode_delta_varints(&vc.removed_chunk_ids);
-            st.execute(params![
-                vc.pack_digest.as_slice(),
-                vc.doc_id,
-                vc.version_uid,
-                vc.parent_version_uid,
-                add_blob,
-                rem_blob,
-            ])
-            .map_err(|e| e.to_string())?;
+            st.execute(params![ver_pk, pack_id, add_blob, rem_blob])
+                .map_err(|e| e.to_string())?;
         }
     }
+
+    // 6. Blocks
     {
         let mut st = tx
-            .prepare("INSERT INTO blocks VALUES (?,?,?,?,?,?,?)")
+            .prepare("INSERT INTO blocks VALUES (?,?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for b in &web.blocks {
+        for (i, b) in web.blocks.iter().enumerate() {
             st.execute(params![
-                b.pack_digest.as_slice(),
+                (i + 1) as i64,
+                pack_id,
                 b.block_id as i64,
                 b.method,
                 b.raw_len as i64,
@@ -344,27 +497,47 @@ fn write_index_web_sqlite(
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 7. Refs
     {
         let mut st = tx
-            .prepare("INSERT INTO refs VALUES (?,?,?,?)")
+            .prepare("INSERT INTO refs VALUES (?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for r in &web.refs {
+        for (i, r) in web.refs.iter().enumerate() {
+            let from_pk = doc_id_to_pk.get(r.from_id.as_str()).copied();
+            let to_pk = doc_id_to_pk.get(r.to_id.as_str()).copied();
+            let from_ext = if from_pk.is_none() {
+                Some(r.from_id.as_str())
+            } else {
+                None
+            };
+            let to_ext = if to_pk.is_none() {
+                Some(r.to_id.as_str())
+            } else {
+                None
+            };
             st.execute(params![
-                r.pack_digest.as_slice(),
-                r.from_id,
-                r.to_id,
-                r.kind
+                (i + 1) as i64,
+                pack_id,
+                from_pk,
+                to_pk,
+                from_ext,
+                to_ext,
+                rkind_to_id[r.kind.as_str()],
             ])
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 8. Identifiers
     {
         let mut st = tx
-            .prepare("INSERT INTO identifiers VALUES (?,?,?,?,?,?)")
+            .prepare("INSERT INTO identifiers VALUES (?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for idr in &web.identifiers {
+        for (i, idr) in web.identifiers.iter().enumerate() {
             st.execute(params![
-                web.pack_digest.as_slice(),
+                (i + 1) as i64,
+                pack_id,
                 idr.kind,
                 i64::from(idr.width),
                 idr.entries,
@@ -374,29 +547,35 @@ fn write_index_web_sqlite(
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 9. Ident refs
     {
         let mut st = tx
             .prepare("INSERT INTO ident_refs VALUES (?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for ir in &web.ident_refs {
+        for (i, ir) in web.ident_refs.iter().enumerate() {
+            let ver_pk = ver_key_to_pk[&(ir.doc_id.as_str(), ir.version_uid.as_str())];
             st.execute(params![
-                ir.pack_digest.as_slice(),
-                ir.kind,
+                (i + 1) as i64,
+                pack_id,
+                rkind_to_id[ir.kind.as_str()],
                 ir.value_hex,
-                ir.object_sha256.as_slice(),
-                ir.doc_id,
-                ir.version_uid,
+                sha_to_obj_id[&ir.object_sha256],
+                ver_pk,
             ])
             .map_err(|e| e.to_string())?;
         }
     }
+
+    // 10. Search index
     {
         let mut st = tx
-            .prepare("INSERT INTO search_index VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .prepare("INSERT INTO search_index VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .map_err(|e| e.to_string())?;
-        for s in &web.search_index {
+        for (i, s) in web.search_index.iter().enumerate() {
             st.execute(params![
-                web.pack_digest.as_slice(),
+                (i + 1) as i64,
+                pack_id,
                 s.scope,
                 s.group_id as i64,
                 s.tok_buckets as i64,
@@ -411,10 +590,11 @@ fn write_index_web_sqlite(
             .map_err(|e| e.to_string())?;
         }
     }
+
     tx.commit().map_err(|e| e.to_string())?;
     conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
 
-    // Optional per-object SQLite dbstat breakdown (available when SQLITE_ENABLE_DBSTAT_VTAB is on)
+    // Per-object SQLite dbstat breakdown
     let mut per_obj: BTreeMap<String, u64> = BTreeMap::new();
     if let Ok(mut st) = conn.prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name")
         && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -427,6 +607,491 @@ fn write_index_web_sqlite(
 
     let file_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
     Ok((file_bytes, per_obj))
+}
+
+/// Real SQLite reader: reconstructs the complete [`IndexWeb`] from a normalized surrogate-key
+/// SQLite database written by [`write_index_web_sqlite`].
+fn read_index_web_sqlite(
+    path: &Path,
+    expected_digest: [u8; 32],
+    profile: IndexProfile,
+) -> Result<IndexWeb, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let pack_id: i64 = conn
+        .query_row(
+            "SELECT pack_id FROM packs WHERE pack_digest = ?",
+            params![expected_digest.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("pack_digest not found in SQLite packs: {e}"))?;
+
+    let mut obj_by_id: HashMap<i64, [u8; 32]> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT obj_id, sha256 FROM objects WHERE pack_id = ?")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, bytes) = row.map_err(|e| e.to_string())?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "invalid 32-byte sha256 in objects".to_string())?;
+            obj_by_id.insert(id, arr);
+        }
+    }
+
+    let mut mime_by_id: HashMap<i64, String> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT mime_id, mime FROM mimes")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, m) = row.map_err(|e| e.to_string())?;
+            mime_by_id.insert(id, m);
+        }
+    }
+
+    let mut rkind_by_id: HashMap<i64, String> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT kind_id, kind FROM ref_kinds")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, k) = row.map_err(|e| e.to_string())?;
+            rkind_by_id.insert(id, k);
+        }
+    }
+
+    let mut documents: Vec<DocumentIndexRow> = Vec::new();
+    let mut doc_id_by_pk: HashMap<i64, String> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT doc_pk, doc_id, task_len, kind_id, mime_id, head_version_uid, head_obj_id, \
+                 head_size, version_count, cold, links_in, links_out, updated_rank \
+                 FROM documents WHERE pack_id = ? ORDER BY doc_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (
+                doc_pk,
+                doc_id,
+                task_len,
+                kind_id,
+                mime_id,
+                head_version_uid,
+                head_obj_id,
+                head_size,
+                version_count,
+                cold,
+                links_in,
+                links_out,
+                updated_rank,
+            ) = row.map_err(|e| e.to_string())?;
+            let (task, slug) = if task_len > 0 && (task_len as usize) < doc_id.len() {
+                (
+                    doc_id[..task_len as usize].to_string(),
+                    doc_id[(task_len as usize) + 1..].to_string(),
+                )
+            } else {
+                ("unassigned".to_string(), doc_id.clone())
+            };
+            doc_id_by_pk.insert(doc_pk, doc_id.clone());
+            documents.push(DocumentIndexRow {
+                pack_digest: expected_digest,
+                doc_id,
+                task,
+                slug,
+                kind: mime_by_id[&kind_id].clone(),
+                mime: mime_by_id[&mime_id].clone(),
+                head_version_uid,
+                head_sha256: obj_by_id[&head_obj_id],
+                head_size: head_size as u64,
+                version_count: version_count as u32,
+                cold: cold != 0,
+                links_in: links_in as u32,
+                links_out: links_out as u32,
+                updated_rank: updated_rank as u32,
+            });
+        }
+    }
+
+    struct RawVerRow {
+        ver_pk: i64,
+        doc_pk: i64,
+        version_uid: String,
+        parent_ver_pk: Option<i64>,
+        obj_id: i64,
+        byte_size: i64,
+        superseded: i64,
+        cold: i64,
+        mime_id: i64,
+        seq_rank: i64,
+    }
+    let mut raw_vers: Vec<RawVerRow> = Vec::new();
+    let mut ver_info_by_pk: HashMap<i64, (String, String)> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT ver_pk, doc_pk, version_uid, parent_ver_pk, obj_id, byte_size, \
+                 superseded, cold, mime_id, seq_rank \
+                 FROM versions WHERE pack_id = ? ORDER BY ver_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok(RawVerRow {
+                    ver_pk: r.get(0)?,
+                    doc_pk: r.get(1)?,
+                    version_uid: r.get(2)?,
+                    parent_ver_pk: r.get(3)?,
+                    obj_id: r.get(4)?,
+                    byte_size: r.get(5)?,
+                    superseded: r.get(6)?,
+                    cold: r.get(7)?,
+                    mime_id: r.get(8)?,
+                    seq_rank: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let rv = row.map_err(|e| e.to_string())?;
+            ver_info_by_pk.insert(
+                rv.ver_pk,
+                (doc_id_by_pk[&rv.doc_pk].clone(), rv.version_uid.clone()),
+            );
+            raw_vers.push(rv);
+        }
+    }
+    let mut versions: Vec<VersionIndexRow> = Vec::with_capacity(raw_vers.len());
+    let mut ver_parent_by_pk: HashMap<i64, Option<String>> = HashMap::with_capacity(raw_vers.len());
+    for rv in raw_vers {
+        let parent_uid = rv.parent_ver_pk.map(|ppk| ver_info_by_pk[&ppk].1.clone());
+        ver_parent_by_pk.insert(rv.ver_pk, parent_uid.clone());
+        versions.push(VersionIndexRow {
+            pack_digest: expected_digest,
+            doc_id: doc_id_by_pk[&rv.doc_pk].clone(),
+            version_uid: rv.version_uid,
+            parent_version_uid: parent_uid,
+            sha256: obj_by_id[&rv.obj_id],
+            byte_size: rv.byte_size as u64,
+            superseded: rv.superseded != 0,
+            cold: rv.cold != 0,
+            mime: mime_by_id[&rv.mime_id].clone(),
+            seq_rank: rv.seq_rank as u32,
+        });
+    }
+
+    let mut composition: Vec<CompositionRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT c.obj_id, c.chunk_seq, c.chunk_id, c.block_id, c.byte_offset, c.byte_len, c.chunk_sha_prefix \
+                 FROM composition c JOIN objects o ON o.obj_id = c.obj_id \
+                 WHERE o.pack_id = ? ORDER BY c.comp_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (obj_id, chunk_seq, chunk_id, block_id, byte_offset, byte_len, prefix_vec) =
+                row.map_err(|e| e.to_string())?;
+            let prefix: [u8; 4] = prefix_vec
+                .try_into()
+                .map_err(|_| "invalid 4-byte chunk_sha_prefix".to_string())?;
+            composition.push(CompositionRow {
+                pack_digest: expected_digest,
+                object_sha256: obj_by_id[&obj_id],
+                chunk_seq: chunk_seq as u32,
+                chunk_id: chunk_id as u32,
+                block_id: block_id as u32,
+                byte_offset: byte_offset as u32,
+                byte_len: byte_len as u32,
+                chunk_sha_prefix: prefix,
+            });
+        }
+    }
+
+    let mut version_changes: Vec<VersionChangeRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT ver_pk, added_chunk_ids, removed_chunk_ids \
+                 FROM version_changes WHERE pack_id = ? ORDER BY ver_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (ver_pk, add_b, rem_b) = row.map_err(|e| e.to_string())?;
+            let (doc_id, version_uid) = ver_info_by_pk[&ver_pk].clone();
+            version_changes.push(VersionChangeRow {
+                pack_digest: expected_digest,
+                doc_id,
+                version_uid,
+                parent_version_uid: ver_parent_by_pk[&ver_pk].clone(),
+                added_chunk_ids: decode_delta_varints(&add_b)?,
+                removed_chunk_ids: decode_delta_varints(&rem_b)?,
+            });
+        }
+    }
+
+    let mut blocks: Vec<BlockIndexRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT block_id, method, raw_len, comp_len, sha256, chunk_count \
+                 FROM blocks WHERE pack_id = ? ORDER BY block_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (block_id, method, raw_len, comp_len, sha_vec, chunk_count) =
+                row.map_err(|e| e.to_string())?;
+            let sha256: [u8; 32] = sha_vec
+                .try_into()
+                .map_err(|_| "invalid block sha256".to_string())?;
+            blocks.push(BlockIndexRow {
+                pack_digest: expected_digest,
+                block_id: block_id as u32,
+                method,
+                raw_len: raw_len as u32,
+                comp_len: comp_len as u32,
+                sha256,
+                chunk_count: chunk_count as u32,
+            });
+        }
+    }
+
+    let mut refs: Vec<StampedRefRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT from_doc_pk, to_doc_pk, from_ext, to_ext, kind_id \
+                 FROM refs WHERE pack_id = ? ORDER BY ref_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (fpk, tpk, fext, text, kind_id) = row.map_err(|e| e.to_string())?;
+            let from_id = match (fpk, fext) {
+                (Some(pk), _) => doc_id_by_pk[&pk].clone(),
+                (None, Some(s)) => s,
+                _ => return Err("ref missing from endpoint".into()),
+            };
+            let to_id = match (tpk, text) {
+                (Some(pk), _) => doc_id_by_pk[&pk].clone(),
+                (None, Some(s)) => s,
+                _ => return Err("ref missing to endpoint".into()),
+            };
+            refs.push(StampedRefRow {
+                pack_digest: expected_digest,
+                from_id,
+                to_id,
+                kind: rkind_by_id[&kind_id].clone(),
+            });
+        }
+    }
+
+    let mut identifiers: Vec<IdentifierRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT kind, width, entries, mask_width, block_masks \
+                 FROM identifiers WHERE pack_id = ? ORDER BY ident_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (kind, width, entries, mask_width, block_masks) = row.map_err(|e| e.to_string())?;
+            identifiers.push(IdentifierRow {
+                kind,
+                width: width as u8,
+                entries,
+                block_masks,
+                mask_width: mask_width as u8,
+            });
+        }
+    }
+
+    let mut ident_refs: Vec<IdentOccurrenceRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT kind_id, value_hex, obj_id, ver_pk \
+                 FROM ident_refs WHERE pack_id = ? ORDER BY ir_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (kind_id, value_hex, obj_id, ver_pk) = row.map_err(|e| e.to_string())?;
+            let (doc_id, version_uid) = ver_info_by_pk[&ver_pk].clone();
+            ident_refs.push(IdentOccurrenceRow {
+                pack_digest: expected_digest,
+                kind: rkind_by_id[&kind_id].clone(),
+                value_hex,
+                object_sha256: obj_by_id[&obj_id],
+                doc_id,
+                version_uid,
+            });
+        }
+    }
+
+    let mut search_index: Vec<SearchIndexRow> = Vec::new();
+    {
+        let mut st = conn
+            .prepare(
+                "SELECT scope, group_id, tok_buckets, bg_buckets, q_buckets, q, win, \
+                 tok_plane, bg_plane, q_plane \
+                 FROM search_index WHERE pack_id = ? ORDER BY si_pk",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![pack_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                    r.get::<_, Vec<u8>>(8)?,
+                    r.get::<_, Vec<u8>>(9)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (
+                scope,
+                group_id,
+                tok_buckets,
+                bg_buckets,
+                q_buckets,
+                q,
+                win,
+                tok_plane,
+                bg_plane,
+                q_plane,
+            ) = row.map_err(|e| e.to_string())?;
+            search_index.push(SearchIndexRow {
+                scope,
+                group_id: group_id as u32,
+                tok_buckets: tok_buckets as u32,
+                bg_buckets: bg_buckets as u32,
+                q_buckets: q_buckets as u32,
+                q: q as u8,
+                win: win as u8,
+                tok_plane,
+                bg_plane,
+                q_plane,
+            });
+        }
+    }
+
+    Ok(IndexWeb {
+        pack_digest: expected_digest,
+        profile,
+        complete: true,
+        skipped: Vec::new(),
+        documents,
+        versions,
+        composition,
+        version_changes,
+        blocks,
+        refs,
+        identifiers,
+        ident_refs,
+        search_index,
+    })
 }
 
 fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
@@ -561,7 +1226,37 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
 
     let sq_tmp = std::env::temp_dir().join("ltxp_synth_long_default.sqlite");
     let (sqlite_def_bytes, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
+    let sqlite_loaded = read_index_web_sqlite(&sq_tmp, web_def.pack_digest, IndexProfile::Default)?;
+    if sqlite_loaded != web_def {
+        return Err("long_doc SQLite reader round-trip mismatch!".into());
+    }
     let _ = fs::remove_file(&sq_tmp);
+
+    // Real written & decoded full-column compact in-pack IndexWeb
+    let pack_shas: Vec<[u8; 32]> = tables1000.objects.iter().map(|o| o.sha256).collect();
+    let compact_blob = web_def
+        .encode_compact(Some(&pack_shas))
+        .map_err(|e| e.to_string())?;
+    let mut tables_with_idx = tables1000.clone();
+    tables_with_idx
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), compact_blob));
+    let flat_with_idx = tables_with_idx
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .map_err(|e| e.to_string())?;
+    let in_pack_index_delta = flat_with_idx.len().saturating_sub(flat1000.len());
+    let reader_idx = PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
+    let decoded_web = IndexWeb::decode_compact(
+        reader_idx
+            .meta_get(INDEX_WEB_META_KEY)
+            .ok_or("missing embedded index_web/1 in long_doc")?,
+        Some(&reader_idx.list_objects()),
+        &Limits::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if decoded_web != web_def {
+        return Err("long_doc in-pack compact IndexWeb round-trip mismatch!".into());
+    }
 
     let mut reader = PackReader::from_flat(&flat1000).map_err(|e| e.to_string())?;
 
@@ -627,6 +1322,7 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let search_exact = got_hits == expected_hits;
 
     let pack_plus_def_sqlite = flat1000.len() + sqlite_def_bytes as usize;
+    let pack_plus_in_pack = flat1000.len() + in_pack_index_delta;
 
     Ok(json!({
         "workload": "long_doc_1000_saves",
@@ -637,8 +1333,11 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
         "ltxp_pack_bytes": flat1000.len(),
         "ltxp_ratio": round2(raw_total as f64 / flat1000.len() as f64),
         "index_web_default_raw_bytes": idx_def_raw.total_bytes,
+        "index_web_default_in_pack_bytes": in_pack_index_delta,
         "index_web_default_sqlite_bytes": sqlite_def_bytes,
         "index_web_full_raw_bytes": idx_full_raw.total_bytes,
+        "ltxp_plus_in_pack_bytes": pack_plus_in_pack,
+        "ltxp_plus_in_pack_ratio": round2(raw_total as f64 / pack_plus_in_pack as f64),
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
@@ -760,7 +1459,36 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
 
     let sq_tmp = std::env::temp_dir().join("ltxp_synth_10k_default.sqlite");
     let (sqlite_def_bytes, _) = write_index_web_sqlite(&web_def, &sq_tmp)?;
+    let sqlite_loaded = read_index_web_sqlite(&sq_tmp, web_def.pack_digest, IndexProfile::Default)?;
+    if sqlite_loaded != web_def {
+        return Err("10k SQLite reader round-trip mismatch!".into());
+    }
     let _ = fs::remove_file(&sq_tmp);
+
+    let pack_shas: Vec<[u8; 32]> = tables10k.objects.iter().map(|o| o.sha256).collect();
+    let compact_blob = web_def
+        .encode_compact(Some(&pack_shas))
+        .map_err(|e| e.to_string())?;
+    let mut tables_with_idx = tables10k.clone();
+    tables_with_idx
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), compact_blob));
+    let flat_with_idx = tables_with_idx
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .map_err(|e| e.to_string())?;
+    let in_pack_index_delta = flat_with_idx.len().saturating_sub(flat10k.len());
+    let reader_idx = PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
+    let decoded_web = IndexWeb::decode_compact(
+        reader_idx
+            .meta_get(INDEX_WEB_META_KEY)
+            .ok_or("missing embedded index_web/1 in 10k")?,
+        Some(&reader_idx.list_objects()),
+        &Limits::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if decoded_web != web_def {
+        return Err("10k in-pack compact IndexWeb round-trip mismatch!".into());
+    }
 
     let mut reader = PackReader::from_flat(&flat10k).map_err(|e| e.to_string())?;
     for (_, _, expected) in &entries {
@@ -814,6 +1542,7 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let pack_plus_def_sqlite = flat10k.len() + sqlite_def_bytes as usize;
+    let pack_plus_in_pack = flat10k.len() + in_pack_index_delta;
 
     Ok(json!({
         "workload": "ten_thousand_small_entries",
@@ -824,7 +1553,10 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
         "ltxp_pack_bytes": flat10k.len(),
         "ltxp_ratio": round2(raw_total as f64 / flat10k.len() as f64),
         "index_web_default_raw_bytes": idx_def_raw.total_bytes,
+        "index_web_default_in_pack_bytes": in_pack_index_delta,
         "index_web_default_sqlite_bytes": sqlite_def_bytes,
+        "ltxp_plus_in_pack_bytes": pack_plus_in_pack,
+        "ltxp_plus_in_pack_ratio": round2(raw_total as f64 / pack_plus_in_pack as f64),
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
@@ -977,13 +1709,19 @@ fn run_atlas_public_bench(
     let sizes_def_raw = web_def.table_byte_sizes();
     let sizes_full_raw = web_full.table_byte_sizes();
 
-    // Materialize REAL SQLite databases for Default and Full profiles (with exact DDL + secondary indexes)
+    // Materialize REAL normalized surrogate-key SQLite databases for Default and Full profiles
+    // and verify the real SQLite reader reproduces the exact IndexWeb!
     let tmp_def = std::env::temp_dir().join("ltxp_public_default.sqlite");
     let tmp_full = std::env::temp_dir().join("ltxp_public_full.sqlite");
     let def_sq_path = sqlite_default_out.unwrap_or(&tmp_def);
     let full_sq_path = sqlite_full_out.unwrap_or(&tmp_full);
     let (sqlite_def_bytes, sqlite_def_dbstat) = write_index_web_sqlite(&web_def, def_sq_path)?;
     let (sqlite_full_bytes, sqlite_full_dbstat) = write_index_web_sqlite(&web_full, full_sq_path)?;
+    let web_def_from_sqlite =
+        read_index_web_sqlite(def_sq_path, web_def.pack_digest, IndexProfile::Default)?;
+    if web_def_from_sqlite != web_def {
+        return Err("Default SQLite reader round-trip did not match rebuilt IndexWeb!".into());
+    }
     if sqlite_default_out.is_none() {
         let _ = fs::remove_file(&tmp_def);
     }
@@ -991,11 +1729,61 @@ fn run_atlas_public_bench(
         let _ = fs::remove_file(&tmp_full);
     }
 
+    // Real written & decoded full-column compact in-pack IndexWeb (embedded in pack meta["index_web/1"])
+    let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
+    let in_pack_blob = web_def
+        .encode_compact(Some(&pack_shas))
+        .map_err(|e| e.to_string())?;
+    let standalone_compact_blob = web_def.encode_compact(None).map_err(|e| e.to_string())?;
+    let standalone_compact_bytes = standalone_compact_blob.len();
+    let mut tables_with_idx = tables.clone();
+    tables_with_idx
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), in_pack_blob));
+    let flat_with_idx = tables_with_idx
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .map_err(|e| e.to_string())?;
+    let pack_plus_in_pack_bytes = flat_with_idx.len();
+    let in_pack_index_delta_bytes = pack_plus_in_pack_bytes.saturating_sub(pack_bytes);
+
+    let mut reader_with_idx =
+        PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
+    let stored_idx_blob = reader_with_idx
+        .meta_get(INDEX_WEB_META_KEY)
+        .ok_or("embedded index_web/1 missing from flat pack")?;
+    let web_def_from_in_pack = IndexWeb::decode_compact(
+        stored_idx_blob,
+        Some(&reader_with_idx.list_objects()),
+        &Limits::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if web_def_from_in_pack != web_def {
+        return Err("In-pack compact IndexWeb decoder round-trip did not match original!".into());
+    }
+
     let mut reader = PackReader::from_tables(tables).map_err(|e| e.to_string())?;
 
-    // Measure entry map size and full listing size (under Default profile)
+    // Measure entry map, full listing, and budgeted level-degrading corpus_map (T876 AC1)
     let ent = entry(&web_def, 1_000_000, false, None);
     let full_list = list(&web_def, &ListFilter::default(), None, 10_000_000, None);
+    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let cmap_250k = corpus_map(&web_def, 250_000, false, None);
+    let cmap_full = corpus_map(&web_def, 10_000_000, false, None);
+    if cmap_4k.tokens_used > 4_096
+        || cmap_250k.tokens_used > 250_000
+        || cmap_full.tokens_used > 10_000_000
+    {
+        return Err("corpus_map exceeded stated token budget!".into());
+    }
+    if cmap_4k.level != MapLevel::Summary
+        || cmap_250k.level != MapLevel::Documents
+        || cmap_full.level != MapLevel::Sections
+    {
+        return Err(format!(
+            "unexpected corpus_map levels: 4k={:?} 250k={:?} full={:?}",
+            cmap_4k.level, cmap_250k.level, cmap_full.level
+        ));
+    }
 
     // Pick representative multi-version documents for verified, COMPLETE journeys!
     let j1_doc = web_def
@@ -1111,14 +1899,122 @@ fn run_atlas_public_bench(
 
     let j3_outline = outline(&web_def, &j3_doc.doc_id, prev_ver_uid, None, 65_536, None);
     let j3_outline_full = outline(&web_full, &j3_doc.doc_id, prev_ver_uid, None, 65_536, None);
+    let j3_outline_in_pack = outline(
+        &web_def_from_in_pack,
+        &j3_doc.doc_id,
+        prev_ver_uid,
+        None,
+        65_536,
+        None,
+    );
+    let j3_outline_sqlite = outline(
+        &web_def_from_sqlite,
+        &j3_doc.doc_id,
+        prev_ver_uid,
+        None,
+        65_536,
+        None,
+    );
     if j3_outline.stop_reason != StopReason::Complete {
         return Err(format!(
             "Journey 3 outline did not complete: {:?}",
             j3_outline.stop_reason
         ));
     }
-    if j3_outline.entries != j3_outline_full.entries {
-        return Err("Default profile outline diverged from Full profile outline!".into());
+    if j3_outline.entries != j3_outline_full.entries
+        || j3_outline.entries != j3_outline_in_pack.entries
+        || j3_outline.entries != j3_outline_sqlite.entries
+    {
+        return Err("Default/Full/in-pack/SQLite outline results diverged in Journey 3!".into());
+    }
+
+    // Independent diff check (Part 2(d)): read raw v_old and v_new bytes directly from PackReader
+    // and verify (1) every unchanged chunk appears verbatim in v_old, (2) every line present in
+    // v_new and absent from v_old is covered by the chunks outline marked changed_since == true,
+    // and (3) independent object_row chunk-ID diff matches outline's changed_since flags!
+    let j3_new_bytes = match reader.read(&j3_doc.head_sha256, None, &Limits::default()) {
+        ReadOutcome::Found(b) => b,
+        other => return Err(format!("read j3 new bytes failed: {other:?}")),
+    };
+    let mut independent_new_lines_total = 0usize;
+    let mut independent_new_lines_covered = 0usize;
+    let mut independent_diff_verified = false;
+    if let Some(pv) = prev_ver {
+        let j3_old_bytes = match reader.read(&pv.sha256, None, &Limits::default()) {
+            ReadOutcome::Found(b) => b,
+            other => return Err(format!("read j3 old bytes failed: {other:?}")),
+        };
+        let old_lines: HashSet<&[u8]> = j3_old_bytes.split(|&b| b == b'\n').collect();
+        let mut changed_chunk_bytes_union: Vec<u8> = Vec::new();
+        for e in &j3_outline.entries {
+            let s = e.byte_offset as usize;
+            let end = s + (e.byte_len as usize);
+            let slice = j3_new_bytes
+                .get(s..end)
+                .ok_or("outline chunk span out of bounds of v_new")?;
+            if e.changed_since {
+                changed_chunk_bytes_union.extend_from_slice(slice);
+                changed_chunk_bytes_union.push(b'\n');
+            } else if memchr::memmem::find(&j3_old_bytes, slice).is_none() {
+                return Err(format!(
+                    "Independent diff failure: unchanged chunk {} not found verbatim in v_old!",
+                    e.address
+                ));
+            }
+        }
+        let changed_lines: HashSet<&[u8]> =
+            changed_chunk_bytes_union.split(|&b| b == b'\n').collect();
+        for line in j3_new_bytes.split(|&b| b == b'\n') {
+            if !old_lines.contains(line) {
+                independent_new_lines_total += 1;
+                if changed_lines.contains(line) {
+                    independent_new_lines_covered += 1;
+                }
+            }
+        }
+        if independent_new_lines_covered != independent_new_lines_total {
+            return Err(format!(
+                "Independent line diff failure: only {independent_new_lines_covered}/{independent_new_lines_total} new lines covered by outline changed chunks!"
+            ));
+        }
+        // Independent chunk-set diff directly from PackReader::object_row
+        let old_obj = reader.object_row(&pv.sha256).map_err(|e| e.to_string())?;
+        let new_obj = reader
+            .object_row(&j3_doc.head_sha256)
+            .map_err(|e| e.to_string())?;
+        let old_cids: HashSet<u32> = old_obj
+            .slice_chunks
+            .first()
+            .into_iter()
+            .flatten()
+            .filter_map(|cr| match *cr {
+                llmtxt_core::pack::ChunkRef::Local(cid) => Some(cid),
+                _ => None,
+            })
+            .collect();
+        let new_cids: Vec<u32> = new_obj
+            .slice_chunks
+            .first()
+            .into_iter()
+            .flatten()
+            .filter_map(|cr| match *cr {
+                llmtxt_core::pack::ChunkRef::Local(cid) => Some(cid),
+                _ => None,
+            })
+            .collect();
+        if new_cids.len() != j3_outline.entries.len() {
+            return Err("Independent chunk count mismatch against object_row!".into());
+        }
+        for (cid, entry_row) in new_cids.iter().zip(j3_outline.entries.iter()) {
+            let indep_changed = !old_cids.contains(cid);
+            if indep_changed != entry_row.changed_since {
+                return Err(format!(
+                    "Independent chunk diff mismatch on {}: expected changed={indep_changed}, got {}",
+                    entry_row.address, entry_row.changed_since
+                ));
+            }
+        }
+        independent_diff_verified = true;
     }
 
     let mut j3_changed_read_tokens = 0usize;
@@ -1134,9 +2030,18 @@ fn run_atlas_public_bench(
             None,
             &Limits::default(),
         );
-        if r.stop_reason != StopReason::Complete || r.truncated {
+        let r_in_pack = read_address(
+            &web_def_from_in_pack,
+            &mut reader_with_idx,
+            &e.address,
+            65_536,
+            None,
+            None,
+            &Limits::default(),
+        );
+        if r.stop_reason != StopReason::Complete || r.truncated || r.bytes != r_in_pack.bytes {
             return Err(format!(
-                "Journey 3 changed chunk read failed to complete: {} stop={:?} truncated={}",
+                "Journey 3 changed chunk read failed or diverged on in-pack index: {} stop={:?} truncated={}",
                 e.address, r.stop_reason, r.truncated
             ));
         }
@@ -1148,11 +2053,23 @@ fn run_atlas_public_bench(
     let j3_whole_two_versions_tokens =
         estimate_tokens(j3_doc.head_size as usize + prev_ver.map_or(0, |v| v.byte_size as usize));
 
-    // Verify backlinks identical between Default & Full profiles!
+    // Verify backlinks & entry identical across Default, Full, SQLite-loaded, and in-pack-decoded!
     let bl_def = backlinks(&web_def, &j1_doc.doc_id, None, None, 4096, None);
     let bl_full = backlinks(&web_full, &j1_doc.doc_id, None, None, 4096, None);
-    if bl_def.items != bl_full.items {
-        return Err("Default profile backlinks diverged from Full profile!".into());
+    let bl_in_pack = backlinks(
+        &web_def_from_in_pack,
+        &j1_doc.doc_id,
+        None,
+        None,
+        4096,
+        None,
+    );
+    let bl_sqlite = backlinks(&web_def_from_sqlite, &j1_doc.doc_id, None, None, 4096, None);
+    if bl_def.items != bl_full.items
+        || bl_def.items != bl_in_pack.items
+        || bl_def.items != bl_sqlite.items
+    {
+        return Err("Backlinks diverged across Default/Full/in-pack/SQLite!".into());
     }
 
     // 3-Tier Read Path Comparison: No Index vs Small Default Index vs Full Index
@@ -1275,6 +2192,11 @@ fn run_atlas_public_bench(
             "plain_zstd3_ratio": round2(raw_bytes as f64 / zstd3_per_obj_total.max(1) as f64),
             "pack_alone_bytes": pack_bytes,
             "pack_alone_ratio": round2(raw_bytes as f64 / pack_bytes.max(1) as f64),
+            "default_in_pack_index_bytes": in_pack_index_delta_bytes,
+            "default_in_pack_pct_of_pack": round2(in_pack_index_delta_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
+            "default_standalone_compact_bytes": standalone_compact_bytes,
+            "pack_plus_default_in_pack_bytes": pack_plus_in_pack_bytes,
+            "pack_plus_default_in_pack_ratio": round2(raw_bytes as f64 / pack_plus_in_pack_bytes.max(1) as f64),
             "pack_plus_default_sqlite_bytes": pack_plus_def_sqlite,
             "pack_plus_default_sqlite_ratio": round2(raw_bytes as f64 / pack_plus_def_sqlite.max(1) as f64),
             "default_sqlite_pct_of_pack": round2(sqlite_def_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
@@ -1294,7 +2216,11 @@ fn run_atlas_public_bench(
             },
             "default": {
                 "raw_row_bytes": sizes_to_json(sizes_def_raw),
+                "in_pack_index_bytes": in_pack_index_delta_bytes,
+                "standalone_compact_bytes": standalone_compact_bytes,
+                "in_pack_roundtrip_verified": true,
                 "sqlite_file_bytes": sqlite_def_bytes,
+                "sqlite_roundtrip_verified": true,
                 "sqlite_dbstat_bytes": sqlite_def_dbstat,
             },
             "full": {
@@ -1313,6 +2239,33 @@ fn run_atlas_public_bench(
             "bytes_est": ent.tokens_used * 4,
             "stop_reason": format!("{:?}", ent.stop_reason),
         },
+        "corpus_map_levels": {
+            "budget_4096": {
+                "level": format!("{:?}", cmap_4k.level),
+                "degraded": cmap_4k.degraded,
+                "documents_returned": cmap_4k.documents.len(),
+                "total_documents": cmap_4k.total_documents,
+                "tokens_used": cmap_4k.tokens_used,
+                "stop_reason": format!("{:?}", cmap_4k.stop_reason),
+            },
+            "budget_250000": {
+                "level": format!("{:?}", cmap_250k.level),
+                "degraded": cmap_250k.degraded,
+                "documents_returned": cmap_250k.documents.len(),
+                "total_documents": cmap_250k.total_documents,
+                "tokens_used": cmap_250k.tokens_used,
+                "stop_reason": format!("{:?}", cmap_250k.stop_reason),
+            },
+            "budget_10000000": {
+                "level": format!("{:?}", cmap_full.level),
+                "degraded": cmap_full.degraded,
+                "documents_returned": cmap_full.documents.len(),
+                "total_documents": cmap_full.total_documents,
+                "total_sections": cmap_full.total_sections,
+                "tokens_used": cmap_full.tokens_used,
+                "stop_reason": format!("{:?}", cmap_full.stop_reason),
+            },
+        },
         "full_listing": {
             "items": full_list.items.len(),
             "tokens": full_list.tokens_used,
@@ -1324,6 +2277,8 @@ fn run_atlas_public_bench(
                 "doc_id": j1_doc.doc_id,
                 "atlas_tokens": j1_lk.tokens_used,
                 "whole_doc_tokens": j1_whole_doc_tokens,
+                "overhead_tokens_vs_direct_doc": j1_lk.tokens_used.saturating_sub(j1_whole_doc_tokens),
+                "saves_over_direct_doc_read": false,
                 "naive_listing_plus_doc_tokens": j1_naive_discovery_plus_doc_tokens,
                 "stop_reason": format!("{:?}", j1_lk.stop_reason),
                 "verified_complete": !j1_lk.truncated && j1_lk.stop_reason == StopReason::Complete,
@@ -1348,8 +2303,12 @@ fn run_atlas_public_bench(
                 "atlas_tokens": j3_atlas_tokens,
                 "whole_two_versions_tokens": j3_whole_two_versions_tokens,
                 "outline_stop_reason": format!("{:?}", j3_outline.stop_reason),
+                "independent_diff_verified": independent_diff_verified,
+                "independent_new_lines_total": independent_new_lines_total,
+                "independent_new_lines_covered": independent_new_lines_covered,
                 "verified_complete": j3_outline.stop_reason == StopReason::Complete
-                    && j3_changed_read_count == j3_outline.changed_count,
+                    && j3_changed_read_count == j3_outline.changed_count
+                    && independent_diff_verified,
             },
         },
         "peak_rss_kb": peak_rss_kb(),

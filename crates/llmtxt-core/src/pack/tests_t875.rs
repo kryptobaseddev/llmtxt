@@ -668,3 +668,415 @@ fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
         strict_res.err()
     );
 }
+
+/// T876 AC2 fix 5: `outline` with an unknown `since_version` MUST return `StopReason::NotFound`
+/// (with an explicit error), NEVER `StopReason::Complete` with `changed_count == 0`. Under
+/// `IndexProfile::Minimal` (no `version_changes` / historical composition), diffing against a
+/// historical version returns `StopReason::Error`, NEVER silent 0 changed.
+#[test]
+fn atlas_outline_unknown_since_version_returns_not_found_never_zero_changed() {
+    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web_def = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+
+    // Unknown since_version -> StopReason::NotFound + explicit error
+    let out_unknown = outline(
+        &web_def,
+        "T875/alpha",
+        Some("v999-nonexistent"),
+        None,
+        4096,
+        None,
+    );
+    assert_eq!(out_unknown.stop_reason, StopReason::NotFound);
+    assert!(out_unknown.error.is_some());
+    assert!(out_unknown.entries.is_empty());
+    assert_eq!(out_unknown.changed_count, 0);
+
+    // Same version (diff head against itself) genuinely returns Complete with 0 changed
+    let out_same = outline(&web_def, "T875/alpha", Some("v2"), None, 4096, None);
+    assert_eq!(out_same.stop_reason, StopReason::Complete);
+    assert!(out_same.error.is_none());
+    assert_eq!(out_same.changed_count, 0);
+
+    // Minimal profile lacks version_changes and historical composition -> Error, never 0 changed!
+    let web_min = IndexWeb::rebuild_strict(
+        &tables,
+        &host_refs,
+        None,
+        &Limits::default(),
+        IndexProfile::Minimal,
+    )
+    .unwrap();
+    let out_min = outline(&web_min, "T875/alpha", Some("v1"), None, 4096, None);
+    assert_eq!(out_min.stop_reason, StopReason::Error);
+    assert!(out_min.error.is_some());
+}
+
+/// T876 AC2 fix 6: A bare slug shared by two tasks MUST return `StopReason::Ambiguous` with
+/// explicit candidates across `lookup`, `outline`, and `read_address` — NEVER silently return
+/// the first task's document as `Complete`.
+#[test]
+fn atlas_ambiguous_bare_slug_returns_ambiguous_across_lookup_outline_and_read() {
+    let mut b = PackBuilder::new(PackOptions::live());
+    b.add_version(
+        "TASK_A",
+        "shared-spec",
+        "v1",
+        None,
+        "text/markdown",
+        b"# Task A shared spec body\n".to_vec(),
+    );
+    b.add_version(
+        "TASK_B",
+        "shared-spec",
+        "v1",
+        None,
+        "text/markdown",
+        b"# Task B shared spec body\n".to_vec(),
+    );
+    let (tables, _) = b.build_tables().unwrap();
+    let web = IndexWeb::rebuild(&tables, &[], None, &Limits::default()).unwrap();
+    let mut reader = PackReader::from_tables(tables).unwrap();
+
+    // Bare slug across all three entry points -> StopReason::Ambiguous with BOTH candidates!
+    let lk = lookup(
+        &web,
+        &mut reader,
+        "shared-spec",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(lk.stop_reason, StopReason::Ambiguous);
+    assert_eq!(
+        lk.ambiguous_candidates,
+        vec![
+            "TASK_A/shared-spec".to_string(),
+            "TASK_B/shared-spec".to_string()
+        ]
+    );
+    assert!(lk.body.is_empty());
+
+    let out = outline(&web, "shared-spec", None, None, 4096, None);
+    assert_eq!(out.stop_reason, StopReason::Ambiguous);
+    assert_eq!(
+        out.ambiguous_candidates,
+        vec![
+            "TASK_A/shared-spec".to_string(),
+            "TASK_B/shared-spec".to_string()
+        ]
+    );
+
+    let ra = read_address(
+        &web,
+        &mut reader,
+        "shared-spec",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(ra.stop_reason, StopReason::Ambiguous);
+    assert_eq!(
+        ra.ambiguous_candidates,
+        vec![
+            "TASK_A/shared-spec".to_string(),
+            "TASK_B/shared-spec".to_string()
+        ]
+    );
+
+    let ra_ver = read_address(
+        &web,
+        &mut reader,
+        "shared-spec@v1",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(ra_ver.stop_reason, StopReason::Ambiguous);
+    assert_eq!(
+        ra_ver.ambiguous_candidates,
+        vec![
+            "TASK_A/shared-spec@v1".to_string(),
+            "TASK_B/shared-spec@v1".to_string()
+        ]
+    );
+
+    // Qualified `<task>/<slug>` resolves cleanly as Complete
+    let lk_q = lookup(
+        &web,
+        &mut reader,
+        "TASK_B/shared-spec",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(lk_q.stop_reason, StopReason::Complete);
+    assert_eq!(lk_q.body, b"# Task B shared spec body\n");
+
+    // When `allowed_ids` permits only TASK_A/shared-spec, bare slug resolves uniquely without leaking TASK_B!
+    let mut only_a = HashSet::new();
+    only_a.insert("TASK_A/shared-spec".to_string());
+    let lk_a = lookup(
+        &web,
+        &mut reader,
+        "shared-spec",
+        4096,
+        Some(&only_a),
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(lk_a.stop_reason, StopReason::Complete);
+    assert_eq!(lk_a.body, b"# Task A shared spec body\n");
+}
+
+/// T876 AC2 fix 7: A corrupt/failing `object_row` lookup in the historical `#cN` fallback MUST
+/// return `StopReason::Error` with an explicit message — NEVER `StopReason::NotFound`.
+#[test]
+fn atlas_corrupt_object_row_in_historical_chunk_fallback_returns_error_never_not_found() {
+    let (tables, flat, host_refs, sha1_v1, _) = build_atlas_fixture();
+    // Default profile indexes HEAD only in composition, so `T875/alpha@v1#c0` uses the fallback!
+    let web = IndexWeb::rebuild_strict(
+        &tables,
+        &host_refs,
+        None,
+        &Limits::default(),
+        IndexProfile::Default,
+    )
+    .unwrap();
+    assert!(
+        !web.composition.iter().any(|c| c.object_sha256 == sha1_v1),
+        "v1 must not be in Default composition so #c0 exercises the historical fallback"
+    );
+
+    // 1. Healthy historical fallback succeeds for #c0 and returns NotFound for out-of-range #c999
+    let mut healthy = PackReader::from_flat_owned(flat.clone()).unwrap();
+    let ok_res = read_address(
+        &web,
+        &mut healthy,
+        "T875/alpha@v1#c0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(ok_res.stop_reason, StopReason::Complete);
+    assert!(!ok_res.bytes.is_empty());
+
+    let oob_res = read_address(
+        &web,
+        &mut healthy,
+        "T875/alpha@v1#c999",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(oob_res.stop_reason, StopReason::NotFound);
+
+    // 2. Failing `object_row` page decode (e.g. corrupt/limit failure on paged object table)
+    //    MUST return StopReason::Error, NEVER StopReason::NotFound!
+    let mut failing_page = PackReader::from_flat_owned(flat).unwrap();
+    failing_page.reset_decode_cache();
+    failing_page.limits.max_total_alloc = 1;
+    let err_res = read_address(
+        &web,
+        &mut failing_page,
+        "T875/alpha@v1#c0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(
+        err_res.stop_reason,
+        StopReason::Error,
+        "failing object_row in historical #cN fallback must return Error, got {:?}",
+        err_res.stop_reason
+    );
+    assert!(err_res.error.is_some());
+    assert!(err_res.bytes.is_empty());
+}
+
+/// T875 / T876: Real written, decoded, full-column compact in-pack `IndexWeb` round-trip.
+/// Writes the encoded index into a real flat pack (`meta["index_web/1"]`), reads it back via
+/// `IndexWeb::decode_compact`, verifies 100% struct equality (zero dropped columns across all
+/// 9 tables), and verifies every Atlas map call produces identical answers from the decoded index.
+#[test]
+fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
+    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild_strict(
+        &tables,
+        &host_refs,
+        None,
+        &Limits::default(),
+        IndexProfile::Default,
+    )
+    .unwrap();
+
+    // 1. Standalone compact round-trip (pack_object_shas = None)
+    let standalone_bytes = web.encode_compact(None).expect("encode standalone compact");
+    let decoded_standalone = IndexWeb::decode_compact(&standalone_bytes, None, &Limits::default())
+        .expect("decode standalone compact");
+    assert_eq!(
+        decoded_standalone, web,
+        "standalone compact decode must preserve every single column of all 9 tables"
+    );
+
+    // 2. Real in-pack storage: embed compact IndexWeb inside pack meta["index_web/1"], write flat pack,
+    //    open with PackReader::from_flat_owned, extract meta, decode with pack's object SHAs!
+    let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
+    let embedded_bytes = web
+        .encode_compact(Some(&pack_shas))
+        .expect("encode in-pack compact");
+    assert!(embedded_bytes.len() <= standalone_bytes.len());
+
+    let mut tables_with_idx = tables.clone();
+    tables_with_idx
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), embedded_bytes));
+    let flat_with_idx = tables_with_idx
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .expect("write flat pack with embedded index_web/1");
+
+    let mut reader = PackReader::from_flat_owned(flat_with_idx).expect("open flat pack");
+    let stored_blob = reader
+        .meta_get(INDEX_WEB_META_KEY)
+        .expect("index_web/1 present in pack meta");
+    let reader_shas = reader.list_objects();
+    let decoded = IndexWeb::decode_compact(stored_blob, Some(&reader_shas), &Limits::default())
+        .expect("decode embedded index_web/1");
+    assert_eq!(
+        decoded, web,
+        "in-pack decoded IndexWeb must equal original across every column"
+    );
+
+    // 3. Answer every Atlas query from the decoded in-pack IndexWeb and assert exact equality!
+    assert_eq!(
+        entry(&decoded, 4096, false, None),
+        entry(&web, 4096, false, None)
+    );
+    assert_eq!(
+        list(&decoded, &ListFilter::default(), None, 4096, None),
+        list(&web, &ListFilter::default(), None, 4096, None)
+    );
+    assert_eq!(
+        outline(&decoded, "T875/alpha", Some("v1"), None, 4096, None),
+        outline(&web, "T875/alpha", Some("v1"), None, 4096, None)
+    );
+    assert_eq!(
+        backlinks(&decoded, "T875/alpha", None, None, 4096, None),
+        backlinks(&web, "T875/alpha", None, None, 4096, None)
+    );
+    assert_eq!(
+        links(&decoded, "T875/beta", None, None, 4096, None),
+        links(&web, "T875/beta", None, None, 4096, None)
+    );
+    assert_eq!(
+        corpus_map(&decoded, 4096, false, None),
+        corpus_map(&web, 4096, false, None)
+    );
+
+    let mut reader_ref = PackReader::from_tables(tables).unwrap();
+    assert_eq!(
+        lookup(
+            &decoded,
+            &mut reader,
+            "T875/alpha",
+            4096,
+            None,
+            None,
+            &Limits::default()
+        ),
+        lookup(
+            &web,
+            &mut reader_ref,
+            "T875/alpha",
+            4096,
+            None,
+            None,
+            &Limits::default()
+        )
+    );
+    assert_eq!(
+        read_address(
+            &decoded,
+            &mut reader,
+            "T875/alpha@v2#c0",
+            4096,
+            None,
+            None,
+            &Limits::default()
+        ),
+        read_address(
+            &web,
+            &mut reader_ref,
+            "T875/alpha@v2#c0",
+            4096,
+            None,
+            None,
+            &Limits::default()
+        )
+    );
+    assert_eq!(
+        search_atlas(
+            &decoded,
+            &mut reader,
+            b"atlas-unique-finding",
+            &SearchOptions::default(),
+            None,
+            None,
+            &Limits::default()
+        ),
+        search_atlas(
+            &web,
+            &mut reader_ref,
+            b"atlas-unique-finding",
+            &SearchOptions::default(),
+            None,
+            None,
+            &Limits::default()
+        )
+    );
+}
+
+/// T876 AC1: Whole-corpus map fits a stated budget and degrades cleanly by level:
+/// `Sections` -> `Documents` -> `Summary`, honoring `include_cold` and `allowed_ids`.
+#[test]
+fn atlas_corpus_map_fits_budget_and_degrades_by_level() {
+    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+
+    // 1. Generous budget -> Sections level (all visible docs + all chunk sections)
+    let m_sec = corpus_map(&web, 4096, false, None);
+    assert_eq!(m_sec.level, MapLevel::Sections);
+    assert!(!m_sec.degraded);
+    assert_eq!(m_sec.stop_reason, StopReason::Complete);
+    assert_eq!(m_sec.total_documents, 3); // cold excluded by default
+    assert!(m_sec.tokens_used <= 4096);
+    assert!(m_sec.documents.iter().any(|d| !d.sections.is_empty()));
+
+    // 2. Budget strictly between docs-only cost and sections cost -> degrades to Documents level
+    let docs_budget = m_sec.tokens_used - 1;
+    let m_doc = corpus_map(&web, docs_budget, false, None);
+    assert_eq!(m_doc.level, MapLevel::Documents);
+    assert!(m_doc.degraded);
+    assert_eq!(m_doc.stop_reason, StopReason::Complete);
+    assert_eq!(m_doc.documents.len(), 3);
+    assert!(m_doc.documents.iter().all(|d| d.sections.is_empty()));
+    assert!(m_doc.tokens_used <= docs_budget);
+
+    // 3. Tight budget strictly below docs-only cost -> degrades to Summary level inside budget
+    let summary_budget = m_doc.tokens_used.saturating_sub(1).max(16);
+    let m_sum = corpus_map(&web, summary_budget, false, None);
+    assert_eq!(m_sum.level, MapLevel::Summary);
+    assert!(m_sum.degraded);
+    assert!(m_sum.tokens_used <= summary_budget);
+
+    // 4. Cold inclusion increases document count from 3 to 4
+    let m_cold = corpus_map(&web, 4096, true, None);
+    assert_eq!(m_cold.total_documents, 4);
+}

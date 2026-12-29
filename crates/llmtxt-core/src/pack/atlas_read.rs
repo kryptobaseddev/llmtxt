@@ -9,10 +9,11 @@
 //!   errors into zero hits marked `Complete`.
 
 use crate::pack::atlas::{
-    StopReason, estimate_tokens, hex_prefix4, is_allowed, is_id_allowed, parse_cursor,
+    StopReason, TargetMatch, estimate_tokens, hex_prefix4, is_allowed, is_id_allowed, parse_cursor,
+    resolve_document, resolve_version_by_doc_and_ver,
 };
 use crate::pack::chunk::ChunkRef;
-use crate::pack::error::{Limits, ReadOutcome};
+use crate::pack::error::{Limits, PackError, ReadOutcome};
 use crate::pack::index_web::{IndexWeb, VersionIndexRow};
 use crate::pack::reader::PackReader;
 use crate::pack::stage::Source;
@@ -24,6 +25,7 @@ use std::collections::HashSet;
 pub struct AddressReadResult {
     pub stop_reason: StopReason,
     pub error: Option<String>,
+    pub ambiguous_candidates: Vec<String>,
     pub index_complete: bool,
     pub address: String,
     pub sha256: Option<[u8; 32]>,
@@ -40,6 +42,34 @@ fn not_found_read(address: &str, budget_tokens: usize, index_complete: bool) -> 
     AddressReadResult {
         stop_reason: StopReason::NotFound,
         error: None,
+        ambiguous_candidates: Vec::new(),
+        index_complete,
+        address: address.to_string(),
+        sha256: None,
+        citation: None,
+        superseded: false,
+        cold: false,
+        bytes: Vec::new(),
+        truncated: false,
+        tokens_used: 0,
+        budget_tokens,
+    }
+}
+
+fn ambiguous_read(
+    address: &str,
+    candidates: Vec<String>,
+    budget_tokens: usize,
+    index_complete: bool,
+) -> AddressReadResult {
+    let msg = format!(
+        "ambiguous address '{address}': matches {}",
+        candidates.join(", ")
+    );
+    AddressReadResult {
+        stop_reason: StopReason::Ambiguous,
+        error: Some(msg),
+        ambiguous_candidates: candidates,
         index_complete,
         address: address.to_string(),
         sha256: None,
@@ -65,6 +95,7 @@ fn error_read(
     AddressReadResult {
         stop_reason: StopReason::Error,
         error: Some(msg),
+        ambiguous_candidates: Vec::new(),
         index_complete,
         address: address.to_string(),
         sha256: Some(ver.sha256),
@@ -80,27 +111,39 @@ fn error_read(
 
 /// Resolve chunk `seq`'s `(byte_offset, byte_len)` either from `IndexWeb.composition` or directly
 /// from `PackReader`'s chunk table when `composition` is head-only/minimal.
+///
+/// Propagates pack/object-table corruption as `Err(PackError)` rather than conflating it with
+/// `Ok(None)` (`NotFound`).
 fn resolve_chunk_span(
     web: &IndexWeb,
     reader: &mut PackReader,
     sha256: &[u8; 32],
     seq: u32,
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>, PackError> {
     if let Some(comp) = web
         .composition
         .iter()
         .find(|c| c.object_sha256 == *sha256 && c.chunk_seq == seq)
     {
-        return Some((comp.byte_offset as usize, comp.byte_len as usize));
+        return Ok(Some((comp.byte_offset as usize, comp.byte_len as usize)));
     }
     // Fallback to PackReader's chunk recipe (supports Minimal/Default profiles on historical versions!)
-    let obj = reader.object_row(sha256).ok()?;
-    let slice = obj.slice_chunks.first()?;
+    let obj = match reader.object_row(sha256) {
+        Ok(o) => o,
+        Err(PackError::ObjectNotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some(slice) = obj.slice_chunks.first() else {
+        return Ok(None);
+    };
     let mut off = 0usize;
     for (idx, cr) in slice.iter().enumerate() {
         let len = match *cr {
             ChunkRef::Local(cid) => {
-                let loc = reader.chunks.get(cid as usize)?;
+                let loc = reader
+                    .chunks
+                    .get(cid as usize)
+                    .ok_or(PackError::OutOfRangeOrdinal("composition chunk_id"))?;
                 if loc.decoded_len > 0 {
                     loc.decoded_len as usize
                 } else {
@@ -110,18 +153,19 @@ fn resolve_chunk_span(
             ChunkRef::BorrowedExternal { len, .. } => len as usize,
         };
         if idx as u32 == seq {
-            return Some((off, len));
+            return Ok(Some((off, len)));
         }
         off = off.saturating_add(len);
     }
-    None
+    Ok(None)
 }
 
 /// Read exact bytes for an address (`<doc_id>`, `<doc_id>@<ver>`, `<doc_id>@<ver>#c<seq>`,
 /// `<doc_id>@<ver>#b<start>..<end>`, or `<64-hex-sha256>`), honoring `allowed_ids` & `budget_tokens`.
 ///
 /// Any unrecognized or unresolvable `#fragment` returns [`StopReason::NotFound`].
-/// Any failed pack read returns [`StopReason::Error`] (never `Complete` with empty bytes).
+/// Any ambiguous bare slug returns [`StopReason::Ambiguous`] with `ambiguous_candidates`.
+/// Any failed pack read or corrupt chunk metadata returns [`StopReason::Error`].
 pub fn read_address(
     web: &IndexWeb,
     reader: &mut PackReader,
@@ -140,39 +184,63 @@ pub fn read_address(
         None => (base, None),
     };
 
-    let target_ver: Option<&VersionIndexRow> = if let Some(vuid) = ver_part {
-        web.versions.iter().find(|v| {
-            (v.doc_id == doc_part || v.doc_id.ends_with(&format!("/{doc_part}")))
-                && v.version_uid == vuid
-                && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
-        })
+    let target_match: TargetMatch<'_, VersionIndexRow> = if let Some(vuid) = ver_part {
+        resolve_version_by_doc_and_ver(web, doc_part, vuid, allowed_ids)
     } else {
-        web.documents
-            .iter()
-            .find(|d| {
-                (d.doc_id == doc_part
-                    || d.slug == doc_part
-                    || hex::encode(d.head_sha256) == doc_part)
-                    && is_allowed(allowed_ids, &d.doc_id, &d.head_sha256)
-            })
-            .and_then(|d| {
-                web.versions
+        match resolve_document(web, doc_part, allowed_ids) {
+            TargetMatch::Unique(d) => match web
+                .versions
+                .iter()
+                .find(|v| v.doc_id == d.doc_id && v.version_uid == d.head_version_uid)
+            {
+                Some(v) => TargetMatch::Unique(v),
+                None => TargetMatch::NotFound,
+            },
+            TargetMatch::Ambiguous(cands) => TargetMatch::Ambiguous(cands),
+            TargetMatch::NotFound => {
+                let mut hits: Vec<&VersionIndexRow> = web
+                    .versions
                     .iter()
-                    .find(|v| v.doc_id == d.doc_id && v.version_uid == d.head_version_uid)
-            })
-            .or_else(|| {
-                web.versions.iter().find(|v| {
-                    hex::encode(v.sha256) == doc_part
-                        && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
-                })
-            })
+                    .filter(|v| {
+                        hex::encode(v.sha256) == doc_part
+                            && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
+                    })
+                    .collect();
+                match hits.len() {
+                    0 => TargetMatch::NotFound,
+                    1 => TargetMatch::Unique(hits.remove(0)),
+                    _ => {
+                        let mut cands: Vec<String> = hits
+                            .iter()
+                            .map(|v| format!("{}@{}", v.doc_id, v.version_uid))
+                            .collect();
+                        cands.sort();
+                        cands.dedup();
+                        TargetMatch::Ambiguous(cands)
+                    }
+                }
+            }
+        }
     };
 
-    let Some(ver) = target_ver else {
-        return not_found_read(address, budget_tokens, web.complete);
+    let ver = match target_match {
+        TargetMatch::Unique(v) => v,
+        TargetMatch::NotFound => return not_found_read(address, budget_tokens, web.complete),
+        TargetMatch::Ambiguous(cands) => {
+            return ambiguous_read(address, cands, budget_tokens, web.complete);
+        }
     };
 
-    // Resolve byte range strictly from fragment: ANY unknown/unresolvable fragment -> NotFound!
+    let citation = format!(
+        "ltxp://{}@{}#{}",
+        ver.doc_id,
+        ver.version_uid,
+        hex_prefix4(&ver.sha256)
+    );
+    let header_tokens = estimate_tokens(citation.len());
+
+    // Resolve byte range strictly from fragment: ANY unknown/unresolvable fragment -> NotFound,
+    // and ANY corrupt object_row / chunk metadata -> Error!
     let (range_start, range_len) = match frag {
         None => (0, ver.byte_size as usize),
         Some(f) => {
@@ -180,10 +248,21 @@ pub fn read_address(
                 let Ok(seq) = rest.parse::<u32>() else {
                     return not_found_read(address, budget_tokens, web.complete);
                 };
-                let Some((s, l)) = resolve_chunk_span(web, reader, &ver.sha256, seq) else {
-                    return not_found_read(address, budget_tokens, web.complete);
-                };
-                (s, l)
+                match resolve_chunk_span(web, reader, &ver.sha256, seq) {
+                    Ok(Some((s, l))) => (s, l),
+                    Ok(None) => return not_found_read(address, budget_tokens, web.complete),
+                    Err(err) => {
+                        return error_read(
+                            address,
+                            ver,
+                            citation,
+                            header_tokens,
+                            budget_tokens,
+                            web.complete,
+                            format!("corrupt chunk metadata for #c{seq}: {err}"),
+                        );
+                    }
+                }
             } else if let Some(rest) = f.strip_prefix('b') {
                 let Some((s_str, e_str)) = rest.split_once("..") else {
                     return not_found_read(address, budget_tokens, web.complete);
@@ -203,17 +282,11 @@ pub fn read_address(
         }
     };
 
-    let citation = format!(
-        "ltxp://{}@{}#{}",
-        ver.doc_id,
-        ver.version_uid,
-        hex_prefix4(&ver.sha256)
-    );
-    let header_tokens = estimate_tokens(citation.len());
     if budget_tokens < header_tokens {
         return AddressReadResult {
             stop_reason: StopReason::BudgetLimit,
             error: None,
+            ambiguous_candidates: Vec::new(),
             index_complete: web.complete,
             address: address.to_string(),
             sha256: Some(ver.sha256),
@@ -278,6 +351,7 @@ pub fn read_address(
             StopReason::Complete
         },
         error: None,
+        ambiguous_candidates: Vec::new(),
         index_complete: web.complete,
         address: address.to_string(),
         sha256: Some(ver.sha256),

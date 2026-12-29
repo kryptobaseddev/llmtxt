@@ -46,10 +46,10 @@ mod tests_t868;
 mod tests_t875;
 
 pub use atlas::{
-    AddressReadResult, EntryMapResult, EntryPointLine, KindCount, LinkItem, LinksResult,
-    ListFilter, ListLine, ListResult, LookupResult, OutlineEntry, OutlineResult, SearchHit,
-    SearchOptions, SearchResult, StopReason, backlinks, entry, estimate_tokens, links, list,
-    lookup, outline, read_address, search_atlas,
+    AddressReadResult, CorpusMapDocLine, CorpusMapResult, EntryMapResult, EntryPointLine,
+    KindCount, LinkItem, LinksResult, ListFilter, ListLine, ListResult, LookupResult, MapLevel,
+    OutlineEntry, OutlineResult, SearchHit, SearchOptions, SearchResult, StopReason, backlinks,
+    corpus_map, entry, estimate_tokens, links, list, lookup, outline, read_address, search_atlas,
 };
 pub use builder::{PackBuilder, PackOptions, PackProfile, PackStats};
 pub use chunk::{ChunkRef, DocKind};
@@ -67,9 +67,9 @@ pub use error::{Limits, PackError, ReadOutcome, SharedStr, SourceError, sha256_b
 pub use history::{LooseObject, repack, repack_flat};
 pub use ids::IdentifierRow;
 pub use index_web::{
-    BlockIndexRow, CompositionRow, DocumentIndexRow, IdentOccurrenceRow, IndexBuildOptions,
-    IndexProfile, IndexTableSizes, IndexWeb, SkippedObject, StampedRefRow, VersionChangeRow,
-    VersionIndexRow, pack_digest,
+    BlockIndexRow, CompositionRow, DocumentIndexRow, INDEX_WEB_META_KEY, IdentOccurrenceRow,
+    IndexBuildOptions, IndexProfile, IndexTableSizes, IndexWeb, SkippedObject, StampedRefRow,
+    VersionChangeRow, VersionIndexRow, pack_digest,
 };
 pub use manifest::{ManifestAlias, ManifestRow, RefEdgeRow, SearchIndexRow};
 pub use reader::{PackReader, VerifiedObject};

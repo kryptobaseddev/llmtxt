@@ -37,8 +37,89 @@ pub enum StopReason {
     BudgetLimit,
     /// Requested identifier, version, or fragment address was not found (or not in `allowed_ids`).
     NotFound,
+    /// Bare slug or unqualified identifier matched multiple allowed documents/versions; caller
+    /// must qualify with `<task>/<slug>` (see `ambiguous_candidates`).
+    Ambiguous,
     /// Underlying pack read or search failed (see `error` field); never conflated with `Complete`.
     Error,
+}
+
+pub(crate) enum TargetMatch<'a, T> {
+    Unique(&'a T),
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+/// Resolve a document by canonical `doc_id`, head `sha256`, or unique bare `slug`.
+///
+/// If a bare slug matches 2+ allowed documents across different tasks, returns
+/// [`TargetMatch::Ambiguous`] with the sorted matching `doc_id`s rather than silently picking
+/// the first one.
+pub(crate) fn resolve_document<'a>(
+    web: &'a IndexWeb,
+    query: &str,
+    allowed_ids: Option<&HashSet<String>>,
+) -> TargetMatch<'a, DocumentIndexRow> {
+    if let Some(d) = web.documents.iter().find(|d| {
+        is_allowed(allowed_ids, &d.doc_id, &d.head_sha256)
+            && (d.doc_id == query || hex::encode(d.head_sha256) == query)
+    }) {
+        return TargetMatch::Unique(d);
+    }
+    let mut slug_matches: Vec<&DocumentIndexRow> = web
+        .documents
+        .iter()
+        .filter(|d| is_allowed(allowed_ids, &d.doc_id, &d.head_sha256) && d.slug == query)
+        .collect();
+    match slug_matches.len() {
+        0 => TargetMatch::NotFound,
+        1 => TargetMatch::Unique(slug_matches.remove(0)),
+        _ => {
+            let mut cands: Vec<String> = slug_matches.iter().map(|d| d.doc_id.clone()).collect();
+            cands.sort();
+            cands.dedup();
+            TargetMatch::Ambiguous(cands)
+        }
+    }
+}
+
+/// Resolve a version by `<doc_id>@<ver>` or unique bare `<slug>@<ver>`.
+pub(crate) fn resolve_version_by_doc_and_ver<'a>(
+    web: &'a IndexWeb,
+    doc_part: &str,
+    vuid: &str,
+    allowed_ids: Option<&HashSet<String>>,
+) -> TargetMatch<'a, VersionIndexRow> {
+    if let Some(v) = web.versions.iter().find(|v| {
+        v.doc_id == doc_part
+            && v.version_uid == vuid
+            && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
+    }) {
+        return TargetMatch::Unique(v);
+    }
+    let suffix = format!("/{doc_part}");
+    let mut matches: Vec<&VersionIndexRow> = web
+        .versions
+        .iter()
+        .filter(|v| {
+            v.doc_id.ends_with(&suffix)
+                && v.version_uid == vuid
+                && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
+        })
+        .collect();
+    match matches.len() {
+        0 => TargetMatch::NotFound,
+        1 => TargetMatch::Unique(matches.remove(0)),
+        _ => {
+            let mut cands: Vec<String> = matches
+                .iter()
+                .map(|v| format!("{}@{}", v.doc_id, v.version_uid))
+                .collect();
+            cands.sort();
+            cands.dedup();
+            TargetMatch::Ambiguous(cands)
+        }
+    }
 }
 
 pub(crate) fn is_allowed(
@@ -72,6 +153,7 @@ pub(crate) fn hex_prefix4(sha: &[u8; 32]) -> String {
 pub struct LookupResult {
     pub stop_reason: StopReason,
     pub error: Option<String>,
+    pub ambiguous_candidates: Vec<String>,
     pub index_complete: bool,
     pub doc_id: Option<String>,
     pub version_uid: Option<String>,
@@ -85,8 +167,11 @@ pub struct LookupResult {
     pub budget_tokens: usize,
 }
 
-/// Look up a single known id (`doc_id`, `slug`, `version_uid`, or 64-hex `sha256`), returning
-/// one budgeted, cited answer directly without scanning the map.
+/// Look up a single known id (`doc_id`, unique `slug`, unique `version_uid`, or 64-hex `sha256`),
+/// returning one budgeted, cited answer directly without scanning the map.
+///
+/// Ambiguous bare slugs or version UIDs shared across multiple allowed documents return
+/// [`StopReason::Ambiguous`] with `ambiguous_candidates` rather than silently returning the first.
 pub fn lookup(
     web: &IndexWeb,
     reader: &mut PackReader,
@@ -96,41 +181,102 @@ pub fn lookup(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> LookupResult {
-    let found_ver: Option<&VersionIndexRow> = web
-        .documents
-        .iter()
-        .find(|d| {
-            is_allowed(allowed_ids, &d.doc_id, &d.head_sha256)
-                && (d.doc_id == id || d.slug == id || hex::encode(d.head_sha256) == id)
-        })
-        .and_then(|d| {
-            web.versions
+    let resolved: TargetMatch<'_, VersionIndexRow> = match resolve_document(web, id, allowed_ids) {
+        TargetMatch::Unique(d) => match web
+            .versions
+            .iter()
+            .find(|v| v.doc_id == d.doc_id && v.version_uid == d.head_version_uid)
+        {
+            Some(v) => TargetMatch::Unique(v),
+            None => TargetMatch::NotFound,
+        },
+        TargetMatch::Ambiguous(cands) => TargetMatch::Ambiguous(cands),
+        TargetMatch::NotFound => {
+            let mut sha_hits: Vec<&VersionIndexRow> = web
+                .versions
                 .iter()
-                .find(|v| v.doc_id == d.doc_id && v.version_uid == d.head_version_uid)
-        })
-        .or_else(|| {
-            web.versions.iter().find(|v| {
-                is_allowed(allowed_ids, &v.doc_id, &v.sha256)
-                    && (v.version_uid == id || hex::encode(v.sha256) == id)
-            })
-        });
+                .filter(|v| {
+                    is_allowed(allowed_ids, &v.doc_id, &v.sha256) && hex::encode(v.sha256) == id
+                })
+                .collect();
+            if !sha_hits.is_empty() {
+                if sha_hits.len() == 1 {
+                    TargetMatch::Unique(sha_hits.remove(0))
+                } else {
+                    let mut cands: Vec<String> = sha_hits
+                        .iter()
+                        .map(|v| format!("{}@{}", v.doc_id, v.version_uid))
+                        .collect();
+                    cands.sort();
+                    cands.dedup();
+                    TargetMatch::Ambiguous(cands)
+                }
+            } else {
+                let mut ver_hits: Vec<&VersionIndexRow> = web
+                    .versions
+                    .iter()
+                    .filter(|v| {
+                        is_allowed(allowed_ids, &v.doc_id, &v.sha256) && v.version_uid == id
+                    })
+                    .collect();
+                match ver_hits.len() {
+                    0 => TargetMatch::NotFound,
+                    1 => TargetMatch::Unique(ver_hits.remove(0)),
+                    _ => {
+                        let mut cands: Vec<String> = ver_hits
+                            .iter()
+                            .map(|v| format!("{}@{}", v.doc_id, v.version_uid))
+                            .collect();
+                        cands.sort();
+                        cands.dedup();
+                        TargetMatch::Ambiguous(cands)
+                    }
+                }
+            }
+        }
+    };
 
-    let Some(ver) = found_ver else {
-        return LookupResult {
-            stop_reason: StopReason::NotFound,
-            error: None,
-            index_complete: web.complete,
-            doc_id: None,
-            version_uid: None,
-            sha256: None,
-            citation: None,
-            superseded: false,
-            cold: false,
-            body: Vec::new(),
-            truncated: false,
-            tokens_used: 0,
-            budget_tokens,
-        };
+    let ver = match resolved {
+        TargetMatch::Unique(v) => v,
+        TargetMatch::NotFound => {
+            return LookupResult {
+                stop_reason: StopReason::NotFound,
+                error: None,
+                ambiguous_candidates: Vec::new(),
+                index_complete: web.complete,
+                doc_id: None,
+                version_uid: None,
+                sha256: None,
+                citation: None,
+                superseded: false,
+                cold: false,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: 0,
+                budget_tokens,
+            };
+        }
+        TargetMatch::Ambiguous(cands) => {
+            return LookupResult {
+                stop_reason: StopReason::Ambiguous,
+                error: Some(format!(
+                    "ambiguous identifier '{id}': matches {}",
+                    cands.join(", ")
+                )),
+                ambiguous_candidates: cands,
+                index_complete: web.complete,
+                doc_id: None,
+                version_uid: None,
+                sha256: None,
+                citation: None,
+                superseded: false,
+                cold: false,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: 0,
+                budget_tokens,
+            };
+        }
     };
 
     let citation = format!(
@@ -144,6 +290,7 @@ pub fn lookup(
         return LookupResult {
             stop_reason: StopReason::BudgetLimit,
             error: None,
+            ambiguous_candidates: Vec::new(),
             index_complete: web.complete,
             doc_id: Some(ver.doc_id.clone()),
             version_uid: Some(ver.version_uid.clone()),
@@ -168,6 +315,7 @@ pub fn lookup(
             return LookupResult {
                 stop_reason: StopReason::NotFound,
                 error: Some("object absent from pack".to_string()),
+                ambiguous_candidates: Vec::new(),
                 index_complete: web.complete,
                 doc_id: Some(ver.doc_id.clone()),
                 version_uid: Some(ver.version_uid.clone()),
@@ -185,6 +333,7 @@ pub fn lookup(
             return LookupResult {
                 stop_reason: StopReason::Error,
                 error: Some(format!("corrupt: {msg}")),
+                ambiguous_candidates: Vec::new(),
                 index_complete: web.complete,
                 doc_id: Some(ver.doc_id.clone()),
                 version_uid: Some(ver.version_uid.clone()),
@@ -202,6 +351,7 @@ pub fn lookup(
             return LookupResult {
                 stop_reason: StopReason::Error,
                 error: Some(format!("incomplete: {msg}")),
+                ambiguous_candidates: Vec::new(),
                 index_complete: web.complete,
                 doc_id: Some(ver.doc_id.clone()),
                 version_uid: Some(ver.version_uid.clone()),
@@ -219,6 +369,7 @@ pub fn lookup(
             return LookupResult {
                 stop_reason: StopReason::Error,
                 error: Some(format!("external source needed ({kind}): {reason}")),
+                ambiguous_candidates: Vec::new(),
                 index_complete: web.complete,
                 doc_id: Some(ver.doc_id.clone()),
                 version_uid: Some(ver.version_uid.clone()),
@@ -243,6 +394,7 @@ pub fn lookup(
             StopReason::Complete
         },
         error: None,
+        ambiguous_candidates: Vec::new(),
         index_complete: web.complete,
         doc_id: Some(ver.doc_id.clone()),
         version_uid: Some(ver.version_uid.clone()),
@@ -561,6 +713,8 @@ pub struct OutlineEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineResult {
     pub index_complete: bool,
+    pub error: Option<String>,
+    pub ambiguous_candidates: Vec<String>,
     pub doc_id: String,
     pub version_uid: String,
     pub since_version: Option<String>,
@@ -574,21 +728,36 @@ pub struct OutlineResult {
 }
 
 /// Compute chunk IDs changed between `since_version` and `head_version` using either full
-/// `composition` (when present for `since_version`) or compact `version_changes` chain deltas!
+/// `composition` (when present for `since_version`) or `version_changes` chain deltas.
+///
+/// Never silently returns 0 changed when `since_version` does not exist or cannot be diffed.
 fn changed_chunks_since(
     web: &IndexWeb,
     doc: &DocumentIndexRow,
     since_version: &str,
-) -> Option<HashSet<u32>> {
+) -> Result<HashSet<u32>, (StopReason, String)> {
     let head_chunks: Vec<_> = web
         .composition
         .iter()
         .filter(|c| c.object_sha256 == doc.head_sha256)
         .collect();
-    let target_ver = web
+    let Some(target_ver) = web
         .versions
         .iter()
-        .find(|v| v.doc_id == doc.doc_id && v.version_uid == since_version)?;
+        .find(|v| v.doc_id == doc.doc_id && v.version_uid == since_version)
+    else {
+        return Err((
+            StopReason::NotFound,
+            format!(
+                "unknown since_version '{since_version}' for document '{}'",
+                doc.doc_id
+            ),
+        ));
+    };
+
+    if since_version == doc.head_version_uid {
+        return Ok(HashSet::new());
+    }
 
     // Fast path 1: Full composition present for `since_version`
     let prev_comp: HashSet<u32> = web
@@ -603,12 +772,10 @@ fn changed_chunks_since(
             .filter(|c| !prev_comp.contains(&c.chunk_id))
             .map(|c| c.chunk_id)
             .collect();
-        return Some(changed);
+        return Ok(changed);
     }
 
-    // Fast path 2: Walk compact `version_changes` deltas from `head` back to `since_version`!
-    // Every chunk added along the path `since_version -> ... -> head` that still appears in `head`
-    // (and wasn't already present in `since_version`) is changed!
+    // Fast path 2: Walk `version_changes` deltas from `head` back to `since_version`!
     let mut cur_set: HashSet<u32> = head_chunks.iter().map(|c| c.chunk_id).collect();
     let vc_by_ver: HashMap<&str, &crate::pack::index_web::VersionChangeRow> = web
         .version_changes
@@ -622,28 +789,52 @@ fn changed_chunks_since(
     while cur_ver != since_version {
         guard += 1;
         if guard > web.versions.len() + 1 {
-            return None;
+            return Err((
+                StopReason::Error,
+                format!(
+                    "cycle in version_changes chain while diffing '{}' since '{since_version}'",
+                    doc.doc_id
+                ),
+            ));
         }
-        let vc = vc_by_ver.get(cur_ver)?;
-        // Invert the transition `parent -> cur`: remove added chunks, restore removed chunks!
+        let Some(vc) = vc_by_ver.get(cur_ver) else {
+            return Err((
+                StopReason::Error,
+                format!(
+                    "cannot compute chunk diff for '{}' since '{since_version}' under {:?} profile (missing version_changes at '{cur_ver}')",
+                    doc.doc_id, web.profile
+                ),
+            ));
+        };
         for &cid in &vc.added_chunk_ids {
             cur_set.remove(&cid);
         }
         for &cid in &vc.removed_chunk_ids {
             cur_set.insert(cid);
         }
-        cur_ver = vc.parent_version_uid.as_deref()?;
+        let Some(parent) = vc.parent_version_uid.as_deref() else {
+            return Err((
+                StopReason::Error,
+                format!(
+                    "version '{since_version}' is not an ancestor of '{}' on document '{}'",
+                    doc.head_version_uid, doc.doc_id
+                ),
+            ));
+        };
+        cur_ver = parent;
     }
-    // `cur_set` is now the exact chunk set of `since_version`!
     let changed: HashSet<u32> = head_chunks
         .iter()
         .filter(|c| !cur_set.contains(&c.chunk_id))
         .map(|c| c.chunk_id)
         .collect();
-    Some(changed)
+    Ok(changed)
 }
 
 /// Pure outline over `IndexWeb` rows (`versions` + HEAD `composition` + `version_changes` — zero block decompression!).
+///
+/// Returns [`StopReason::Ambiguous`] if a bare slug matches 2+ allowed documents, and
+/// [`StopReason::NotFound`] / [`StopReason::Error`] if `since_version` is unknown or cannot be diffed.
 pub fn outline(
     web: &IndexWeb,
     doc_id: &str,
@@ -652,23 +843,45 @@ pub fn outline(
     budget_tokens: usize,
     allowed_ids: Option<&HashSet<String>>,
 ) -> OutlineResult {
-    let Some(doc) = web.documents.iter().find(|d| {
-        (d.doc_id == doc_id || d.slug == doc_id)
-            && is_allowed(allowed_ids, &d.doc_id, &d.head_sha256)
-    }) else {
-        return OutlineResult {
-            index_complete: web.complete,
-            doc_id: doc_id.to_string(),
-            version_uid: String::new(),
-            since_version: since_version.map(str::to_string),
-            entries: Vec::new(),
-            total_entries: 0,
-            changed_count: 0,
-            tokens_used: 0,
-            budget_tokens,
-            stop_reason: StopReason::NotFound,
-            next_cursor: None,
-        };
+    let doc = match resolve_document(web, doc_id, allowed_ids) {
+        TargetMatch::Unique(d) => d,
+        TargetMatch::NotFound => {
+            return OutlineResult {
+                index_complete: web.complete,
+                error: None,
+                ambiguous_candidates: Vec::new(),
+                doc_id: doc_id.to_string(),
+                version_uid: String::new(),
+                since_version: since_version.map(str::to_string),
+                entries: Vec::new(),
+                total_entries: 0,
+                changed_count: 0,
+                tokens_used: 0,
+                budget_tokens,
+                stop_reason: StopReason::NotFound,
+                next_cursor: None,
+            };
+        }
+        TargetMatch::Ambiguous(cands) => {
+            return OutlineResult {
+                index_complete: web.complete,
+                error: Some(format!(
+                    "ambiguous document identifier '{doc_id}': matches {}",
+                    cands.join(", ")
+                )),
+                ambiguous_candidates: cands,
+                doc_id: doc_id.to_string(),
+                version_uid: String::new(),
+                since_version: since_version.map(str::to_string),
+                entries: Vec::new(),
+                total_entries: 0,
+                changed_count: 0,
+                tokens_used: 0,
+                budget_tokens,
+                stop_reason: StopReason::Ambiguous,
+                next_cursor: None,
+            };
+        }
     };
 
     let head_chunks: Vec<_> = web
@@ -677,7 +890,29 @@ pub fn outline(
         .filter(|c| c.object_sha256 == doc.head_sha256)
         .collect();
 
-    let changed_set = since_version.and_then(|sv| changed_chunks_since(web, doc, sv));
+    let changed_set = match since_version {
+        None => None,
+        Some(sv) => match changed_chunks_since(web, doc, sv) {
+            Ok(cs) => Some(cs),
+            Err((reason, msg)) => {
+                return OutlineResult {
+                    index_complete: web.complete,
+                    error: Some(msg),
+                    ambiguous_candidates: Vec::new(),
+                    doc_id: doc.doc_id.clone(),
+                    version_uid: doc.head_version_uid.clone(),
+                    since_version: Some(sv.to_string()),
+                    entries: Vec::new(),
+                    total_entries: 0,
+                    changed_count: 0,
+                    tokens_used: 0,
+                    budget_tokens,
+                    stop_reason: reason,
+                    next_cursor: None,
+                };
+            }
+        },
+    };
 
     let all_entries: Vec<OutlineEntry> = head_chunks
         .iter()
@@ -724,6 +959,8 @@ pub fn outline(
 
     OutlineResult {
         index_complete: web.complete,
+        error: None,
+        ambiguous_candidates: Vec::new(),
         doc_id: doc.doc_id.clone(),
         version_uid: doc.head_version_uid.clone(),
         since_version: since_version.map(str::to_string),
@@ -734,5 +971,255 @@ pub fn outline(
         budget_tokens,
         stop_reason,
         next_cursor,
+    }
+}
+
+/// Granularity level chosen by [`corpus_map`] to fit a stated token budget (T876 AC1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapLevel {
+    /// Full detail: one line per document plus one line per section/chunk (`#cN`).
+    Sections,
+    /// Degraded level 1: one line per document (omits per-section lines).
+    Documents,
+    /// Degraded level 2: kind counts and ranked entry points fitting strictly inside budget.
+    Summary,
+}
+
+/// One document (and optional nested sections) in [`CorpusMapResult`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusMapDocLine {
+    pub address: String,
+    pub doc_id: String,
+    pub head_version_uid: String,
+    pub size: u64,
+    pub hash_prefix: String,
+    pub links_in: u32,
+    pub links_out: u32,
+    pub cold: bool,
+    pub section_count: usize,
+    /// Populated when `level == MapLevel::Sections`; empty when degraded to `Documents` or `Summary`.
+    pub sections: Vec<OutlineEntry>,
+}
+
+/// Budgeted whole-corpus map that degrades cleanly by level: `Sections -> Documents -> Summary` (T876 AC1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusMapResult {
+    pub pack_digest: [u8; 32],
+    pub index_complete: bool,
+    pub level: MapLevel,
+    pub degraded: bool,
+    pub total_documents: usize,
+    pub total_sections: usize,
+    pub kind_counts: Vec<KindCount>,
+    pub documents: Vec<CorpusMapDocLine>,
+    pub tokens_used: usize,
+    pub budget_tokens: usize,
+    pub stop_reason: StopReason,
+}
+
+/// Build a budgeted map of the entire visible corpus that fits `budget_tokens` and degrades
+/// cleanly by level: all documents + sections (`MapLevel::Sections`), then documents only
+/// (`MapLevel::Documents`), then kind summary + top ranked documents (`MapLevel::Summary`).
+pub fn corpus_map(
+    web: &IndexWeb,
+    budget_tokens: usize,
+    include_cold: bool,
+    allowed_ids: Option<&HashSet<String>>,
+) -> CorpusMapResult {
+    let (in_c, out_c) = filtered_link_counts(web, allowed_ids);
+    let mut visible_docs: Vec<&DocumentIndexRow> = web
+        .documents
+        .iter()
+        .filter(|d| (include_cold || !d.cold) && is_allowed(allowed_ids, &d.doc_id, &d.head_sha256))
+        .collect();
+    visible_docs.sort_by(|a, b| {
+        let la =
+            in_c.get(&a.doc_id).copied().unwrap_or(0) + out_c.get(&a.doc_id).copied().unwrap_or(0);
+        let lb =
+            in_c.get(&b.doc_id).copied().unwrap_or(0) + out_c.get(&b.doc_id).copied().unwrap_or(0);
+        lb.cmp(&la)
+            .then_with(|| b.version_count.cmp(&a.version_count))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+
+    let mut comp_by_sha: HashMap<[u8; 32], Vec<&crate::pack::index_web::CompositionRow>> =
+        HashMap::new();
+    for c in &web.composition {
+        comp_by_sha.entry(c.object_sha256).or_default().push(c);
+    }
+
+    let mut by_kind: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+    for d in &visible_docs {
+        let e = by_kind.entry(d.kind.as_str()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += d.version_count;
+    }
+    let all_kinds: Vec<KindCount> = by_kind
+        .into_iter()
+        .map(|(k, (dc, vc))| KindCount {
+            kind: k.to_string(),
+            documents: dc,
+            versions: vc,
+        })
+        .collect();
+
+    let header_cost = estimate_tokens(64);
+    let doc_line_cost = |d: &DocumentIndexRow| -> usize {
+        estimate_tokens(d.doc_id.len() + d.head_version_uid.len() + 36)
+    };
+    let section_line_cost = |d: &DocumentIndexRow, seq: u32| -> usize {
+        let addr_len =
+            d.doc_id.len() + d.head_version_uid.len() + 4 + if seq >= 100 { 4 } else { 2 };
+        estimate_tokens(addr_len + 28)
+    };
+
+    let mut total_sections = 0usize;
+    let mut docs_only_cost = header_cost;
+    let mut sections_cost = header_cost;
+    for d in &visible_docs {
+        let dc = doc_line_cost(d);
+        docs_only_cost += dc;
+        sections_cost += dc;
+        if let Some(rows) = comp_by_sha.get(&d.head_sha256) {
+            total_sections += rows.len();
+            for r in rows {
+                sections_cost += section_line_cost(d, r.chunk_seq);
+            }
+        }
+    }
+
+    // Level 1 (fullest): documents + all sections fit within budget!
+    if sections_cost <= budget_tokens {
+        let mut docs_out = Vec::with_capacity(visible_docs.len());
+        for d in &visible_docs {
+            let secs: Vec<OutlineEntry> = comp_by_sha
+                .get(&d.head_sha256)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|c| OutlineEntry {
+                            address: format!(
+                                "{}@{}#c{}",
+                                d.doc_id, d.head_version_uid, c.chunk_seq
+                            ),
+                            chunk_seq: c.chunk_seq,
+                            byte_offset: c.byte_offset,
+                            byte_len: c.byte_len,
+                            hash_prefix: hex::encode(c.chunk_sha_prefix),
+                            changed_since: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            docs_out.push(CorpusMapDocLine {
+                address: format!("{}@{}", d.doc_id, d.head_version_uid),
+                doc_id: d.doc_id.clone(),
+                head_version_uid: d.head_version_uid.clone(),
+                size: d.head_size,
+                hash_prefix: hex_prefix4(&d.head_sha256),
+                links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
+                links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
+                cold: d.cold,
+                section_count: secs.len(),
+                sections: secs,
+            });
+        }
+        return CorpusMapResult {
+            pack_digest: web.pack_digest,
+            index_complete: web.complete,
+            level: MapLevel::Sections,
+            degraded: false,
+            total_documents: visible_docs.len(),
+            total_sections,
+            kind_counts: all_kinds,
+            documents: docs_out,
+            tokens_used: sections_cost,
+            budget_tokens,
+            stop_reason: StopReason::Complete,
+        };
+    }
+
+    // Level 2 (degraded): all document lines fit without per-section outlines!
+    if docs_only_cost <= budget_tokens {
+        let mut docs_out = Vec::with_capacity(visible_docs.len());
+        for d in &visible_docs {
+            let sc = comp_by_sha.get(&d.head_sha256).map_or(0, Vec::len);
+            docs_out.push(CorpusMapDocLine {
+                address: format!("{}@{}", d.doc_id, d.head_version_uid),
+                doc_id: d.doc_id.clone(),
+                head_version_uid: d.head_version_uid.clone(),
+                size: d.head_size,
+                hash_prefix: hex_prefix4(&d.head_sha256),
+                links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
+                links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
+                cold: d.cold,
+                section_count: sc,
+                sections: Vec::new(),
+            });
+        }
+        return CorpusMapResult {
+            pack_digest: web.pack_digest,
+            index_complete: web.complete,
+            level: MapLevel::Documents,
+            degraded: true,
+            total_documents: visible_docs.len(),
+            total_sections,
+            kind_counts: all_kinds,
+            documents: docs_out,
+            tokens_used: docs_only_cost,
+            budget_tokens,
+            stop_reason: StopReason::Complete,
+        };
+    }
+
+    // Level 3 (summary): fit kind summary + as many top-ranked documents as fit inside budget!
+    let mut tokens_used = header_cost.min(budget_tokens);
+    let mut kind_counts = Vec::new();
+    for kc in all_kinds {
+        let cost = estimate_tokens(kc.kind.len() + 24);
+        if tokens_used + cost > budget_tokens {
+            break;
+        }
+        tokens_used += cost;
+        kind_counts.push(kc);
+    }
+    let mut docs_out = Vec::new();
+    for d in &visible_docs {
+        let cost = doc_line_cost(d);
+        if tokens_used + cost > budget_tokens {
+            break;
+        }
+        tokens_used += cost;
+        let sc = comp_by_sha.get(&d.head_sha256).map_or(0, Vec::len);
+        docs_out.push(CorpusMapDocLine {
+            address: format!("{}@{}", d.doc_id, d.head_version_uid),
+            doc_id: d.doc_id.clone(),
+            head_version_uid: d.head_version_uid.clone(),
+            size: d.head_size,
+            hash_prefix: hex_prefix4(&d.head_sha256),
+            links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
+            links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
+            cold: d.cold,
+            section_count: sc,
+            sections: Vec::new(),
+        });
+    }
+    let stop_reason = if docs_out.len() < visible_docs.len() {
+        StopReason::BudgetLimit
+    } else {
+        StopReason::Complete
+    };
+
+    CorpusMapResult {
+        pack_digest: web.pack_digest,
+        index_complete: web.complete,
+        level: MapLevel::Summary,
+        degraded: true,
+        total_documents: visible_docs.len(),
+        total_sections,
+        kind_counts,
+        documents: docs_out,
+        tokens_used,
+        budget_tokens,
+        stop_reason,
     }
 }

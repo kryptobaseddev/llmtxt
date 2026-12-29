@@ -13,7 +13,10 @@
 
 use crate::pack::chunk::ChunkRef;
 use crate::pack::codec::CodecRegistry;
-use crate::pack::error::{Limits, PackError, sha256_bytes};
+use crate::pack::error::{
+    CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed, encode_varint_u32,
+    encode_varint_u64, sha256_bytes,
+};
 use crate::pack::ids::IdentifierRow;
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::reader::PackReader;
@@ -21,6 +24,11 @@ use crate::pack::stage::{Source, StageRegistry};
 use crate::pack::tables::PackTables;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Cursor, Read};
+
+/// Pack metadata key storing a real, lossless, full-column encoded [`IndexWeb`].
+pub const INDEX_WEB_META_KEY: &str = "index_web/1";
+const COMPACT_INDEX_MAGIC: &[u8; 8] = b"LTXIDX1\0";
 
 /// Compute the canonical 32-byte digest of a [`PackTables`] snapshot.
 ///
@@ -738,6 +746,808 @@ impl IndexWeb {
             search_index_bytes,
             total_bytes,
         }
+    }
+
+    /// Encode the complete [`IndexWeb`] (every column of all 9 tables, plus `pack_digest`,
+    /// `profile`, `complete`, and `skipped`) into a real, self-verifying, zstd-compressed binary
+    /// blob suitable for embedding in `PackTables.meta` under [`INDEX_WEB_META_KEY`] or storing
+    /// alongside a pack.
+    ///
+    /// When `pack_object_shas` is supplied (in-pack mode), SHA-256 digests already present in the
+    /// pack object table are stored by integer ordinal; otherwise all unique SHA-256 digests are
+    /// stored once in a local table. Nothing is dropped: [`Self::decode_compact`] reproduces an
+    /// equal [`IndexWeb`] bit-for-bit.
+    pub fn encode_compact(
+        &self,
+        pack_object_shas: Option<&[[u8; 32]]>,
+    ) -> Result<Vec<u8>, PackError> {
+        let base_shas: &[[u8; 32]] = pack_object_shas.unwrap_or(&[]);
+        let mut sha_to_idx: HashMap<[u8; 32], u32> = HashMap::with_capacity(base_shas.len() + 64);
+        for (i, &sha) in base_shas.iter().enumerate() {
+            sha_to_idx.entry(sha).or_insert(i as u32);
+        }
+        let mut extra_shas: Vec<[u8; 32]> = Vec::new();
+        let mut intern_sha = |sha: [u8; 32]| -> u32 {
+            if let Some(&idx) = sha_to_idx.get(&sha) {
+                idx
+            } else {
+                let idx = (base_shas.len() + extra_shas.len()) as u32;
+                extra_shas.push(sha);
+                sha_to_idx.insert(sha, idx);
+                idx
+            }
+        };
+
+        let mut str_set: BTreeMap<&str, u32> = BTreeMap::new();
+        for d in &self.documents {
+            str_set.entry(d.task.as_str()).or_insert(0);
+            str_set.entry(d.kind.as_str()).or_insert(0);
+            str_set.entry(d.mime.as_str()).or_insert(0);
+        }
+        for v in &self.versions {
+            str_set.entry(v.mime.as_str()).or_insert(0);
+        }
+        for b in &self.blocks {
+            str_set.entry(b.method.as_str()).or_insert(0);
+        }
+        for r in &self.refs {
+            str_set.entry(r.kind.as_str()).or_insert(0);
+        }
+        for ir in &self.ident_refs {
+            str_set.entry(ir.kind.as_str()).or_insert(0);
+        }
+        let mut str_list: Vec<&str> = Vec::with_capacity(str_set.len());
+        for (i, (s, slot)) in str_set.iter_mut().enumerate() {
+            *slot = i as u32;
+            str_list.push(s);
+        }
+
+        let mut doc_to_idx: HashMap<&str, u32> = HashMap::with_capacity(self.documents.len() + 32);
+        for (i, d) in self.documents.iter().enumerate() {
+            doc_to_idx.insert(d.doc_id.as_str(), i as u32);
+        }
+        let base_doc_len = self.documents.len();
+        let mut extra_docs: Vec<&str> = Vec::new();
+        fn intern_doc<'a>(
+            doc_to_idx: &mut HashMap<&'a str, u32>,
+            extra_docs: &mut Vec<&'a str>,
+            base_doc_len: usize,
+            id: &'a str,
+        ) -> u32 {
+            if let Some(&idx) = doc_to_idx.get(id) {
+                idx
+            } else {
+                let idx = (base_doc_len + extra_docs.len()) as u32;
+                extra_docs.push(id);
+                doc_to_idx.insert(id, idx);
+                idx
+            }
+        }
+
+        // Pre-intern all SHAs and doc_ids so dictionary sections precede table payloads!
+        let doc_head_sha_idxs: Vec<u32> = self
+            .documents
+            .iter()
+            .map(|d| intern_sha(d.head_sha256))
+            .collect();
+        let ver_doc_idxs: Vec<u32> = self
+            .versions
+            .iter()
+            .map(|v| intern_doc(&mut doc_to_idx, &mut extra_docs, base_doc_len, &v.doc_id))
+            .collect();
+        let ver_sha_idxs: Vec<u32> = self.versions.iter().map(|v| intern_sha(v.sha256)).collect();
+        let comp_sha_idxs: Vec<u32> = self
+            .composition
+            .iter()
+            .map(|c| intern_sha(c.object_sha256))
+            .collect();
+        let vc_doc_idxs: Vec<u32> = self
+            .version_changes
+            .iter()
+            .map(|vc| intern_doc(&mut doc_to_idx, &mut extra_docs, base_doc_len, &vc.doc_id))
+            .collect();
+        let blk_sha_idxs: Vec<u32> = self.blocks.iter().map(|b| intern_sha(b.sha256)).collect();
+        let ref_from_idxs: Vec<u32> = self
+            .refs
+            .iter()
+            .map(|r| intern_doc(&mut doc_to_idx, &mut extra_docs, base_doc_len, &r.from_id))
+            .collect();
+        let ref_to_idxs: Vec<u32> = self
+            .refs
+            .iter()
+            .map(|r| intern_doc(&mut doc_to_idx, &mut extra_docs, base_doc_len, &r.to_id))
+            .collect();
+        let ir_sha_idxs: Vec<u32> = self
+            .ident_refs
+            .iter()
+            .map(|ir| intern_sha(ir.object_sha256))
+            .collect();
+        let ir_doc_idxs: Vec<u32> = self
+            .ident_refs
+            .iter()
+            .map(|ir| intern_doc(&mut doc_to_idx, &mut extra_docs, base_doc_len, &ir.doc_id))
+            .collect();
+
+        let mut payload = Vec::with_capacity(4096);
+
+        // 0. Skipped objects
+        encode_varint_u32(self.skipped.len() as u32, &mut payload);
+        for sk in &self.skipped {
+            payload.extend_from_slice(&sk.object_sha256);
+            encode_len_prefixed(sk.reason.as_bytes(), &mut payload);
+        }
+
+        // 1. Extra SHA-256 dictionary + string dictionary
+        encode_varint_u32(extra_shas.len() as u32, &mut payload);
+        for sha in &extra_shas {
+            payload.extend_from_slice(sha);
+        }
+        encode_varint_u32(str_list.len() as u32, &mut payload);
+        for s in &str_list {
+            encode_len_prefixed(s.as_bytes(), &mut payload);
+        }
+
+        // 2. Documents (all 13 per-row fields; slug elided only when doc_id == "{task}/{slug}")
+        encode_varint_u32(self.documents.len() as u32, &mut payload);
+        for (i, d) in self.documents.iter().enumerate() {
+            encode_len_prefixed(d.doc_id.as_bytes(), &mut payload);
+            encode_varint_u32(str_set[d.task.as_str()], &mut payload);
+            let is_canonical = d.doc_id.len() == d.task.len() + 1 + d.slug.len()
+                && d.doc_id.starts_with(d.task.as_str())
+                && d.doc_id.as_bytes().get(d.task.len()) == Some(&b'/')
+                && d.doc_id.ends_with(d.slug.as_str());
+            if is_canonical {
+                payload.push(0);
+            } else {
+                payload.push(1);
+                encode_len_prefixed(d.slug.as_bytes(), &mut payload);
+            }
+            encode_varint_u32(str_set[d.kind.as_str()], &mut payload);
+            encode_varint_u32(str_set[d.mime.as_str()], &mut payload);
+            encode_len_prefixed(d.head_version_uid.as_bytes(), &mut payload);
+            encode_varint_u32(doc_head_sha_idxs[i], &mut payload);
+            encode_varint_u64(d.head_size, &mut payload);
+            encode_varint_u32(d.version_count, &mut payload);
+            payload.push(u8::from(d.cold));
+            encode_varint_u32(d.links_in, &mut payload);
+            encode_varint_u32(d.links_out, &mut payload);
+            encode_varint_u32(d.updated_rank, &mut payload);
+        }
+
+        // Extra doc_ids referenced by refs/versions/ident_refs not present in `documents`
+        encode_varint_u32(extra_docs.len() as u32, &mut payload);
+        for s in &extra_docs {
+            encode_len_prefixed(s.as_bytes(), &mut payload);
+        }
+
+        // 3. Versions (all 9 per-row fields)
+        encode_varint_u32(self.versions.len() as u32, &mut payload);
+        let mut prev_vdoc = 0u32;
+        for (i, v) in self.versions.iter().enumerate() {
+            let didx = ver_doc_idxs[i];
+            let d = (didx as i64) - (prev_vdoc as i64);
+            let zz = ((d << 1) ^ (d >> 63)) as u32;
+            encode_varint_u32(zz, &mut payload);
+            prev_vdoc = didx;
+            encode_len_prefixed(v.version_uid.as_bytes(), &mut payload);
+            match &v.parent_version_uid {
+                Some(p) => {
+                    payload.push(1);
+                    encode_len_prefixed(p.as_bytes(), &mut payload);
+                }
+                None => payload.push(0),
+            }
+            encode_varint_u32(ver_sha_idxs[i], &mut payload);
+            encode_varint_u64(v.byte_size, &mut payload);
+            payload.push((u8::from(v.superseded) << 1) | u8::from(v.cold));
+            encode_varint_u32(str_set[v.mime.as_str()], &mut payload);
+            encode_varint_u32(v.seq_rank, &mut payload);
+        }
+
+        // 4. Composition (all 7 per-row fields)
+        encode_varint_u32(self.composition.len() as u32, &mut payload);
+        let mut prev_oidx = 0i64;
+        let mut prev_cid = 0i64;
+        let mut expected_seq = 0u32;
+        let mut expected_off = 0u32;
+        for (i, c) in self.composition.iter().enumerate() {
+            let oidx = comp_sha_idxs[i] as i64;
+            let od = oidx - prev_oidx;
+            if od != 0 || i == 0 {
+                expected_seq = 0;
+                expected_off = 0;
+            }
+            encode_varint_u32(((od << 1) ^ (od >> 63)) as u32, &mut payload);
+            prev_oidx = oidx;
+
+            let sd = (c.chunk_seq as i64) - (expected_seq as i64);
+            encode_varint_u32(((sd << 1) ^ (sd >> 63)) as u32, &mut payload);
+            expected_seq = c.chunk_seq.saturating_add(1);
+
+            let cd = (c.chunk_id as i64) - prev_cid;
+            encode_varint_u32(((cd << 1) ^ (cd >> 63)) as u32, &mut payload);
+            prev_cid = c.chunk_id as i64;
+
+            encode_varint_u32(c.block_id, &mut payload);
+
+            let ofd = (c.byte_offset as i64) - (expected_off as i64);
+            encode_varint_u32(((ofd << 1) ^ (ofd >> 63)) as u32, &mut payload);
+            encode_varint_u32(c.byte_len, &mut payload);
+            expected_off = c.byte_offset.saturating_add(c.byte_len);
+
+            payload.extend_from_slice(&c.chunk_sha_prefix);
+        }
+
+        // 5. Version changes (all 5 per-row fields)
+        encode_varint_u32(self.version_changes.len() as u32, &mut payload);
+        for (i, vc) in self.version_changes.iter().enumerate() {
+            encode_varint_u32(vc_doc_idxs[i], &mut payload);
+            encode_len_prefixed(vc.version_uid.as_bytes(), &mut payload);
+            match &vc.parent_version_uid {
+                Some(p) => {
+                    payload.push(1);
+                    encode_len_prefixed(p.as_bytes(), &mut payload);
+                }
+                None => payload.push(0),
+            }
+            encode_varint_u32(vc.added_chunk_ids.len() as u32, &mut payload);
+            let mut prev = 0u32;
+            for &cid in &vc.added_chunk_ids {
+                encode_varint_u32(cid.saturating_sub(prev), &mut payload);
+                prev = cid;
+            }
+            encode_varint_u32(vc.removed_chunk_ids.len() as u32, &mut payload);
+            prev = 0;
+            for &cid in &vc.removed_chunk_ids {
+                encode_varint_u32(cid.saturating_sub(prev), &mut payload);
+                prev = cid;
+            }
+        }
+
+        // 6. Blocks (all 6 per-row fields)
+        encode_varint_u32(self.blocks.len() as u32, &mut payload);
+        for (i, b) in self.blocks.iter().enumerate() {
+            encode_varint_u32(b.block_id, &mut payload);
+            encode_varint_u32(str_set[b.method.as_str()], &mut payload);
+            encode_varint_u32(b.raw_len, &mut payload);
+            encode_varint_u32(b.comp_len, &mut payload);
+            encode_varint_u32(blk_sha_idxs[i], &mut payload);
+            encode_varint_u32(b.chunk_count, &mut payload);
+        }
+
+        // 7. Refs (all 3 per-row fields)
+        encode_varint_u32(self.refs.len() as u32, &mut payload);
+        let mut prev_from = 0i64;
+        for (i, r) in self.refs.iter().enumerate() {
+            let fi = ref_from_idxs[i] as i64;
+            let fd = fi - prev_from;
+            encode_varint_u32(((fd << 1) ^ (fd >> 63)) as u32, &mut payload);
+            prev_from = fi;
+            encode_varint_u32(ref_to_idxs[i], &mut payload);
+            encode_varint_u32(str_set[r.kind.as_str()], &mut payload);
+        }
+
+        // 8. Identifiers (all 5 fields)
+        encode_varint_u32(self.identifiers.len() as u32, &mut payload);
+        for idr in &self.identifiers {
+            encode_len_prefixed(idr.kind.as_bytes(), &mut payload);
+            payload.push(idr.width);
+            encode_len_prefixed(&idr.entries, &mut payload);
+            payload.push(idr.mask_width);
+            encode_len_prefixed(&idr.block_masks, &mut payload);
+        }
+
+        // 9. Ident refs (all 5 per-row fields)
+        encode_varint_u32(self.ident_refs.len() as u32, &mut payload);
+        for (i, ir) in self.ident_refs.iter().enumerate() {
+            encode_varint_u32(str_set[ir.kind.as_str()], &mut payload);
+            encode_len_prefixed(ir.value_hex.as_bytes(), &mut payload);
+            encode_varint_u32(ir_sha_idxs[i], &mut payload);
+            encode_varint_u32(ir_doc_idxs[i], &mut payload);
+            encode_len_prefixed(ir.version_uid.as_bytes(), &mut payload);
+        }
+
+        // 10. Search index (all 10 fields)
+        encode_varint_u32(self.search_index.len() as u32, &mut payload);
+        for s in &self.search_index {
+            encode_len_prefixed(s.scope.as_bytes(), &mut payload);
+            encode_varint_u32(s.group_id, &mut payload);
+            encode_varint_u32(s.tok_buckets, &mut payload);
+            encode_varint_u32(s.bg_buckets, &mut payload);
+            encode_varint_u32(s.q_buckets, &mut payload);
+            payload.push(s.q);
+            payload.push(s.win);
+            encode_len_prefixed(&s.tok_plane, &mut payload);
+            encode_len_prefixed(&s.bg_plane, &mut payload);
+            encode_len_prefixed(&s.q_plane, &mut payload);
+        }
+
+        let compressed = zstd::encode_all(Cursor::new(&payload), 19)
+            .map_err(|e| PackError::CodecFailed(format!("index_web zstd encode: {e}")))?;
+
+        let mut out = Vec::with_capacity(46 + compressed.len());
+        out.extend_from_slice(COMPACT_INDEX_MAGIC);
+        out.extend_from_slice(&self.pack_digest);
+        out.push(match self.profile {
+            IndexProfile::Minimal => 0,
+            IndexProfile::Default => 1,
+            IndexProfile::Full => 2,
+        });
+        out.push(u8::from(self.complete));
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
+    /// Decode a compact [`IndexWeb`] blob written by [`Self::encode_compact`], enforcing `limits`.
+    ///
+    /// Pass the same `pack_object_shas` slice used during encoding (e.g. `Some(&reader.list_objects())`
+    /// for an in-pack index, or `None` for a standalone index).
+    pub fn decode_compact(
+        data: &[u8],
+        pack_object_shas: Option<&[[u8; 32]]>,
+        limits: &Limits,
+    ) -> Result<Self, PackError> {
+        if data.len() < 46 {
+            return Err(PackError::Truncated);
+        }
+        if &data[0..8] != COMPACT_INDEX_MAGIC {
+            return Err(PackError::BadMagic);
+        }
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&data[8..40]);
+        let profile = match data[40] {
+            0 => IndexProfile::Minimal,
+            1 => IndexProfile::Default,
+            2 => IndexProfile::Full,
+            other => {
+                return Err(PackError::CorruptData(format!(
+                    "invalid compact index profile tag {other}"
+                )));
+            }
+        };
+        let complete = match data[41] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(PackError::CorruptData(format!(
+                    "invalid compact index complete flag {other}"
+                )));
+            }
+        };
+        let raw_len = u32::from_le_bytes([data[42], data[43], data[44], data[45]]) as usize;
+        if raw_len > limits.max_table_len {
+            return Err(PackError::AllocationLimitExceeded("compact index raw_len"));
+        }
+
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(&data[46..]))
+            .map_err(|e| PackError::CodecFailed(format!("index_web zstd init: {e}")))?;
+        let mut payload = Vec::with_capacity(raw_len.min(1 << 20));
+        decoder
+            .take((raw_len as u64).saturating_add(1))
+            .read_to_end(&mut payload)
+            .map_err(|e| PackError::CodecFailed(format!("index_web zstd decode: {e}")))?;
+        if payload.len() != raw_len {
+            return Err(PackError::CorruptData(format!(
+                "compact index decoded length mismatch: {} != {raw_len}",
+                payload.len()
+            )));
+        }
+
+        let base_shas: &[[u8; 32]] = pack_object_shas.unwrap_or(&[]);
+        let mut r = CursorReader::new(&payload);
+
+        // 0. Skipped
+        let n_skip = r.read_varint_u32()? as usize;
+        let mut skipped =
+            checked_vec_capacity(n_skip, limits.max_objects, r.remaining(), 33, "skipped")?;
+        for _ in 0..n_skip {
+            let object_sha256 = r.read_array::<32>()?;
+            let reason = r.read_len_prefixed_str(1024, "skipped reason")?;
+            skipped.push(SkippedObject {
+                object_sha256,
+                reason,
+            });
+        }
+
+        // 1. Extra SHAs + string dictionary
+        let n_extra_shas = r.read_varint_u32()? as usize;
+        let mut extra_shas = checked_vec_capacity(
+            n_extra_shas,
+            limits.max_objects.saturating_add(limits.max_blocks),
+            r.remaining(),
+            32,
+            "extra_shas",
+        )?;
+        for _ in 0..n_extra_shas {
+            extra_shas.push(r.read_array::<32>()?);
+        }
+        let get_sha = |idx: u32| -> Result<[u8; 32], PackError> {
+            let i = idx as usize;
+            if i < base_shas.len() {
+                Ok(base_shas[i])
+            } else {
+                extra_shas
+                    .get(i - base_shas.len())
+                    .copied()
+                    .ok_or(PackError::OutOfRangeOrdinal("compact index sha_idx"))
+            }
+        };
+
+        let n_strs = r.read_varint_u32()? as usize;
+        let mut str_dict =
+            checked_vec_capacity(n_strs, limits.max_objects, r.remaining(), 1, "str_dict")?;
+        for _ in 0..n_strs {
+            str_dict.push(r.read_len_prefixed_str(1024, "str_dict entry")?);
+        }
+        let get_str = |idx: u32| -> Result<String, PackError> {
+            str_dict
+                .get(idx as usize)
+                .cloned()
+                .ok_or(PackError::OutOfRangeOrdinal("compact index str_idx"))
+        };
+
+        // 2. Documents
+        let n_docs = r.read_varint_u32()? as usize;
+        let mut documents =
+            checked_vec_capacity(n_docs, limits.max_objects, r.remaining(), 8, "documents")?;
+        for _ in 0..n_docs {
+            let doc_id = r.read_len_prefixed_str(4096, "doc_id")?;
+            let task = get_str(r.read_varint_u32()?)?;
+            let slug = match r.read_u8()? {
+                0 => doc_id
+                    .get(task.len() + 1..)
+                    .ok_or_else(|| {
+                        PackError::CorruptData("canonical doc_id shorter than task".into())
+                    })?
+                    .to_string(),
+                1 => r.read_len_prefixed_str(4096, "slug")?,
+                _ => return Err(PackError::CorruptData("invalid doc slug flag".into())),
+            };
+            let kind = get_str(r.read_varint_u32()?)?;
+            let mime = get_str(r.read_varint_u32()?)?;
+            let head_version_uid = r.read_len_prefixed_str(512, "head_version_uid")?;
+            let head_sha256 = get_sha(r.read_varint_u32()?)?;
+            let head_size = r.read_varint_u64()?;
+            let version_count = r.read_varint_u32()?;
+            let cold = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(PackError::CorruptData("invalid doc cold flag".into())),
+            };
+            let links_in = r.read_varint_u32()?;
+            let links_out = r.read_varint_u32()?;
+            let updated_rank = r.read_varint_u32()?;
+            documents.push(DocumentIndexRow {
+                pack_digest: digest,
+                doc_id,
+                task,
+                slug,
+                kind,
+                mime,
+                head_version_uid,
+                head_sha256,
+                head_size,
+                version_count,
+                cold,
+                links_in,
+                links_out,
+                updated_rank,
+            });
+        }
+
+        let n_extra_docs = r.read_varint_u32()? as usize;
+        let mut extra_docs = checked_vec_capacity(
+            n_extra_docs,
+            limits.max_objects,
+            r.remaining(),
+            1,
+            "extra_docs",
+        )?;
+        for _ in 0..n_extra_docs {
+            extra_docs.push(r.read_len_prefixed_str(4096, "extra_doc_id")?);
+        }
+        let get_doc = |idx: u32| -> Result<String, PackError> {
+            let i = idx as usize;
+            if i < documents.len() {
+                Ok(documents[i].doc_id.clone())
+            } else {
+                extra_docs
+                    .get(i - documents.len())
+                    .cloned()
+                    .ok_or(PackError::OutOfRangeOrdinal("compact index doc_idx"))
+            }
+        };
+
+        // 3. Versions
+        let n_vers = r.read_varint_u32()? as usize;
+        let max_vers = limits.max_objects.saturating_mul(4);
+        let mut versions = checked_vec_capacity(n_vers, max_vers, r.remaining(), 6, "versions")?;
+        let mut prev_vdoc = 0i64;
+        for _ in 0..n_vers {
+            let zz = r.read_varint_u32()?;
+            let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+            prev_vdoc = prev_vdoc
+                .checked_add(delta)
+                .ok_or(PackError::OutOfRangeOrdinal("version doc_idx delta"))?;
+            let didx = u32::try_from(prev_vdoc)
+                .map_err(|_| PackError::OutOfRangeOrdinal("version doc_idx"))?;
+            let doc_id = get_doc(didx)?;
+            let version_uid = r.read_len_prefixed_str(512, "version_uid")?;
+            let parent_version_uid = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_len_prefixed_str(512, "parent_version_uid")?),
+                _ => return Err(PackError::CorruptData("invalid version parent flag".into())),
+            };
+            let sha256 = get_sha(r.read_varint_u32()?)?;
+            let byte_size = r.read_varint_u64()?;
+            let flags = r.read_u8()?;
+            let superseded = (flags & 2) != 0;
+            let cold = (flags & 1) != 0;
+            let mime = get_str(r.read_varint_u32()?)?;
+            let seq_rank = r.read_varint_u32()?;
+            versions.push(VersionIndexRow {
+                pack_digest: digest,
+                doc_id,
+                version_uid,
+                parent_version_uid,
+                sha256,
+                byte_size,
+                superseded,
+                cold,
+                mime,
+                seq_rank,
+            });
+        }
+
+        // 4. Composition
+        let n_comp = r.read_varint_u32()? as usize;
+        let mut composition =
+            checked_vec_capacity(n_comp, limits.max_chunks, r.remaining(), 9, "composition")?;
+        let mut prev_oidx = 0i64;
+        let mut prev_cid = 0i64;
+        let mut expected_seq = 0u32;
+        let mut expected_off = 0u32;
+        for i in 0..n_comp {
+            let ozz = r.read_varint_u32()?;
+            let od = ((ozz >> 1) as i64) ^ -((ozz & 1) as i64);
+            if od != 0 || i == 0 {
+                expected_seq = 0;
+                expected_off = 0;
+            }
+            prev_oidx = prev_oidx
+                .checked_add(od)
+                .ok_or(PackError::OutOfRangeOrdinal("comp sha_idx delta"))?;
+            let oidx = u32::try_from(prev_oidx)
+                .map_err(|_| PackError::OutOfRangeOrdinal("comp sha_idx"))?;
+            let object_sha256 = get_sha(oidx)?;
+
+            let szz = r.read_varint_u32()?;
+            let sd = ((szz >> 1) as i64) ^ -((szz & 1) as i64);
+            let chunk_seq = u32::try_from((expected_seq as i64).wrapping_add(sd))
+                .map_err(|_| PackError::OutOfRangeOrdinal("comp chunk_seq"))?;
+            expected_seq = chunk_seq.saturating_add(1);
+
+            let czz = r.read_varint_u32()?;
+            let cd = ((czz >> 1) as i64) ^ -((czz & 1) as i64);
+            prev_cid = prev_cid
+                .checked_add(cd)
+                .ok_or(PackError::OutOfRangeOrdinal("comp chunk_id delta"))?;
+            let chunk_id = u32::try_from(prev_cid)
+                .map_err(|_| PackError::OutOfRangeOrdinal("comp chunk_id"))?;
+
+            let block_id = r.read_varint_u32()?;
+
+            let offzz = r.read_varint_u32()?;
+            let ofd = ((offzz >> 1) as i64) ^ -((offzz & 1) as i64);
+            let byte_offset = u32::try_from((expected_off as i64).wrapping_add(ofd))
+                .map_err(|_| PackError::OutOfRangeOrdinal("comp byte_offset"))?;
+            let byte_len = r.read_varint_u32()?;
+            expected_off = byte_offset.saturating_add(byte_len);
+
+            let chunk_sha_prefix = r.read_array::<4>()?;
+            composition.push(CompositionRow {
+                pack_digest: digest,
+                object_sha256,
+                chunk_seq,
+                chunk_id,
+                block_id,
+                byte_offset,
+                byte_len,
+                chunk_sha_prefix,
+            });
+        }
+
+        // 5. Version changes
+        let n_vc = r.read_varint_u32()? as usize;
+        let mut version_changes =
+            checked_vec_capacity(n_vc, max_vers, r.remaining(), 4, "version_changes")?;
+        for _ in 0..n_vc {
+            let doc_id = get_doc(r.read_varint_u32()?)?;
+            let version_uid = r.read_len_prefixed_str(512, "vc version_uid")?;
+            let parent_version_uid = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_len_prefixed_str(512, "vc parent_version_uid")?),
+                _ => return Err(PackError::CorruptData("invalid vc parent flag".into())),
+            };
+            let na = r.read_varint_u32()? as usize;
+            let mut added_chunk_ids =
+                checked_vec_capacity(na, limits.max_chunks, r.remaining(), 1, "vc added")?;
+            let mut prev = 0u32;
+            for _ in 0..na {
+                prev = prev
+                    .checked_add(r.read_varint_u32()?)
+                    .ok_or(PackError::OutOfRangeOrdinal("vc added chunk_id"))?;
+                added_chunk_ids.push(prev);
+            }
+            let nr = r.read_varint_u32()? as usize;
+            let mut removed_chunk_ids =
+                checked_vec_capacity(nr, limits.max_chunks, r.remaining(), 1, "vc removed")?;
+            prev = 0;
+            for _ in 0..nr {
+                prev = prev
+                    .checked_add(r.read_varint_u32()?)
+                    .ok_or(PackError::OutOfRangeOrdinal("vc removed chunk_id"))?;
+                removed_chunk_ids.push(prev);
+            }
+            version_changes.push(VersionChangeRow {
+                pack_digest: digest,
+                doc_id,
+                version_uid,
+                parent_version_uid,
+                added_chunk_ids,
+                removed_chunk_ids,
+            });
+        }
+
+        // 6. Blocks
+        let n_blk = r.read_varint_u32()? as usize;
+        let mut blocks =
+            checked_vec_capacity(n_blk, limits.max_blocks, r.remaining(), 6, "blocks")?;
+        for _ in 0..n_blk {
+            let block_id = r.read_varint_u32()?;
+            let method = get_str(r.read_varint_u32()?)?;
+            let raw_len = r.read_varint_u32()?;
+            let comp_len = r.read_varint_u32()?;
+            let sha256 = get_sha(r.read_varint_u32()?)?;
+            let chunk_count = r.read_varint_u32()?;
+            blocks.push(BlockIndexRow {
+                pack_digest: digest,
+                block_id,
+                method,
+                raw_len,
+                comp_len,
+                sha256,
+                chunk_count,
+            });
+        }
+
+        // 7. Refs
+        let n_refs = r.read_varint_u32()? as usize;
+        let mut refs = checked_vec_capacity(n_refs, limits.max_chunks, r.remaining(), 3, "refs")?;
+        let mut prev_from = 0i64;
+        for _ in 0..n_refs {
+            let fzz = r.read_varint_u32()?;
+            let fd = ((fzz >> 1) as i64) ^ -((fzz & 1) as i64);
+            prev_from = prev_from
+                .checked_add(fd)
+                .ok_or(PackError::OutOfRangeOrdinal("ref from_idx delta"))?;
+            let fi = u32::try_from(prev_from)
+                .map_err(|_| PackError::OutOfRangeOrdinal("ref from_idx"))?;
+            let from_id = get_doc(fi)?;
+            let to_id = get_doc(r.read_varint_u32()?)?;
+            let kind = get_str(r.read_varint_u32()?)?;
+            refs.push(StampedRefRow {
+                pack_digest: digest,
+                from_id,
+                to_id,
+                kind,
+            });
+        }
+
+        // 8. Identifiers
+        let n_ids = r.read_varint_u32()? as usize;
+        let mut identifiers = checked_vec_capacity(n_ids, 64, r.remaining(), 4, "identifiers")?;
+        for _ in 0..n_ids {
+            let kind = r.read_len_prefixed_str(64, "identifier kind")?;
+            let width = r.read_u8()?;
+            let entries = r
+                .read_len_prefixed_bytes(limits.max_table_len, "identifier entries")?
+                .to_vec();
+            let mask_width = r.read_u8()?;
+            let block_masks = r
+                .read_len_prefixed_bytes(limits.max_table_len, "identifier block_masks")?
+                .to_vec();
+            identifiers.push(IdentifierRow {
+                kind,
+                width,
+                entries,
+                block_masks,
+                mask_width,
+            });
+        }
+
+        // 9. Ident refs
+        let n_ir = r.read_varint_u32()? as usize;
+        let mut ident_refs =
+            checked_vec_capacity(n_ir, limits.max_chunks, r.remaining(), 5, "ident_refs")?;
+        for _ in 0..n_ir {
+            let kind = get_str(r.read_varint_u32()?)?;
+            let value_hex = r.read_len_prefixed_str(128, "ident_ref value_hex")?;
+            let object_sha256 = get_sha(r.read_varint_u32()?)?;
+            let doc_id = get_doc(r.read_varint_u32()?)?;
+            let version_uid = r.read_len_prefixed_str(512, "ident_ref version_uid")?;
+            ident_refs.push(IdentOccurrenceRow {
+                pack_digest: digest,
+                kind,
+                value_hex,
+                object_sha256,
+                doc_id,
+                version_uid,
+            });
+        }
+
+        // 10. Search index
+        let n_si = r.read_varint_u32()? as usize;
+        let mut search_index = checked_vec_capacity(
+            n_si,
+            limits.max_blocks.saturating_mul(2),
+            r.remaining(),
+            8,
+            "search_index",
+        )?;
+        for _ in 0..n_si {
+            let scope = r.read_len_prefixed_str(64, "search_index scope")?;
+            let group_id = r.read_varint_u32()?;
+            let tok_buckets = r.read_varint_u32()?;
+            let bg_buckets = r.read_varint_u32()?;
+            let q_buckets = r.read_varint_u32()?;
+            let q = r.read_u8()?;
+            let win = r.read_u8()?;
+            let tok_plane = r
+                .read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?
+                .to_vec();
+            let bg_plane = r
+                .read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?
+                .to_vec();
+            let q_plane = r
+                .read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?
+                .to_vec();
+            search_index.push(SearchIndexRow {
+                scope,
+                group_id,
+                tok_buckets,
+                bg_buckets,
+                q_buckets,
+                q,
+                win,
+                tok_plane,
+                bg_plane,
+                q_plane,
+            });
+        }
+
+        if r.remaining() != 0 {
+            return Err(PackError::CorruptData(
+                "trailing bytes in compact index payload".into(),
+            ));
+        }
+
+        Ok(Self {
+            pack_digest: digest,
+            profile,
+            complete,
+            skipped,
+            documents,
+            versions,
+            composition,
+            version_changes,
+            blocks,
+            refs,
+            identifiers,
+            ident_refs,
+            search_index,
+        })
     }
 }
 
