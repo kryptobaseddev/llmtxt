@@ -188,19 +188,24 @@ describe('ONNX embedding latency benchmark', { skip: SKIP }, () => {
     const { embed, embedBatch } = await import('llmtxt/embeddings');
     const texts = Array.from({ length: 10 }, (_, i) => `test document number ${i} with some content`);
 
-    // Sequential
-    const t0 = Date.now();
-    for (const t of texts) await embed(t);
-    const seqMs = Date.now() - t0;
-
-    // Batch
-    const t1 = Date.now();
+    // Warm both input shapes and compare medians to reduce runner scheduling noise.
+    await embed(texts[0]);
     await embedBatch(texts);
-    const batchMs = Date.now() - t1;
+    const sequential = [];
+    const batched = [];
+    for (let i = 0; i < 7; i++) {
+      const start = performance.now();
+      for (const text of texts) await embed(text);
+      const split = performance.now();
+      await embedBatch(texts);
+      sequential.push(split - start);
+      batched.push(performance.now() - split);
+    }
+    const seqMs = sequential.sort((a, b) => a - b)[3];
+    const batchMs = batched.sort((a, b) => a - b)[3];
 
     console.log(`[benchmark] sequential=${seqMs}ms batch=${batchMs}ms speedup=${(seqMs / batchMs).toFixed(1)}x`);
 
-    // Batch should be at least 20% faster (usually 5-10x)
     assert.ok(batchMs < seqMs, `batch (${batchMs}ms) should be faster than sequential (${seqMs}ms)`);
   });
 });

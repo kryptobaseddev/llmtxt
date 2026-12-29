@@ -16,12 +16,19 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import Fastify, { type FastifyInstance } from "fastify";
 
 // The mock store creates no PostgreSQL rows for the route's background embedding job.
 process.env.DATABASE_PROVIDER = "sqlite";
 process.env.DATABASE_URL = ":memory:";
 const { apiRoutes } = await import("../routes/api.js");
+const { db, sqlite } = await import("../db/index.js");
+
+// enforceDocumentLimit still queries the real documents table before the mock runs.
+before(() => migrate(db, { migrationsFolder: fileURLToPath(new URL("../db/migrations", import.meta.url)) }));
+after(() => sqlite.close());
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -239,11 +246,12 @@ describe("compress endpoint — ownership invariant (T699/T714/T715)", () => {
 		it("ownerId is never null on compress-created documents", async () => {
 			// Create several docs and verify none have null ownerId
 			for (let i = 0; i < 3; i++) {
-				await app.inject({
+				const res = await app.inject({
 					method: "POST",
 					url: "/api/compress",
 					payload: { content: `content iteration ${i}`, format: "text" },
 				});
+				assert.equal(res.statusCode, 201, res.body);
 			}
 
 			for (const [slug, doc] of store.docs.entries()) {
