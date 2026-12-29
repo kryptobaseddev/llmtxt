@@ -96,4 +96,20 @@ Expansion and rendering allow 256 embed attempts across the document and its chi
 
 Supply `docs` as unique `(address, source)` pairs. `graph` returns `edges`, `backlinks` and sorted `dangling` targets. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
 
+## JavaScript
+
+`llmtxt/lmd` loads its WASM on import and needs Node. `llmtxt/lmd/web` has the same functions for browsers and workers. It loads nothing on import, so server-side rendering can import it, and its functions throw until `init` completes.
+
+```ts
+import wasmUrl from 'llmtxt/lmd/web.wasm?url'; // Vite
+
+const lmd = await import('llmtxt/lmd/web');
+await lmd.init(wasmUrl);
+const { references } = lmd.scan(source, 'utf16');
+```
+
+`init` accepts a URL to fetch, the bytes (`BufferSource`) or a compiled `WebAssembly.Module`, and has no default. Serve the file as `application/wasm` from your own origin. With a Content Security Policy, allow `'wasm-unsafe-eval'` in `script-src`. Each worker calls `init` itself. Repeated calls share the first successful load.
+
+Pass `'utf16'` to `scan` or `lint` to index JavaScript strings. Spans in all other results are UTF-8 bytes. `llmtxt/fixtures/lmd/v1/manifest.json` lists source files with their SHA-256 digests and the expected `scan` output in both units. Decode the sources without dropping the byte order mark, for example with `new TextDecoder('utf-8', { ignoreBOM: true })`.
+
 T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.

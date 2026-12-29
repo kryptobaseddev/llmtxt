@@ -1,0 +1,2 @@
+# Fixture spans depend on the exact bytes, including CRLF line endings.
+packages/llmtxt/fixtures/** -text

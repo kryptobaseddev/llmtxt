@@ -411,7 +411,23 @@ graphs.
 | `renderHtml` | function |
 | `map` | function |
 | `graph` | function |
-| (see `src/lmd/index.ts`) | types |
+| (see `src/lmd/api.ts`) | types |
+
+---
+
+### `llmtxt/lmd/web`
+
+**Tier**: experimental
+
+The functions and types of `llmtxt/lmd` for browsers, workers and bundlers.
+Importing it loads nothing. `llmtxt/lmd/web.wasm` is the file to pass to
+`init`, and `llmtxt/fixtures/lmd/v1/*` holds scan fixtures.
+
+| Export | Kind |
+|---|---|
+| `init` | function |
+| `InitSource` | type |
+| (the exports of `llmtxt/lmd`) | functions + types |
 
 ---
 

@@ -3,6 +3,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
 import { expand, graph, lint, map, renderHtml, scan } from '../lmd/index.js';
@@ -203,6 +204,13 @@ describe('package exports', () => {
 
   it('resolves llmtxt/lmd', async () => {
     assert.equal(typeof (await load('llmtxt/lmd')).scan, 'function');
+  });
+
+  it('resolves llmtxt/lmd/web with its WASM and fixtures', async () => {
+    assert.equal(typeof (await load('llmtxt/lmd/web')).init, 'function');
+    for (const path of ['lmd/web.wasm', 'fixtures/lmd/v1/manifest.json']) {
+      assert.ok(existsSync(new URL(import.meta.resolve(`llmtxt/${path}`))), path);
+    }
   });
 
   it('resolves llmtxt/leases', async () => {

@@ -1,0 +1,164 @@
+{
+  "frontmatter": {
+    "start": 0,
+    "end": 28
+  },
+  "sections": [
+    {
+      "id": "s0",
+      "title": "",
+      "span": {
+        "start": 0,
+        "end": 93
+      }
+    },
+    {
+      "id": "h-計画-plan",
+      "title": "計画 Plan",
+      "span": {
+        "start": 93,
+        "end": 242
+      }
+    }
+  ],
+  "headings": [
+    {
+      "title": "🍎 Überblick",
+      "level": 1,
+      "sectionId": "s0",
+      "span": {
+        "start": 28,
+        "end": 45
+      },
+      "line": 4
+    },
+    {
+      "title": "計画 Plan",
+      "level": 2,
+      "sectionId": "h-計画-plan",
+      "span": {
+        "start": 93,
+        "end": 107
+      },
+      "line": 8
+    }
+  ],
+  "references": [
+    {
+      "kind": "mention",
+      "address": "@Zoë",
+      "scheme": null,
+      "target": "Zoë",
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 67,
+        "end": 72
+      },
+      "line": 6
+    },
+    {
+      "kind": "tag",
+      "address": "#été",
+      "scheme": null,
+      "target": "été",
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 77,
+        "end": 83
+      },
+      "line": 6
+    },
+    {
+      "kind": "link",
+      "address": "guide",
+      "scheme": null,
+      "target": "guide",
+      "revision": null,
+      "fragment": "Überblick",
+      "label": "Führer 🗺️",
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 141,
+        "end": 177
+      },
+      "line": 11
+    },
+    {
+      "kind": "embed",
+      "address": "カード",
+      "scheme": null,
+      "target": "カード",
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": "card",
+      "relation": null,
+      "span": {
+        "start": 182,
+        "end": 201
+      },
+      "line": 11
+    },
+    {
+      "kind": "link",
+      "address": "after",
+      "scheme": null,
+      "target": "after",
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 232,
+        "end": 241
+      },
+      "line": 14
+    }
+  ],
+  "blockIds": [
+    {
+      "id": "intro",
+      "span": {
+        "start": 85,
+        "end": 91
+      },
+      "block": {
+        "start": 47,
+        "end": 84
+      },
+      "line": 6
+    }
+  ],
+  "components": [
+    {
+      "name": "note",
+      "attributes": {
+        "title": "Lies 🧭"
+      },
+      "parent": null,
+      "span": {
+        "start": 109,
+        "end": 207
+      },
+      "body": {
+        "start": 137,
+        "end": 203
+      },
+      "line": 10
+    }
+  ],
+  "firstParagraph": {
+    "start": 47,
+    "end": 92
+  }
+}

@@ -74,7 +74,7 @@ jobs:
 
       - name: Report WASM size
         working-directory: packages/llmtxt
-        run: echo "llmtxt_core_bg.wasm $(wc -c < wasm/llmtxt_core_bg.wasm) bytes"
+        run: wc -c wasm/llmtxt_core_bg.wasm wasm-web/llmtxt_core_bg.wasm
 
       - name: Typecheck
         working-directory: packages/llmtxt
