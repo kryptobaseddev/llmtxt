@@ -1,8 +1,8 @@
 //! CRDT primitives for section-level concurrent editing via Loro.
 //!
-//! This module exposes six functions that implement the core sync protocol
-//! at the binary level. Each section in a document is its own [`LoroDoc`]
-//! containing a single [`LoroText`] root named `"content"`.
+//! Each section in a document is its own [`LoroDoc`] containing a single
+//! [`loro::LoroText`] root named `"content"`. The host manages the document
+//! tree, including moves and splits between sections.
 //!
 //! The (document_id, section_id) tuple identifies the Doc instance on the
 //! server. Clients hold a local Doc and exchange binary blobs using the
@@ -27,6 +27,11 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
+
+mod text;
+pub use text::{
+    CrdtIndexUnit, CrdtTextOp, crdt_convert_text_index, crdt_diff_text, crdt_make_text_update,
+};
 
 // ── Helper: create and optionally import a LoroDoc ──────────────────────────
 

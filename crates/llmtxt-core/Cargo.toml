@@ -20,7 +20,7 @@ wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 # CRDT feature: enables Loro document-level CRDT primitives.
 # Off by default — wasm-pack consumers activate via --features crdt.
 # Loro replaces Yrs (T388): their binary encodings are incompatible — clean break only.
-crdt = ["dep:loro"]
+crdt = ["dep:loro", "dep:similar", "dep:unicode-segmentation"]
 
 [dependencies]
 flate2 = "1"
@@ -51,6 +51,9 @@ url = "2"
 diffy = "0.4.2"
 # Loro CRDT — replaces yrs (T388). Pin to 1.x; incompatible with Yrs binary format.
 loro = { version = "1.0", optional = true }
+# Compute shortest edits over whole grapheme clusters, including on wasm32.
+similar = { version = "2.7", default-features = false, optional = true }
+unicode-segmentation = { version = "1.13", optional = true }
 
 [[bench]]
 name = "compression"
