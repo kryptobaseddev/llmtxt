@@ -664,7 +664,7 @@ fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
         IndexProfile::Default,
     );
     assert!(
-        matches!(strict_res, Err(PackError::ExternalSourceRequired { .. })),
+        matches!(strict_res, Err(PackError::ExternalSourceMissing { .. })),
         "rebuild_strict must fail when an object is unreadable, got {:?}",
         strict_res.err()
     );
