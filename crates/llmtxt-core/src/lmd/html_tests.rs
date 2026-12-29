@@ -80,7 +80,7 @@ fn nested_components_and_opaque_pages() {
     assert_eq!(
         html(doc),
         concat!(
-            "<div class=\"lmd-block\" data-block=\"note\" data-title=\"A &quot;quote&quot; &amp; B\">",
+            "<div class=\"lmd-block\" data-block=\"note\" data-attr-hx-get=\"evil\" data-attr-onload=\"evil\" data-attr-style=\"evil\" data-attr-title=\"A &quot;quote&quot; &amp; B\">",
             "<div class=\"lmd-block\" data-block=\"child\">\n<p><strong>ok</strong></p>\n</div>\n</div>\n"
         )
     );
@@ -109,7 +109,7 @@ fn frontmatter_toc_and_block_anchors() {
     assert_eq!(rendered.title.as_deref(), Some("Private title"));
     assert_eq!(rendered.summary.as_deref(), Some("Short"));
     assert!(!rendered.html.contains("Private"));
-    assert!(rendered.html.contains("<p id=\"intro\">Here</p>"));
+    assert!(rendered.html.contains("<p id=\"lmd-b-intro\">Here</p>"));
     assert!(!rendered.html.contains("^intro"));
     let toc: Vec<_> = rendered
         .toc
@@ -119,9 +119,9 @@ fn frontmatter_toc_and_block_anchors() {
     assert_eq!(
         toc,
         [
-            (1, "Main", "h1-main"),
-            (2, "Déjà vu", "h-déjà-vu"),
-            (2, "Déjà vu", "h-déjà-vu~2")
+            (1, "Main", "lmd-h1-main"),
+            (2, "Déjà vu", "lmd-h-déjà-vu"),
+            (2, "Déjà vu", "lmd-h-déjà-vu~2")
         ]
     );
     for (level, _, id) in toc {
@@ -156,7 +156,7 @@ fn markdown_tables_tasks_code_and_footnotes() {
     );
     assert!(
         html("Text[^1]\n\n[^1]: Note\n")
-            .contains("<sup class=\"footnote-reference\"><a href=\"#1\">1</a></sup>")
+            .contains("<sup class=\"footnote-reference\"><a href=\"#lmd-fn-1\">1</a></sup>")
     );
 }
 
@@ -317,6 +317,15 @@ fn assert_safe(output: &str) {
             ),
             "unexpected tag in {output}"
         );
+        if matches!(
+            name,
+            "div" | "section" | "p" | "pre" | "ul" | "ol" | "table"
+        ) {
+            assert!(
+                !stack.contains(&"p"),
+                "implicit paragraph close in {output}"
+            );
+        }
         if !matches!(name, "br" | "hr" | "img" | "input") {
             stack.push(name);
         }
@@ -595,6 +604,12 @@ fn audit_embed_count() {
     let input = "![[tiny]]".repeat(300);
     let result = expand(&input, &resolver, ExpandOptions::default());
     assert_eq!(result.diagnostics.len(), 44);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code == DiagnosticCode::EmbedLimit)
+    );
     assert_eq!(result.text, "![[tiny]]".repeat(44));
 }
 
@@ -702,4 +717,55 @@ fn audit_source_limit() {
     );
     assert!(result.html.is_empty());
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
+}
+
+#[test]
+fn embedded_scopes_share_cache_and_stop_cycles() {
+    let resolver = Counting {
+        text: "## Notes\n\nHello ^config\n\n[block](#^config)\n\n![[ext]]",
+        calls: Default::default(),
+        limit: 1,
+    };
+    let result = render_html(
+        "## Notes\n\n[[ext]] ![[ext]] tail ![[ext]]",
+        RenderOptions {
+            resolver: Some(&resolver),
+            include_toc: true,
+            ..Default::default()
+        },
+    );
+    assert_safe(&result.html);
+    assert_eq!(result.toc.len(), 1);
+    assert_eq!(result.html.matches("id=\"lmd-h-notes\"").count(), 1);
+    for index in [1, 3] {
+        assert!(
+            result
+                .html
+                .contains(&format!("id=\"lmd-e{index}-h-notes\""))
+        );
+        assert!(
+            result
+                .html
+                .contains(&format!("href=\"#lmd-e{index}-b-config\""))
+        );
+    }
+    assert_eq!(result.diagnostics.len(), 2);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code == DiagnosticCode::Cycle && d.address.as_deref() == Some("ext"))
+    );
+}
+
+#[test]
+fn configurable_source_limit_counts_utf8_bytes() {
+    let opts = || RenderOptions {
+        max_source_bytes: 2,
+        ..Default::default()
+    };
+    assert_eq!(render_html("é", opts()).html, "<p>é</p>\n");
+    let result = render_html("é!", opts());
+    assert!(result.html.is_empty());
+    assert_eq!(result.diagnostics[0].span, 0..3);
 }

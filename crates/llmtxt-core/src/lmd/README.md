@@ -61,15 +61,21 @@ let page = render_html("## Notes\n\n![[guide]]", RenderOptions {
     embed_url_template: Some("/fragment?ref={ref}"),
     ..Default::default()
 });
-assert_eq!(page.toc[0].id, "h-notes");
+assert_eq!(page.toc[0].id, "lmd-h-notes");
 assert!(page.html.contains("hx-get=\"https://example.org/fragment?ref=guide\""));
 ```
 
-`Rendered` contains the HTML fragment, diagnostics, the original frontmatter span, title and summary. The title falls back to the first heading and the summary to the description field. Treat metadata and TOC titles as plain text. With `include_toc`, the separate `toc` vector lists each heading's level, title and HTML ID in document order.
+`Rendered` contains the HTML fragment, diagnostics, the original frontmatter span, title and summary. The title falls back to the first heading and the summary to the description field. **The host must escape `title`, `summary` and every `toc[].title` before placing them in HTML.** They are plain text. With `include_toc`, the separate `toc` vector lists the host document's heading levels, titles and HTML IDs in document order.
+
+The renderer reserves the `lmd-` ID prefix. The scanned section ID `h-notes` becomes `lmd-h-notes` in HTML. A block marker `^intro` becomes `lmd-b-intro` and the footnote `[^app]` becomes `lmd-fn-app`. The renderer rewrites corresponding local links, including `#^intro`. Each embedded document has its own ID prefix such as `lmd-e1-` and its own Markdown definitions and fences.
+
+Fenced component attributes live under `data-attr-*`. For example, `:::note {title="Read me"}` produces `data-block="note"` and `data-attr-title="Read me"`. The standalone `CleoQuery` syntax uses `data-q`. Treat these values as untrusted text when upgrading components.
 
 Pass `resolver: Some(&resolver)` to inline authorized embeds with the default expansion limits and mark unavailable references with `lmd-missing`. Frontmatter stays out of the HTML, including in expanded documents. Without a resolver, references and embeds remain available for host handling. For an unexpanded embed, the optional host template substitutes a percent-encoded address for `{ref}` and enables HTMX loading on reveal.
 
-The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTTP, HTTPS, mailto, relative paths and fragments. An HTTP(S) `base_url` resolves relative links and images. Unsafe URLs produce an `UnsafeUrl` diagnostic and leave the label or alt text visible.
+The renderer escapes document HTML, including `cleo-html` bodies. It accepts HTTP, HTTPS, mailto, relative paths and fragments. An HTTP(S) `base_url` resolves relative links and images. Unsafe URLs produce an `UnsafeUrl` diagnostic and leave the label or alt text visible. The renderer omits `hx-get` for dot segments `.` and `..`.
+
+`RenderOptions::max_source_bytes` defaults to 5 MiB. Larger sources return empty HTML and a `ByteLimit` diagnostic before scanning. The limit counts UTF-8 source bytes. HTML can be larger, so choose an input limit appropriate to the host. The renderer caches resolutions by address, including the revision, only for the current render.
 
 ## Expansion and corpus access
 
@@ -85,6 +91,8 @@ pub enum Resolution {
 ```
 
 The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. `expand` replaces only embeds. `ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. `Expanded` contains `text`, `diagnostics` and unique `sources` with hashes. Cycles, unknown views, unavailable targets and exhausted budgets leave the original embed visible.
+
+Expansion and rendering allow 256 embed attempts across the document and its children. Later attempts produce `EmbedLimit`. Separate byte budgets cover the complete targets scanned, the selected views and the projected Markdown size. A card or fragment charges the entire fetched document against the scan budget. HTML rendering also limits cached resolver content to its source byte budget.
 
 Supply `docs` as unique `(address, source)` pairs. `graph` returns `edges`, `backlinks` and sorted `dangling` targets. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
 
