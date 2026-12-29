@@ -82,6 +82,7 @@
     "dist",
     "wasm",
     "README.md",
+    "ENTRY-POINTS.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
