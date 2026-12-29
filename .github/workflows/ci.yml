@@ -122,6 +122,9 @@ jobs:
 
   typescript:
     name: TypeScript (build + typecheck)
+    # The drift job saves the browser package before it compares anything.
+    needs: wasm
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -161,9 +164,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmtxt-wasm-web
+          path: packages/llmtxt/wasm-web
+
       - name: Build TypeScript against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build
+        run: pnpm run build:fixtures && pnpm run build
 
       - name: Report WASM size
         working-directory: packages/llmtxt
