@@ -11,9 +11,8 @@ use crate::pack::error::{
 };
 use crate::pack::ids::IdentifierRow;
 use crate::pack::manifest::{
-    ManifestRow, RefEdgeRow, SearchIndexRow, decode_manifest_section,
-    decode_manifest_section_inner, decode_ref_graph_section, decode_ref_graph_section_inner,
-    decode_search_index_section, decode_search_index_section_inner, encode_manifest_section,
+    ManifestRow, RefEdgeRow, SearchIndexRow, decode_manifest_section_inner,
+    decode_ref_graph_section_inner, decode_search_index_section_inner, encode_manifest_section,
     encode_ref_graph_section, encode_search_index_section,
 };
 use crate::pack::unwrap::StoredUnwrapTree;
@@ -889,14 +888,6 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     }))
 }
 
-fn decode_identifiers_section(
-    r: &mut CursorReader<'_>,
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<IdentifierRow>, PackError> {
-    decode_identifiers_section_inner::<false>(r, limits, budget)
-}
-
 fn decode_identifiers_section_inner<const VALIDATE_ONLY: bool>(
     r: &mut CursorReader<'_>,
     limits: &Limits,
@@ -930,15 +921,6 @@ fn decode_identifiers_section_inner<const VALIDATE_ONLY: bool>(
         }
     }
     Ok(identifiers)
-}
-
-fn decode_references_section(
-    r: &mut CursorReader<'_>,
-    n_objs: usize,
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<ReferenceRow>, PackError> {
-    Ok(decode_references_section_inner::<false>(r, n_objs, limits, budget)?.0)
 }
 
 fn decode_references_section_inner<const VALIDATE_ONLY: bool>(
@@ -1021,14 +1003,6 @@ fn decode_references_section_inner<const VALIDATE_ONLY: bool>(
         }
     }
     Ok((references, n_refs))
-}
-
-fn decode_meta_section(
-    r: &mut CursorReader<'_>,
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<(String, Vec<u8>)>, PackError> {
-    decode_meta_section_inner::<false>(r, limits, budget)
 }
 
 fn decode_meta_section_inner<const VALIDATE_ONLY: bool>(
@@ -1482,246 +1456,55 @@ impl PackTables {
         out
     }
 
-    /// Decode logical tables blob safely with interned strings and cumulative allocation checks.
+    /// Decode logical tables blob safely with interned strings and cumulative allocation checks,
+    /// using the exact same shared accounting and paged object validation as [`parse_flat_source`].
     pub fn decode_tables_blob(
         data: &[u8],
         blocks: Vec<BlockRow>,
         limits: &Limits,
     ) -> Result<Self, PackError> {
+        if data.len() > limits.max_table_len {
+            return Err(PackError::AllocationLimitExceeded("tables len"));
+        }
         let mut budget = AllocBudget::new(limits.max_total_alloc);
-        Self::decode_tables_blob_with_budget(data, blocks, limits, &mut budget)
-    }
+        budget.charge_vec::<BlockMeta>(blocks.len(), "blocks")?;
+        budget.charge(data.len(), "total_alloc(tables_raw)")?;
 
-    fn decode_tables_blob_with_budget(
-        data: &[u8],
-        blocks: Vec<BlockRow>,
-        limits: &Limits,
-        budget: &mut AllocBudget,
-    ) -> Result<Self, PackError> {
-        let mut r = CursorReader::new(data);
-
-        // 1. Chunks
-        let n_chunks = r.read_varint_u32()? as usize;
-        budget.charge_vec::<ChunkLoc>(n_chunks, "chunks")?;
-        let mut bids =
-            checked_vec_capacity(n_chunks, limits.max_chunks, r.remaining(), 1, "chunks")?;
-        let mut cur_bid = 0u32;
-        for _ in 0..n_chunks {
-            cur_bid = cur_bid
-                .checked_add(r.read_varint_u32()?)
-                .ok_or(PackError::OutOfRangeOrdinal("chunk block_id overflow"))?;
-            bids.push(cur_bid);
-        }
-        let mut chunks = Vec::with_capacity(n_chunks.min(65_536));
-        let mut blk_off = 0u32;
-        let mut last_bid = u32::MAX;
-        for bid in bids {
-            let len = r.read_varint_u32()?;
-            if bid != last_bid {
-                blk_off = 0;
-                last_bid = bid;
-            }
-            let block_row = blocks
-                .get(bid as usize)
-                .ok_or(PackError::OutOfRangeOrdinal("chunk block_id"))?;
-            let end = blk_off
-                .checked_add(len)
-                .ok_or(PackError::OutOfRangeOrdinal("chunk end overflow"))?;
-            if end > block_row.raw_len {
-                return Err(PackError::OutOfRangeOrdinal("chunk exceeds block raw_len"));
-            }
-            chunks.push(ChunkLoc {
-                block_id: bid,
-                offset: blk_off,
-                len,
-                decoded_len: 0,
-            });
-            blk_off = end;
-        }
-        for c in &mut chunks {
-            let dlen = r.read_varint_u32()?;
-            if dlen as usize > limits.max_object_len {
-                return Err(PackError::AllocationLimitExceeded("chunk decoded_len"));
-            }
-            c.decoded_len = dlen;
-        }
-
-        // 2. Stage string dictionary (interned as SharedStr)
-        let n_stages = r.read_varint_u32()? as usize;
-        let mut stage_dict = checked_vec_capacity(n_stages, 1024, r.remaining(), 1, "stage dict")?;
-        for _ in 0..n_stages {
-            stage_dict.push(r.read_len_prefixed_shared_str(128, "stage id", budget)?);
-        }
-
-        // 3. Objects
-        let n_objs = r.read_varint_u32()? as usize;
-        budget.charge_vec::<ObjectRow>(n_objs, "objects")?;
-        let mut shas =
-            checked_vec_capacity(n_objs, limits.max_objects, r.remaining(), 32, "objects")?;
-        for _ in 0..n_objs {
-            shas.push(r.read_array::<32>()?);
-        }
-        let mut raw_lens = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            let rl = r.read_varint_u32()?;
-            if rl as usize > limits.max_object_len {
-                return Err(PackError::AllocationLimitExceeded("object raw_len"));
-            }
-            raw_lens.push(rl);
-        }
-        let mut obj_blocks = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            obj_blocks.push(r.read_varint_u32()?);
-        }
-        let mut obj_starts = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            obj_starts.push(r.read_varint_u32()?);
-        }
-        let mut obj_lens = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            obj_lens.push(r.read_varint_u32()?);
-        }
-        let mut obj_stages: Vec<Vec<SharedStr>> = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            let sc = r.read_varint_u32()? as usize;
-            budget.charge_vec::<SharedStr>(sc, "object stages")?;
-            let mut st = checked_vec_capacity(sc, 64, r.remaining(), 1, "object stages")?;
-            for _ in 0..sc {
-                let si = r.read_varint_u32()? as usize;
-                let s = stage_dict
-                    .get(si)
-                    .ok_or(PackError::OutOfRangeOrdinal("stage dict index"))?;
-                st.push(s.clone());
-            }
-            obj_stages.push(st);
-        }
-        let mut obj_slices: Vec<Vec<Vec<ChunkRef>>> = Vec::with_capacity(n_objs.min(65_536));
-        for _ in 0..n_objs {
-            let n_sl = r.read_varint_u32()? as usize;
-            if n_sl > limits.max_slices_per_object {
-                return Err(PackError::AllocationLimitExceeded("slices per object"));
-            }
-            budget.charge_vec::<Vec<ChunkRef>>(n_sl, "object slices")?;
-            let mut slices = checked_vec_capacity(
-                n_sl,
-                limits.max_slices_per_object,
-                r.remaining(),
-                1,
-                "object slices",
-            )?;
-            for _ in 0..n_sl {
-                let n_cr = r.read_varint_u32()? as usize;
-                budget.charge_vec::<ChunkRef>(n_cr, "slice chunks")?;
-                let mut crs = checked_vec_capacity(
-                    n_cr,
-                    limits.max_chunks,
-                    r.remaining(),
-                    1,
-                    "slice chunks",
-                )?;
-                let mut prev_local = 0i64;
-                for _ in 0..n_cr {
-                    let tag = r.read_varint_u32()?;
-                    if (tag & 1) == 0 {
-                        let zz = tag >> 1;
-                        let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
-                        prev_local = prev_local
-                            .checked_add(delta)
-                            .ok_or(PackError::OutOfRangeOrdinal("chunk delta overflow"))?;
-                        if prev_local < 0 || (prev_local as usize) >= chunks.len() {
-                            return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
-                        }
-                        crs.push(ChunkRef::Local(prev_local as u32));
-                    } else {
-                        let ext_obj_idx = tag >> 1;
-                        let offset = r.read_varint_u32()?;
-                        let len = r.read_varint_u32()?;
-                        crs.push(ChunkRef::BorrowedExternal {
-                            ext_obj_idx,
-                            offset,
-                            len,
-                        });
-                    }
-                }
-                slices.push(crs);
-            }
-            obj_slices.push(slices);
-        }
-
-        let mut objects: Vec<ObjectRow> = (0..n_objs)
-            .map(|i| ObjectRow {
-                id: i as u32,
-                sha256: shas[i],
-                raw_len: raw_lens[i],
-                block: obj_blocks[i],
-                start: obj_starts[i],
-                len: obj_lens[i],
-                stages: std::mem::take(&mut obj_stages[i]),
-                slice_chunks: std::mem::take(&mut obj_slices[i]),
-                unwrap_tree: None,
+        let block_metas: Vec<BlockMeta> = blocks
+            .iter()
+            .map(|b| BlockMeta {
+                id: b.id,
+                method: b.method.clone(),
+                offset: 0,
+                comp_len: b.data.len() as u64,
+                raw_len: b.raw_len,
+                sha256: b.sha256,
             })
             .collect();
+        let parsed = decode_tables_blob_paged_inner::<false>(
+            TablesRawBuf::Owned(Arc::from(data)),
+            block_metas,
+            limits,
+            &mut budget,
+        )?
+        .expect("VALIDATE_ONLY=false always returns Some");
 
-        let n_unwrapped = r.read_varint_u32()? as usize;
-        if n_unwrapped > n_objs {
-            return Err(PackError::OutOfRangeOrdinal("unwrapped object count"));
-        }
-        for _ in 0..n_unwrapped {
-            let oid = r.read_varint_u32()? as usize;
-            let tree = StoredUnwrapTree::decode(&mut r, limits, 0, budget)?;
-            let obj = objects
-                .get_mut(oid)
-                .ok_or(PackError::OutOfRangeOrdinal("unwrap object id"))?;
-            obj.unwrap_tree = Some(tree);
-        }
-
-        // 4. Identifiers
-        let identifiers = decode_identifiers_section(&mut r, limits, budget)?;
-
-        // 5. External references
-        let references = decode_references_section(&mut r, objects.len(), limits, budget)?;
-
-        // Validate BorrowedExternal indices against references.len()
-        for o in &objects {
-            for sl in &o.slice_chunks {
-                for cr in sl {
-                    if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr
-                        && (ext_obj_idx as usize) >= references.len()
-                    {
-                        return Err(PackError::OutOfRangeOrdinal("borrowed external ordinal"));
-                    }
-                }
-            }
-        }
-
-        // 6. Meta
-        let meta = decode_meta_section(&mut r, limits, budget)?;
-
-        let (manifest, ref_graph, search_index) = if r.remaining() == 0 {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else {
-            let m = decode_manifest_section(&mut r, &shas, limits, budget)?;
-            let rg = decode_ref_graph_section(&mut r, limits, budget)?;
-            let si = decode_search_index_section(&mut r, limits, budget)?;
-            (m, rg, si)
-        };
-
-        if r.remaining() != 0 {
-            return Err(PackError::CorruptData(
-                "trailing bytes in tables blob".into(),
-            ));
+        let mut objects = Vec::with_capacity(parsed.objects.len());
+        for page_id in 0..parsed.objects.checkpoints.len() {
+            let (mut page_rows, _) = parsed.objects.decode_page(page_id, limits)?;
+            objects.append(&mut page_rows);
         }
 
         Ok(Self {
             blocks,
-            chunks,
+            chunks: parsed.chunks,
             objects,
-            manifest,
-            identifiers,
-            ref_graph,
-            search_index,
-            references,
-            meta,
+            manifest: parsed.manifest,
+            identifiers: parsed.identifiers,
+            ref_graph: parsed.ref_graph,
+            search_index: parsed.search_index,
+            references: parsed.references,
+            meta: parsed.meta,
         })
     }
 
@@ -1839,8 +1622,10 @@ impl PackTables {
 
     /// Parse and verify an LTXP v2 flat-file byte buffer into materialized [`PackTables`].
     ///
-    /// For streaming / bounded-RAM reads of arbitrarily large flat packs, prefer
-    /// [`crate::pack::PackReader::from_flat_source`] or [`crate::pack::PackReader::from_flat_owned`].
+    /// Uses the exact same open-time validation and `AllocBudget` accounting as
+    /// [`crate::pack::PackReader::from_flat_source_with`] and [`crate::pack::PackBuilder`],
+    /// then materializes object pages via [`PagedObjectTable::decode_page`], so every pack
+    /// accepted by the writer is decodable and repackable under the same limits.
     pub fn from_flat_bytes(
         bytes: &[u8],
         codecs: &CodecRegistry,
@@ -1870,7 +1655,7 @@ impl PackTables {
         let mut expected_index_sha = [0u8; 32];
         expected_index_sha.copy_from_slice(&footer[16..48]);
 
-        if index_len > limits.max_table_len {
+        if index_len > limits.max_table_len || index_len > limits.max_total_alloc {
             return Err(PackError::AllocationLimitExceeded("index_len"));
         }
         let index_end = index_off
@@ -1884,16 +1669,32 @@ impl PackTables {
             return Err(PackError::FooterDigestMismatch);
         }
 
-        let mut budget = AllocBudget::new(limits.max_total_alloc);
-        budget.charge(index_len, "total_alloc(index)")?;
-        let (block_metas, tables_codec_id, tables_off, tables_comp_len, tables_raw_len, tables_sha) =
-            parse_index_section(index_slice, header_len, index_off, limits, &mut budget)?;
-        budget.release(index_len);
+        let (parsed_opt, _peak) = open_flat_sections_inner::<false, _>(
+            index_slice,
+            header_len,
+            index_off,
+            limits,
+            |tables_codec_id, tables_off, tables_comp_len, tables_raw_len, tables_sha| {
+                let tables_start = usize::try_from(tables_off).map_err(|_| PackError::Truncated)?;
+                let tables_end = tables_start
+                    .checked_add(tables_comp_len)
+                    .ok_or(PackError::Truncated)?;
+                let tables_comp = bytes
+                    .get(tables_start..tables_end)
+                    .ok_or(PackError::Truncated)?;
+                let tcodec = codecs.get(tables_codec_id)?;
+                let tables_raw_vec = tcodec.decompress(tables_comp, tables_raw_len, limits)?;
+                if sha256_bytes(&tables_raw_vec) != tables_sha {
+                    return Err(PackError::CorruptData("tables SHA-256 mismatch".into()));
+                }
+                Ok(TablesRawBuf::Owned(Arc::from(tables_raw_vec)))
+            },
+        )?;
+        let parsed = parsed_opt.expect("VALIDATE_ONLY=false always returns Some");
 
-        // Block regions are strictly disjoint inside header_len..tables_off, so copying them
-        // cannot amplify beyond the already-materialized `bytes` slice.
-        let mut blocks = Vec::with_capacity(block_metas.len());
-        for m in block_metas {
+        // Block regions are strictly disjoint inside header_len..tables_off.
+        let mut blocks = Vec::with_capacity(parsed.blocks.len());
+        for m in parsed.blocks {
             let s = m.offset as usize;
             let e = (m.offset + m.comp_len) as usize;
             blocks.push(BlockRow {
@@ -1905,17 +1706,22 @@ impl PackTables {
             });
         }
 
-        let tables_end = (tables_off as usize) + tables_comp_len;
-        budget.charge(tables_raw_len, "total_alloc(tables_raw)")?;
-        let tcodec = codecs.get(&tables_codec_id)?;
-        let tables_raw = tcodec.decompress(
-            &bytes[tables_off as usize..tables_end],
-            tables_raw_len,
-            limits,
-        )?;
-        if sha256_bytes(&tables_raw) != tables_sha {
-            return Err(PackError::CorruptData("tables SHA-256 mismatch".into()));
+        let mut objects = Vec::with_capacity(parsed.objects.len());
+        for page_id in 0..parsed.objects.checkpoints.len() {
+            let (mut page_rows, _) = parsed.objects.decode_page(page_id, limits)?;
+            objects.append(&mut page_rows);
         }
-        Self::decode_tables_blob_with_budget(&tables_raw, blocks, limits, &mut budget)
+
+        Ok(Self {
+            blocks,
+            chunks: parsed.chunks,
+            objects,
+            manifest: parsed.manifest,
+            identifiers: parsed.identifiers,
+            ref_graph: parsed.ref_graph,
+            search_index: parsed.search_index,
+            references: parsed.references,
+            meta: parsed.meta,
+        })
     }
 }

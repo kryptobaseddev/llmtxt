@@ -133,16 +133,6 @@ pub(crate) fn encode_manifest_section(
     }
 }
 
-/// Decode `manifest` rows safely with interned strings and strict cumulative allocation bounds.
-pub(crate) fn decode_manifest_section(
-    r: &mut CursorReader<'_>,
-    object_shas: &[[u8; 32]],
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<ManifestRow>, PackError> {
-    decode_manifest_section_inner::<false>(r, object_shas.len(), Some(object_shas), limits, budget)
-}
-
 /// Shared manifest decoder/validator: when `VALIDATE_ONLY == true`, runs the exact same
 /// bounds checks and `AllocBudget` charges as the reader without allocating row collections.
 pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
@@ -269,15 +259,6 @@ pub(crate) fn encode_ref_graph_section(edges: &[RefEdgeRow], out: &mut Vec<u8>) 
     }
 }
 
-/// Decode `ref_graph` rows safely with interned kinds and cumulative allocation bounds.
-pub(crate) fn decode_ref_graph_section(
-    r: &mut CursorReader<'_>,
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<RefEdgeRow>, PackError> {
-    decode_ref_graph_section_inner::<false>(r, limits, budget)
-}
-
 /// Shared `ref_graph` decoder/validator with identical bounds and `AllocBudget` charges.
 pub(crate) fn decode_ref_graph_section_inner<const VALIDATE_ONLY: bool>(
     r: &mut CursorReader<'_>,
@@ -342,15 +323,6 @@ pub(crate) fn encode_search_index_section(rows: &[SearchIndexRow], out: &mut Vec
         encode_len_prefixed(&row.bg_plane, out);
         encode_len_prefixed(&row.q_plane, out);
     }
-}
-
-/// Decode `search_index` rows safely with strict cumulative allocation bounds.
-pub(crate) fn decode_search_index_section(
-    r: &mut CursorReader<'_>,
-    limits: &Limits,
-    budget: &mut AllocBudget,
-) -> Result<Vec<SearchIndexRow>, PackError> {
-    decode_search_index_section_inner::<false>(r, limits, budget)
 }
 
 /// Shared `search_index` decoder/validator with identical bounds and `AllocBudget` charges.

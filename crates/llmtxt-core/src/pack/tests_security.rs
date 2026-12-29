@@ -765,21 +765,28 @@ fn builder_refuses_packs_unreadable_under_default_limits() {
     );
 }
 
-/// Property test: across 64 seeded arbitrary builder configurations (including aggressive small
+/// Property test: across seeded arbitrary builder configurations (including aggressive small
 /// block sizes, randomized tighter `max_total_alloc`/`max_table_len` bounds, and generated sizes
-/// reaching `Limits::default().max_total_alloc`), EVERY `Ok` output produced by `PackBuilder` MUST
-/// be openable and readable bit-for-bit by a default `PackReader` under `Limits::default()` and
-/// under the builder's effective limits.
+/// reaching `Limits::default().max_total_alloc` under `pack-xz`), EVERY `Ok` output produced by
+/// `PackBuilder` MUST be openable by `PackReader`, decodable by `PackTables::from_flat_bytes`,
+/// and repackable by `repack_flat` under the effective limits.
 #[test]
 fn property_builder_output_always_readable_by_default_reader() {
     let mut ok_cases = 0usize;
     let mut refused_cases = 0usize;
     let mut reached_alloc_limit_ok = 0usize;
+    #[cfg(feature = "pack-xz")]
     let mut reached_default_alloc_ok = 0usize;
+    #[cfg(feature = "pack-xz")]
     let mut reached_default_alloc_refused = 0usize;
     let default_limits = Limits::default();
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
 
-    for case_idx in 0..64u64 {
+    // Run 60 fast cases under every feature set; run the 2 default-256-MiB scale cases once
+    // (when `pack-xz` / `pack-full` is enabled) so CI does not repeat the 256 MiB pass twice.
+    let total_cases: u64 = if cfg!(feature = "pack-xz") { 62 } else { 60 };
+
+    for case_idx in 0..total_cases {
         let seed = 0xB01D_CAFE_0000_0001u64.wrapping_add(case_idx.wrapping_mul(0x9E37_79B9));
         let mut rng = PropRng::new(seed);
 
@@ -788,7 +795,7 @@ fn property_builder_output_always_readable_by_default_reader() {
         opts.external_search = SearchIndexConfig::disabled();
 
         let mut expected: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
-        let mut is_default_limit_scale = false;
+        let is_default_limit_scale = case_idx >= 60;
 
         if case_idx < 48 {
             opts.block_target_bytes = if case_idx.is_multiple_of(6) {
@@ -833,9 +840,8 @@ fn property_builder_output_always_readable_by_default_reader() {
         } else {
             // Default-limit scale cases: generated sizes intentionally straddle
             // `Limits::default().max_total_alloc` (256 MiB) with real manifest versions!
-            is_default_limit_scale = true;
             opts.block_codec = CODEC_RAW_1.to_string();
-            opts.meta_codec = CODEC_ZSTD_1.to_string();
+            opts.meta_codec = CODEC_RAW_1.to_string();
             opts.enable_unwrap = false;
             opts.enable_chunk = false;
             opts.enable_objref = false;
@@ -915,7 +921,7 @@ fn property_builder_output_always_readable_by_default_reader() {
                 }
             }
         } else {
-            // Straddle default 256 MiB max_total_alloc: alternating below (~95%) and above (~104%)
+            // Straddle default 256 MiB max_total_alloc: case 60 below (~95%), case 61 above (~103%)
             let body =
                 format!("default-limit-prop-{case_idx}-{:016x}", rng.next_u64()).into_bytes();
             let byte_size = body.len() as u64;
@@ -924,24 +930,16 @@ fn property_builder_output_always_readable_by_default_reader() {
             let task: SharedStr = "T853".into();
             let slug: SharedStr = format!("prop-default-{case_idx}").into();
             let mime: SharedStr = "text/plain".into();
-            // Each row with 16-byte version_uid + 16-byte parent_version_uid charges ~209 B total
-            // (136 B ManifestRow + 32 B strings + ~41 B wire bytes).
-            let target_pct = if case_idx.is_multiple_of(2) {
-                94 + rng.range(4)
-            } else {
-                101 + rng.range(4)
-            };
-            let n_rows = (default_limits.max_total_alloc / 209) * target_pct / 100;
+            // Each row with a 32-byte version_uid and no parent charges ~207 B total
+            // (136 B ManifestRow + 32 B version_uid + ~39 B wire bytes; tables_raw ~48 MiB < 64 MiB).
+            let target_pct = if case_idx.is_multiple_of(2) { 95 } else { 103 };
+            let n_rows = (default_limits.max_total_alloc / 207) * target_pct / 100;
             for j in 0..n_rows {
                 builder.add_manifest_row(ManifestRow {
                     task: task.clone(),
                     slug: slug.clone(),
-                    version_uid: format!("ver-{j:012}"),
-                    parent_version_uid: if j == 0 {
-                        None
-                    } else {
-                        Some(format!("ver-{:012}", j - 1))
-                    },
+                    version_uid: format!("ver-{j:028}"),
+                    parent_version_uid: None,
                     mime: mime.clone(),
                     sha256: sha,
                     byte_size,
@@ -952,6 +950,7 @@ fn property_builder_output_always_readable_by_default_reader() {
         match builder.build_flat() {
             Err(PackError::AllocationLimitExceeded(_)) => {
                 refused_cases += 1;
+                #[cfg(feature = "pack-xz")]
                 if is_default_limit_scale {
                     reached_default_alloc_refused += 1;
                 }
@@ -961,19 +960,15 @@ fn property_builder_output_always_readable_by_default_reader() {
             }
             Ok((flat, _)) => {
                 ok_cases += 1;
+                // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept every builder output.
+                let tables = PackTables::from_flat_bytes(&flat, &codecs, &effective_limits)
+                    .unwrap_or_else(|e| {
+                        panic!("PackTables::from_flat_bytes failed on seed=0x{seed:016x}: {e}")
+                    });
+                assert_eq!(tables.objects.len(), expected.len());
                 if case_idx >= 48 {
-                    let (tables_chk, _) = builder
-                        .build_tables_unchecked(&Limits {
-                            max_total_alloc: usize::MAX,
-                            max_table_len: usize::MAX,
-                            ..default_limits
-                        })
-                        .unwrap();
-                    let peak = tables_chk
-                        .flat_open_peak_alloc_bytes(
-                            &opts.meta_codec,
-                            &CodecRegistry::with_defaults(1, 1, false),
-                        )
+                    let peak = tables
+                        .flat_open_peak_alloc_bytes(&opts.meta_codec, &codecs)
                         .unwrap();
                     assert!(
                         peak <= effective_limits.max_total_alloc,
@@ -983,10 +978,45 @@ fn property_builder_output_always_readable_by_default_reader() {
                     if peak >= effective_limits.max_total_alloc * 75 / 100 {
                         reached_alloc_limit_ok += 1;
                     }
+                    #[cfg(feature = "pack-xz")]
                     if is_default_limit_scale {
                         reached_default_alloc_ok += 1;
                     }
                 }
+                drop(tables);
+
+                // 2. Repack (repack_flat) MUST succeed on limit-reaching packs under effective_limits.
+                if case_idx >= 48 {
+                    let mut repack_opts = opts.clone();
+                    repack_opts.limits = effective_limits;
+                    let (repacked, _) = repack_flat(
+                        &flat,
+                        &[],
+                        repack_opts,
+                        CodecRegistry::with_defaults(1, 1, false),
+                        None,
+                        &effective_limits,
+                    )
+                    .unwrap_or_else(|e| panic!("repack_flat failed on seed=0x{seed:016x}: {e}"));
+                    let mut repacked_reader = PackReader::from_flat_owned_with(
+                        repacked,
+                        CodecRegistry::default(),
+                        StageRegistry::default(),
+                        effective_limits,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("reader failed to open repacked pack on seed=0x{seed:016x}: {e}")
+                    });
+                    assert_eq!(repacked_reader.object_count(), expected.len());
+                    if let Some((sha, want)) = expected.iter().next() {
+                        assert_eq!(
+                            repacked_reader.read(sha, None, &effective_limits),
+                            ReadOutcome::Found(want.clone())
+                        );
+                    }
+                }
+
+                // 3. Streaming/paged PackReader MUST open and read back every object bit-for-bit.
                 let mut reader = PackReader::from_flat_owned_with(
                     flat,
                     CodecRegistry::default(),
@@ -1005,6 +1035,7 @@ fn property_builder_output_always_readable_by_default_reader() {
                 }
             }
         }
+        let _ = is_default_limit_scale;
     }
     assert!(ok_cases > 0, "expected readable builder outputs");
     assert!(refused_cases > 0, "expected write-time limit refusals");
@@ -1012,50 +1043,60 @@ fn property_builder_output_always_readable_by_default_reader() {
         reached_alloc_limit_ok > 0,
         "expected Ok cases near max_total_alloc"
     );
-    assert!(
-        reached_default_alloc_ok > 0,
-        "expected Ok cases near Limits::default().max_total_alloc"
-    );
-    assert!(
-        reached_default_alloc_refused > 0,
-        "expected write-time refusals above Limits::default().max_total_alloc"
-    );
+    #[cfg(feature = "pack-xz")]
+    {
+        assert!(
+            reached_default_alloc_ok > 0,
+            "expected Ok cases near Limits::default().max_total_alloc"
+        );
+        assert!(
+            reached_default_alloc_refused > 0,
+            "expected write-time refusals above Limits::default().max_total_alloc"
+        );
+    }
 }
 
-/// Exact boundary test under `Limits::default()`:
-/// Verifies that the writer's check and the reader's `AllocBudget` accounting agree to the exact
-/// single byte and exact version-row count at `Limits::default().max_total_alloc` (256 MiB):
-/// 1. Exact byte boundary (`limit - 1`, `limit`, `limit + 1`) on a chained small-version pack.
-/// 2. Exact version-row boundary (`N_max - 1`, `N_max`, `N_max + 1`) on distinct small versions.
-/// Every accepted pack is opened with `PackReader::from_flat_owned` (`Limits::default()`) and read
-/// back bit-for-bit; every over-limit pack is refused at write time with `AllocationLimitExceeded`.
-#[test]
-fn builder_default_limits_exact_boundary_under_at_over() {
-    let default_limits = Limits::default();
-    let limit = default_limits.max_total_alloc;
+/// Shared exact-boundary harness verifying that `PackBuilder`, `PackReader`,
+/// `PackTables::from_flat_bytes`, and `repack_flat` agree to the exact single byte
+/// (`limit - 1`, `limit`, `limit + 1`) and exact version-row count (`N_max - 1`, `N_max`,
+/// `N_max + 1`) on 100% distinct small versions (`N_objs == N_manifest`).
+fn run_exact_boundary_suite(
+    test_limits: Limits,
+    meta_codec: &str,
+    probe_1: usize,
+    probe_2: usize,
+    repack_all_ok: bool,
+) {
+    let limit = test_limits.max_total_alloc;
     let unbounded = Limits {
         max_total_alloc: usize::MAX,
         max_table_len: usize::MAX,
-        ..default_limits
+        ..test_limits
     };
 
-    let mut opts = PackOptions::live();
-    opts.block_codec = CODEC_RAW_1.to_string();
-    opts.meta_codec = CODEC_ZSTD_1.to_string();
-    opts.enable_unwrap = false;
-    opts.enable_chunk = false;
-    opts.enable_objref = false;
-    opts.enable_ids = false;
-    opts.enable_wrt = false;
-    opts.pack_search = SearchIndexConfig::disabled();
-    opts.external_search = SearchIndexConfig::disabled();
-    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let make_opts = || {
+        let mut opts = PackOptions::live();
+        opts.block_codec = CODEC_RAW_1.to_string();
+        opts.meta_codec = meta_codec.to_string();
+        opts.enable_unwrap = false;
+        opts.enable_chunk = false;
+        opts.enable_objref = false;
+        opts.enable_ids = false;
+        opts.enable_wrt = false;
+        opts.pack_search = SearchIndexConfig::disabled();
+        opts.external_search = SearchIndexConfig::disabled();
+        opts.limits = test_limits;
+        opts
+    };
 
-    let mut builder = PackBuilder::with_codecs(opts, CodecRegistry::with_defaults(1, 1, false));
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let mut builder =
+        PackBuilder::with_codecs(make_opts(), CodecRegistry::with_defaults(1, 1, false));
     let mut count = 0usize;
     let mut first_sample: Option<([u8; 32], Vec<u8>)> = None;
     let mut mid_sample: Option<([u8; 32], Vec<u8>)> = None;
     let mut last_sample: Option<([u8; 32], Vec<u8>)> = None;
+    let mid_idx = probe_2;
 
     let add_small_versions = |b: &mut PackBuilder,
                               cur: &mut usize,
@@ -1074,17 +1115,13 @@ fn builder_default_limits_exact_boundary_under_at_over() {
                 "T853",
                 "boundary",
                 format!("v{i:07}"),
-                if i == 0 {
-                    None
-                } else {
-                    Some(format!("v{:07}", i - 1))
-                },
+                None,
                 "text/plain",
                 body_vec.clone(),
             );
             if i == 0 {
                 *first = Some((sha, body_vec));
-            } else if i == 400_000 {
+            } else if i == mid_idx {
                 *mid = Some((sha, body_vec));
             } else {
                 *last = Some((sha, body_vec));
@@ -1096,26 +1133,43 @@ fn builder_default_limits_exact_boundary_under_at_over() {
     let measure_peak = |b: &PackBuilder| -> usize {
         let (tables, _) = b.build_tables_unchecked(&unbounded).unwrap();
         tables
-            .flat_open_peak_alloc_bytes(CODEC_ZSTD_1, &codecs)
+            .flat_open_peak_alloc_bytes(meta_codec, &codecs)
             .unwrap()
     };
 
-    // 1. Seed 780,000 distinct small versions (safely under 256 MiB) and jump close to the limit.
+    // 1. Two-point probe to estimate marginal bytes/version, then jump ~12 rows below N_max.
     add_small_versions(
         &mut builder,
         &mut count,
-        780_000,
+        probe_1,
         &mut first_sample,
         &mut mid_sample,
         &mut last_sample,
     );
-    let peak_0 = measure_peak(&builder);
+    let peak_1 = measure_peak(&builder);
     assert!(
-        peak_0 < limit,
-        "seed pack {peak_0} should sit below {limit}"
+        peak_1 < limit,
+        "probe_1 peak {peak_1} should sit below {limit}"
     );
-    let per_row_est = peak_0 / count + 2;
-    let jump_1 = count + ((limit - peak_0) / per_row_est).saturating_sub(12);
+
+    add_small_versions(
+        &mut builder,
+        &mut count,
+        probe_2,
+        &mut first_sample,
+        &mut mid_sample,
+        &mut last_sample,
+    );
+    let peak_2 = measure_peak(&builder);
+    assert!(
+        peak_2 < limit,
+        "probe_2 peak {peak_2} should sit below {limit}"
+    );
+
+    let delta_rows = probe_2 - probe_1;
+    let delta_peak = peak_2 - peak_1;
+    let slope_ceil = delta_peak.div_ceil(delta_rows).max(1);
+    let jump_1 = count + ((limit - peak_2) / (slope_ceil + 1)).saturating_sub(12);
     add_small_versions(
         &mut builder,
         &mut count,
@@ -1124,27 +1178,25 @@ fn builder_default_limits_exact_boundary_under_at_over() {
         &mut mid_sample,
         &mut last_sample,
     );
-    let peak_1 = measure_peak(&builder);
+    let mut base_peak = measure_peak(&builder);
+    while limit.saturating_sub(base_peak) > 20_000 {
+        let hop = (limit - base_peak - 3_500) / (slope_ceil + 1);
+        if hop == 0 {
+            break;
+        }
+        add_small_versions(
+            &mut builder,
+            &mut count,
+            count + hop,
+            &mut first_sample,
+            &mut mid_sample,
+            &mut last_sample,
+        );
+        base_peak = measure_peak(&builder);
+    }
     assert!(
-        peak_1 < limit,
-        "jump_1 peak {peak_1} should sit below {limit}"
-    );
-    let slope = ((peak_1 - peak_0) / (count - 780_000).max(1)).max(1);
-    // Land ~6 rows below N_max (leaving ~1,800..2,800 B headroom for exact byte-level padding)
-    let rem_1 = limit - peak_1;
-    let jump_2 = count + (rem_1 / (slope + 1)).saturating_sub(6);
-    add_small_versions(
-        &mut builder,
-        &mut count,
-        jump_2,
-        &mut first_sample,
-        &mut mid_sample,
-        &mut last_sample,
-    );
-    let base_peak = measure_peak(&builder);
-    assert!(
-        base_peak + 700 <= limit,
-        "expected >=700 B headroom before byte-exact pad, got peak={base_peak} limit={limit}"
+        base_peak + 700 <= limit && limit - base_peak <= 30_000,
+        "expected headroom in [700, 30000] before byte-exact pad, got peak={base_peak} limit={limit}"
     );
 
     // Helper: set exact metadata padding to raise open-time peak by exact `delta` bytes (delta >= 630).
@@ -1154,31 +1206,84 @@ fn builder_default_limits_exact_boundary_under_at_over() {
         b.remove_meta("pad2");
         if (delta - entry_base).is_multiple_of(2) {
             let v1 = (delta - entry_base) / 2;
-            assert!(v1 >= 128 && v1 < 16_384);
+            assert!((128..16_384).contains(&v1));
             b.add_meta("pad1", vec![b'P'; v1]);
         } else {
             let pad1_cost = entry_base + 2 * 128;
             let rem = delta - pad1_cost;
             assert!((rem - entry_base).is_multiple_of(2));
             let v2 = (rem - entry_base) / 2;
-            assert!(v2 >= 128 && v2 < 16_384);
+            assert!((128..16_384).contains(&v2));
             b.add_meta("pad1", vec![b'P'; 128]);
             b.add_meta("pad2", vec![b'Q'; v2]);
         }
     };
 
-    let verify_readback = |flat: Vec<u8>,
-                           want_versions: usize,
-                           s_first: &([u8; 32], Vec<u8>),
-                           s_mid: &([u8; 32], Vec<u8>),
-                           s_last: &([u8; 32], Vec<u8>)| {
-        let mut reader = PackReader::from_flat_owned(flat)
-            .expect("default reader must open pack accepted by builder");
+    let verify_all_decoders = |flat: Vec<u8>,
+                               want_versions: usize,
+                               want_peak: Option<usize>,
+                               s_first: &([u8; 32], Vec<u8>),
+                               s_mid: &([u8; 32], Vec<u8>),
+                               s_last: &([u8; 32], Vec<u8>),
+                               check_repack: bool| {
+        // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept under the same limits.
+        let tables = PackTables::from_flat_bytes(&flat, &codecs, &test_limits)
+            .expect("PackTables::from_flat_bytes must decode pack accepted by builder");
+        assert_eq!(tables.manifest.len(), want_versions);
+        assert_eq!(tables.objects.len(), want_versions);
+        if let Some(expected_peak) = want_peak {
+            assert_eq!(
+                tables
+                    .flat_open_peak_alloc_bytes(meta_codec, &codecs)
+                    .unwrap(),
+                expected_peak,
+                "decoded PackTables must match exact open-time peak"
+            );
+        }
+        drop(tables);
+
+        // 2. Repack (repack_flat -> PackTables::from_flat_bytes -> PackBuilder) MUST succeed
+        //    under the same limits and remain readable bit-for-bit.
+        if check_repack {
+            let (repacked, _) = repack_flat(
+                &flat,
+                &[],
+                make_opts(),
+                CodecRegistry::with_defaults(1, 1, false),
+                None,
+                &test_limits,
+            )
+            .expect("repack_flat must repack pack accepted by builder under same limits");
+            let mut repacked_reader = PackReader::from_flat_owned_with(
+                repacked,
+                CodecRegistry::default(),
+                StageRegistry::default(),
+                test_limits,
+            )
+            .expect("reader must open repacked pack under same limits");
+            assert_eq!(repacked_reader.list_manifest().len(), want_versions);
+            assert_eq!(repacked_reader.object_count(), want_versions);
+            for (sha, want) in [s_first, s_mid, s_last] {
+                assert_eq!(
+                    repacked_reader.read(sha, None, &test_limits),
+                    ReadOutcome::Found(want.clone())
+                );
+            }
+        }
+
+        // 3. Streaming/paged PackReader MUST open and read back bit-for-bit.
+        let mut reader = PackReader::from_flat_owned_with(
+            flat,
+            CodecRegistry::default(),
+            StageRegistry::default(),
+            test_limits,
+        )
+        .expect("reader must open pack accepted by builder");
         assert_eq!(reader.list_manifest().len(), want_versions);
         assert_eq!(reader.object_count(), want_versions);
         for (sha, want) in [s_first, s_mid, s_last] {
             assert_eq!(
-                reader.read(sha, None, &default_limits),
+                reader.read(sha, None, &test_limits),
                 ReadOutcome::Found(want.clone())
             );
         }
@@ -1188,24 +1293,37 @@ fn builder_default_limits_exact_boundary_under_at_over() {
     let s_mid = mid_sample.clone().unwrap();
     let s_last_base = last_sample.clone().unwrap();
 
-    // 2. Byte-exact boundary under Limits::default(): limit - 1 (under), limit (at), limit + 1 (over)
+    // 2. Byte-exact boundary: limit - 1 (under), limit (at), limit + 1 (over)
     let gap = limit - base_peak;
     set_exact_pad(&mut builder, gap - 1);
-    assert_eq!(measure_peak(&builder), limit - 1);
     let (flat_under_1b, _) = builder
         .build_flat()
-        .expect("peak == limit - 1 must build under default limits");
-    verify_readback(flat_under_1b, count, &s_first, &s_mid, &s_last_base);
+        .expect("peak == limit - 1 must build under test limits");
+    verify_all_decoders(
+        flat_under_1b,
+        count,
+        Some(limit - 1),
+        &s_first,
+        &s_mid,
+        &s_last_base,
+        repack_all_ok,
+    );
 
     set_exact_pad(&mut builder, gap);
-    assert_eq!(measure_peak(&builder), limit);
     let (flat_at_exact, _) = builder
         .build_flat()
-        .expect("peak == limit (exact boundary) must build under default limits");
-    verify_readback(flat_at_exact, count, &s_first, &s_mid, &s_last_base);
+        .expect("peak == limit (exact boundary) must build under test limits");
+    verify_all_decoders(
+        flat_at_exact,
+        count,
+        Some(limit),
+        &s_first,
+        &s_mid,
+        &s_last_base,
+        repack_all_ok,
+    );
 
     set_exact_pad(&mut builder, gap + 1);
-    assert_eq!(measure_peak(&builder), limit + 1);
     let res_over_1b = builder.build_flat();
     assert!(
         matches!(res_over_1b, Err(PackError::AllocationLimitExceeded(_))),
@@ -1213,119 +1331,88 @@ fn builder_default_limits_exact_boundary_under_at_over() {
         res_over_1b.err()
     );
 
-    // 3. Version-row boundary (without padding): find N_max where N_max - 1 & N_max open and N_max + 1 fails
+    // 3. Version-row boundary (without padding): advance to just below N_max, then step +1 row
+    //    until the first write-time refusal (N_max + 1), keeping N_max - 1 and N_max directly.
     builder.remove_meta("pad1");
     builder.remove_meta("pad2");
-    let mut prev_ok_count = count;
-    let mut prev_ok_last = s_last_base;
-    let mut last_ok_count = count;
-    let mut last_ok_last = prev_ok_last.clone();
-    loop {
-        let next_n = count + 1;
+    let approx_to_nmax = (limit - base_peak) / (slope_ceil + 1);
+    if approx_to_nmax > 2 {
         add_small_versions(
             &mut builder,
             &mut count,
-            next_n,
+            count + approx_to_nmax - 2,
             &mut first_sample,
             &mut mid_sample,
             &mut last_sample,
         );
-        let p = measure_peak(&builder);
-        if p > limit {
-            // We just stepped from N_max to N_max + 1!
-            let res_over_row = builder.build_flat();
-            assert!(
-                matches!(res_over_row, Err(PackError::AllocationLimitExceeded(_))),
-                "N_max + 1 ({count} versions, peak={p}) must be refused at write time, got {:?}",
-                res_over_row.err()
-            );
-            break;
-        }
-        prev_ok_count = last_ok_count;
-        prev_ok_last = last_ok_last;
-        last_ok_count = count;
-        last_ok_last = last_sample.clone().unwrap();
     }
-    assert!(last_ok_count > prev_ok_count);
+
+    let mut prev_ok: Option<(usize, Vec<u8>, ([u8; 32], Vec<u8>))> = None;
+    let mut last_ok: Option<(usize, Vec<u8>, ([u8; 32], Vec<u8>))> = None;
+    loop {
+        match builder.build_flat() {
+            Ok((flat, _)) => {
+                prev_ok = last_ok;
+                last_ok = Some((count, flat, last_sample.clone().unwrap()));
+                let next_n = count + 1;
+                add_small_versions(
+                    &mut builder,
+                    &mut count,
+                    next_n,
+                    &mut first_sample,
+                    &mut mid_sample,
+                    &mut last_sample,
+                );
+            }
+            Err(PackError::AllocationLimitExceeded(_)) => {
+                break;
+            }
+            Err(other) => {
+                panic!("unexpected error stepping to N_max + 1 at count={count}: {other}");
+            }
+        }
+    }
     drop(builder);
 
-    // Rebuild just-under (N_max - 1) and exact-row (N_max) without padding and read each back!
-    let mut b_row = PackBuilder::with_codecs(
-        {
-            let mut o = PackOptions::live();
-            o.block_codec = CODEC_RAW_1.to_string();
-            o.meta_codec = CODEC_ZSTD_1.to_string();
-            o.enable_unwrap = false;
-            o.enable_chunk = false;
-            o.enable_objref = false;
-            o.enable_ids = false;
-            o.enable_wrt = false;
-            o.pack_search = SearchIndexConfig::disabled();
-            o.external_search = SearchIndexConfig::disabled();
-            o
-        },
-        codecs,
-    );
-    let mut c_row = 0usize;
-    let mut f_row = None;
-    let mut m_row = None;
-    let mut l_row = None;
-    add_small_versions(
-        &mut b_row,
-        &mut c_row,
-        prev_ok_count,
-        &mut f_row,
-        &mut m_row,
-        &mut l_row,
-    );
-    let (flat_under_row, _) = b_row
-        .build_flat()
-        .expect("N_max - 1 small versions must build under default limits");
-    verify_readback(
+    let (n_under, flat_under_row, sample_under) = prev_ok
+        .expect("expected at least two accepted row counts (N_max - 1 and N_max) before refusal");
+    let (n_at, flat_at_row, sample_at) = last_ok.expect("expected accepted N_max pack");
+    assert_eq!(n_at, n_under + 1);
+    assert_eq!(count, n_at + 1);
+
+    verify_all_decoders(
         flat_under_row,
-        prev_ok_count,
-        &f_row.clone().unwrap(),
-        &m_row.clone().unwrap(),
-        &prev_ok_last,
+        n_under,
+        None,
+        &s_first,
+        &s_mid,
+        &sample_under,
+        repack_all_ok,
     );
+    verify_all_decoders(flat_at_row, n_at, None, &s_first, &s_mid, &sample_at, true);
+}
 
-    add_small_versions(
-        &mut b_row,
-        &mut c_row,
-        last_ok_count,
-        &mut f_row,
-        &mut m_row,
-        &mut l_row,
-    );
-    let (flat_at_row, _) = b_row
-        .build_flat()
-        .expect("N_max small versions must build under default limits");
-    verify_readback(
-        flat_at_row,
-        last_ok_count,
-        &f_row.unwrap(),
-        &m_row.unwrap(),
-        &last_ok_last,
-    );
+/// Fast exact boundary test (4 MiB, `zstd/1`, runs under every feature set):
+/// Verifies byte-exact (`limit - 1`, `limit`, `limit + 1`) and row-exact (`N_max - 1`, `N_max`,
+/// `N_max + 1`) parity across `PackBuilder`, `PackReader`, `PackTables::from_flat_bytes`, and
+/// `repack_flat` on 100% distinct small versions.
+#[test]
+fn builder_and_decoders_exact_boundary_under_at_over() {
+    let tight_limits = Limits {
+        max_total_alloc: 4 * 1024 * 1024,
+        ..Limits::default()
+    };
+    run_exact_boundary_suite(tight_limits, CODEC_ZSTD_1, 512, 1_024, true);
+}
 
-    let mut dummy_first = None;
-    let mut dummy_mid = None;
-    let mut dummy_last = None;
-    add_small_versions(
-        &mut b_row,
-        &mut c_row,
-        last_ok_count + 1,
-        &mut dummy_first,
-        &mut dummy_mid,
-        &mut dummy_last,
-    );
-    assert!(
-        matches!(
-            b_row.build_flat(),
-            Err(PackError::AllocationLimitExceeded(_))
-        ),
-        "N_max + 1 small versions must be refused by builder"
-    );
+/// Full default-limits (`Limits::default()`, 256 MiB) exact boundary test (~900,000 distinct
+/// small versions, runs once in the `pack-full` / `pack-xz` CI pass):
+/// Verifies `limit - 1`, `limit`, `limit + 1`, `N_max - 1`, `N_max`, `N_max + 1` across
+/// `PackBuilder`, `PackReader`, `PackTables::from_flat_bytes`, and `repack_flat`.
+#[cfg(feature = "pack-xz")]
+#[test]
+fn builder_default_limits_exact_boundary_under_at_over() {
+    run_exact_boundary_suite(Limits::default(), CODEC_RAW_1, 20_000, 24_000, false);
 }
 
 /// AC2: Hostile pack with 1 KiB manifest dictionary entries (task, slug, mime) referenced by
