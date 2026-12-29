@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as ed from '@noble/ed25519';
 
 // ── Constants ──────────────────────────────────────────────────────
 
