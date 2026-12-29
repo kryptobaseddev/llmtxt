@@ -2,9 +2,12 @@
 //! source. Lines are one-based. Malformed extensions remain ordinary Markdown.
 
 mod address;
+mod blocks;
 mod corpus;
+mod edit;
 mod expand;
 mod html;
+mod offsets;
 mod reference;
 mod scan;
 
@@ -13,19 +16,27 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use blocks::{Block, BlockKind, Fence};
 pub use corpus::{Edge, LinkGraph, graph, map, read};
+pub use edit::{
+    ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
+    component_manifest, edit_section, rewrite_references,
+};
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
+pub use offsets::scan_utf16;
 pub use scan::scan;
 
 pub type Span = Range<usize>;
 
-/// Sections partition the input, including line endings. Other nodes may overlap.
+/// Sections and top-level blocks independently partition the input, including line endings.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LmdDoc<'a> {
     pub frontmatter: Option<Span>,
     pub sections: Vec<Section<'a>>,
+    pub blocks: Vec<Block>,
+    pub fences: Vec<Fence>,
     pub headings: Vec<Heading<'a>>,
     pub references: Vec<Reference<'a>>,
     pub block_ids: Vec<BlockId<'a>>,
@@ -36,6 +47,7 @@ pub struct LmdDoc<'a> {
 #[derive(Debug, Serialize)]
 pub struct Section<'a> {
     pub id: Arc<str>,
+    pub sha256: String,
     pub title: &'a str,
     pub span: Span,
 }
@@ -46,6 +58,8 @@ pub struct Heading<'a> {
     pub title: &'a str,
     pub level: u8,
     pub section_id: Arc<str>,
+    pub marker_span: Span,
+    pub text_span: Span,
     pub span: Span,
     pub line: usize,
 }
@@ -61,6 +75,7 @@ pub enum ReferenceKind {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Reference<'a> {
     pub kind: ReferenceKind,
     /// Includes any scheme and revision, or the leading @ or # for prose references.
@@ -74,6 +89,11 @@ pub struct Reference<'a> {
     pub label: Option<&'a str>,
     pub view: Option<&'a str>,
     pub relation: Option<&'a str>,
+    pub target_span: Span,
+    pub fragment_span: Option<Span>,
+    pub revision_span: Option<Span>,
+    pub label_span: Option<Span>,
+    pub view_span: Option<Span>,
     pub span: Span,
     pub line: usize,
 }
@@ -95,7 +115,9 @@ pub struct Component<'a> {
     /// Index in the document's component list, in opening-fence order.
     pub parent: Option<usize>,
     pub span: Span,
+    pub opening: Span,
     pub body: Span,
+    pub closing: Option<Span>,
     pub line: usize,
 }
 
@@ -129,7 +151,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for (start, c) in source.char_indices() {
         let code = match c {
-            '\n' => {
+            '\r' if source.as_bytes().get(start + 1) == Some(&b'\n') => continue,
+            '\n' | '\r' => {
                 line += 1;
                 continue;
             }
@@ -154,6 +177,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod html_tests;
 #[cfg(test)]
