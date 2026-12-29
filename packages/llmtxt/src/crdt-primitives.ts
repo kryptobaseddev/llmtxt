@@ -279,3 +279,50 @@ export function crdt_apply_to_local_doc(
 ): Buffer {
 	return crdt_apply_update(docState, update);
 }
+
+/** Scalar values are native Loro offsets. Browser selections count UTF-16 units. */
+export type CrdtIndexUnit = "scalar" | "utf8" | "utf16";
+
+/** Zero-based scalar offset and deletion length in the unchanged base text. */
+export type CrdtTextOp =
+	| { op: "insert"; index: number; text: string }
+	| { op: "delete"; index: number; length: number };
+
+// The WASM string encoder would silently replace isolated surrogates with U+FFFD.
+function validText(text: string): string {
+	if (/[\uD800-\uDFFF]/u.test(text)) throw new RangeError("Unpaired surrogate");
+	return text;
+}
+
+/**
+ * Convert a grapheme boundary between Unicode scalars, UTF-8 bytes and UTF-16 units.
+ * Convert both range endpoints before subtracting. Invalid boundaries throw.
+ */
+export function crdt_convert_text_index(
+	text: string,
+	index: number,
+	from: CrdtIndexUnit,
+	to: CrdtIndexUnit,
+): number {
+	return wasmModule.crdt_convert_text_index(validText(text), index, from, to);
+}
+
+/**
+ * Compute a shortest insert/delete script over whole graphemes.
+ * Use the exact text of the base snapshot as before, without normalization.
+ */
+export function crdt_diff_text(before: string, after: string): CrdtTextOp[] {
+	return JSON.parse(wasmModule.crdt_diff_text(validText(before), validText(after)));
+}
+
+/**
+ * Export one section's edits as an incremental Loro update against the base snapshot.
+ * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
+ * and tied inserts keep input order. Overlaps and partial graphemes throw.
+ */
+export function crdt_make_text_update(
+	state: Buffer,
+	operations: readonly CrdtTextOp[],
+): Buffer {
+	return Buffer.from(wasmModule.crdt_make_text_update(state, JSON.stringify(operations)));
+}

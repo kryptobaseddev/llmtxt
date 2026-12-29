@@ -183,6 +183,25 @@ need direct control over CRDT state buffers.
 | `crdt_make_state` | function |
 | `crdt_make_incremental_update` | function |
 | `crdt_apply_to_local_doc` | function |
+| `CrdtTextOp` | type |
+| `CrdtIndexUnit` | type |
+| `crdt_make_text_update` | function |
+| `crdt_diff_text` | function |
+| `crdt_convert_text_index` | function |
+
+Each section has its own text CRDT. The host (Cleo) manages the document tree,
+including section moves and splits. `crdt_make_text_update(base, ops)` keeps
+the existing history. Each operation refers to the unchanged base text and
+uses zero-based Unicode scalar offsets, the native unit of Rust LoroText.
+Deletes cover `[index, index + length)`. Both endpoints must fall on extended
+grapheme boundaries. For browser selections, convert both endpoints with
+`crdt_convert_text_index(text, offset, "utf16", "scalar")` before subtracting.
+
+When the editor supplies only before and after text, use
+`crdt_make_text_update(base, crdt_diff_text(crdt_get_text(base), after))`.
+The shortest script counts whole graphemes and preserves unchanged runs.
+Apply the resulting update to the same base or a descendant. Missing history
+raises an error, so retain the update until its dependencies are available.
 
 ---
 
