@@ -372,7 +372,7 @@ describe('lmd leaves and agent view', () => {
     assert.equal(slice(edit.source, edit.changes[0].newSpan), 'Énd\n');
     assert.deepEqual(edit.preserved, idsOf(edit.source));
     assert.equal(conflict(fromAgentView(`${source}x`, ids, view)).kind, 'baseMismatch');
-    assert.equal(conflict(fromAgentView(source, ids, view.replace('!', '!0'))).kind, 'invalidView');
+    assert.equal(conflict(fromAgentView(source, ids, view.replace('!', '!0'))).kind, 'hashMismatch');
   });
 
   it('pages through a budget with the cursor', () => {
