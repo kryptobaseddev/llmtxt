@@ -9,6 +9,8 @@ pub fn scan(source: &str) -> LmdDoc<'_>
 pub fn scan_utf16(source: &str) -> LmdDoc<'_>
 pub fn edit_section(source: &str, section_id: &str, new_text: &str, expected_sha256: &str)
     -> Result<SectionEdit, EditConflict>
+pub fn edit_block(source: &str, block_id: &str, new_text: &str, expected_sha256: &str)
+    -> Result<SectionEdit, EditConflict>
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
 ) -> Rewrite
@@ -40,6 +42,26 @@ The block ID is `b-` followed by its full SHA-256. Repeated identical blocks rec
 `edit_section` replaces the entire section, including its heading and line endings, after checking its current SHA-256. Supply the exact replacement bytes as text, including any desired final newline. The result contains `source`, `old_span` and `new_span`. On `UnknownSection` or `HashMismatch { current_sha256 }` no edit is applied.
 
 `rewrite_references` uses case-sensitive local targets as keys and replaces only their byte ranges. For example, mapping `old` to `new` updates `[[project:old@3|old]]`, `@old` and `#old` while retaining schemes, prefixes, pins and labels. All replacements happen in one pass over the original references. The returned `changes` pair each `old_span` with a `new_span` in the returned `source`. Use valid target strings for the intended reference kinds.
+
+### Live block identities
+
+The free `edit_block` takes a scanned block ID and checks the exact block hash. For live IDs, keep a `BlockIdMap` outside the document. Its `base_sha256` is the SHA-256 of the complete base source. Its `blocks` maps opaque caller IDs to `BlockAnchor { span, sha256 }` in that snapshot. The map may be sparse.
+
+```rust
+let input = "First\n\nLast";
+let doc = scan(input);
+let ids = BlockIdMap {
+    base_sha256: llmtxt_core::hash_content(input),
+    blocks: [("opaque".into(), BlockAnchor::from(&doc.blocks[0]))].into(),
+};
+let result = ids.edit_block(input, "opaque", "Revised\n", &doc.blocks[0].sha256)?;
+assert_eq!(result.edit.source, "Revised\n\nLast");
+assert_eq!(result.preserved.blocks["opaque"].span, 0..8);
+```
+
+The map methods `edit_block`, `edit_section` and `rewrite_references` take the same arguments as their free functions, with a caller ID for `edit_block`. They return `Result<TrackedEdit<SectionEdit>, EditConflict>` or `Result<TrackedEdit<Rewrite>, EditConflict>`. Keep the returned `preserved` map for the new revision, remove `deleted` IDs, and mint IDs for inserts yourself. A stale base, invalid anchor, shared span or failed expected hash aborts the whole edit.
+
+Direct replacements and rewrites project the original boundaries through the edit, so inserting an identical block in a preceding section preserves the original ID. Within a replaced section, unique byte matches follow moves. A single remaining one-to-one replacement inherits its ID. Indistinguishable copies, uncertain splits and merges return `Ambiguous { ids }` without committing any match. Use a narrower edit or provide a fresh mapping after resolving the ambiguity.
 
 `component_manifest` provides the scanner's component declarations, all reference occurrences as `unresolved_references`, and source provenance (`sha256`, `bytes`). It never resolves a target, fetches data or executes a component.
 

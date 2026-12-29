@@ -19,6 +19,10 @@ pub struct SectionEdit {
 )]
 pub enum EditConflict {
     UnknownSection,
+    UnknownBlock,
+    BaseMismatch { current_sha256: String },
+    InvalidIdentity { id: String },
+    Ambiguous { ids: Vec<String> },
     HashMismatch { current_sha256: String },
 }
 
@@ -34,12 +38,40 @@ pub fn edit_section(
         .into_iter()
         .find(|s| s.id.as_ref() == section_id)
         .ok_or(EditConflict::UnknownSection)?;
-    if section.sha256 != expected_sha256 {
-        return Err(EditConflict::HashMismatch {
-            current_sha256: section.sha256,
-        });
+    replace(
+        source,
+        section.span,
+        section.sha256,
+        new_text,
+        expected_sha256,
+    )
+}
+
+/// Replace a single scanned block by its revision-local ID.
+pub fn edit_block(
+    source: &str,
+    block_id: &str,
+    new_text: &str,
+    expected_sha256: &str,
+) -> Result<SectionEdit, EditConflict> {
+    let block = scan(source)
+        .blocks
+        .into_iter()
+        .find(|b| b.id == block_id)
+        .ok_or(EditConflict::UnknownBlock)?;
+    replace(source, block.span, block.sha256, new_text, expected_sha256)
+}
+
+pub(super) fn replace(
+    source: &str,
+    old_span: Span,
+    current_sha256: String,
+    new_text: &str,
+    expected_sha256: &str,
+) -> Result<SectionEdit, EditConflict> {
+    if current_sha256 != expected_sha256 {
+        return Err(EditConflict::HashMismatch { current_sha256 });
     }
-    let old_span = section.span;
     let mut source = source.to_owned();
     source.replace_range(old_span.clone(), new_text);
     Ok(SectionEdit {
@@ -69,10 +101,22 @@ where
     K: Borrow<str> + Ord,
     V: AsRef<str>,
 {
+    rewrite(source, mapping, scan(source).references)
+}
+
+pub(super) fn rewrite<K, V>(
+    source: &str,
+    mapping: &BTreeMap<K, V>,
+    refs: Vec<Reference<'_>>,
+) -> Rewrite
+where
+    K: Borrow<str> + Ord,
+    V: AsRef<str>,
+{
     let mut output = String::with_capacity(source.len());
     let mut changes = Vec::new();
     let mut cursor = 0;
-    for r in scan(source).references {
+    for r in refs {
         let Some(value) = mapping.get(r.target).map(AsRef::as_ref) else {
             continue;
         };

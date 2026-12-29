@@ -250,3 +250,175 @@ fn escaped_examples_protect_labels_too() {
         r"\[[old|@old #old]] \![[old]] \@old \#old [[new]]"
     );
 }
+
+fn identities(source: &str, ids: &[(&str, usize)]) -> BlockIdMap {
+    let blocks = scan(source).blocks;
+    BlockIdMap {
+        base_sha256: hash_content(source),
+        blocks: ids
+            .iter()
+            .map(|(id, i)| (id.to_string(), (&blocks[*i]).into()))
+            .collect(),
+    }
+}
+
+#[test]
+fn block_edit_is_guarded_and_keeps_caller_ids_across_equal_siblings() {
+    let source = "first\n\nsame\n";
+    let blocks = scan(source).blocks;
+    assert_eq!(
+        edit_block(source, "absent", "", ""),
+        Err(EditConflict::UnknownBlock)
+    );
+    assert_eq!(
+        edit_block(source, &blocks[0].id, "", "stale"),
+        Err(EditConflict::HashMismatch {
+            current_sha256: hash_content("first\n")
+        })
+    );
+    let plain = edit_block(source, &blocks[0].id, "same\n", &blocks[0].sha256).unwrap();
+    let map = identities(source, &[("α", 0), ("β", 2)]);
+    let tracked = map
+        .edit_block(source, "α", "same\n", &blocks[0].sha256)
+        .unwrap();
+    assert_eq!(tracked.edit, plain);
+    assert_eq!(plain.source, "same\n\nsame\n");
+    assert_eq!(
+        tracked.preserved,
+        identities(&plain.source, &[("α", 0), ("β", 2)])
+    );
+    let next = tracked
+        .preserved
+        .edit_block(&plain.source, "β", "", &hash_content("same\n"))
+        .unwrap();
+    assert_eq!(next.deleted, ["β"]);
+    assert_eq!(next.preserved, identities("same\n\n", &[("α", 0)]));
+}
+
+#[test]
+fn caller_ids_follow_section_moves_and_equal_insertions_before_the_section() {
+    let source = "## A\n## B\n## C\n";
+    let ids = identities(source, &[("a", 0), ("b", 1), ("c", 2)]);
+    let added = ids
+        .edit_section(source, "s0", "## B\n", &hash_content(""))
+        .unwrap();
+    assert_eq!(
+        added.preserved,
+        identities(&added.edit.source, &[("a", 1), ("b", 2), ("c", 3)])
+    );
+    assert!(added.deleted.is_empty());
+
+    let input = "# Left\n# Middle\n# Right\n";
+    let ids = identities(input, &[("l", 0), ("m", 1), ("r", 2)]);
+    let moved = ids
+        .edit_section(
+            input,
+            "s0",
+            "# Right\n# Left\n# Changed\n",
+            &hash_content(input),
+        )
+        .unwrap();
+    assert_eq!(
+        moved.preserved,
+        identities(&moved.edit.source, &[("l", 1), ("m", 2), ("r", 0)])
+    );
+    let deleted = ids
+        .edit_section(input, "s0", "# Middle\n", &hash_content(input))
+        .unwrap();
+    assert_eq!(deleted.deleted, ["l", "r"]);
+    assert_eq!(deleted.preserved, identities("# Middle\n", &[("m", 0)]));
+}
+
+#[test]
+fn caller_ids_never_guess_among_equal_candidates_or_split_blocks() {
+    let source = "# A\n# B\n";
+    let ids = identities(source, &[("a", 0), ("b", 1)]);
+    let duplicate = "# A\n# A\n# B\n";
+    assert_eq!(
+        ids.edit_section(source, "s0", duplicate, &hash_content(source)),
+        Err(EditConflict::Ambiguous {
+            ids: vec!["a".into()]
+        })
+    );
+    assert_eq!(
+        ids.edit_block(source, "a", "# C\n# D\n", &hash_content("# A\n")),
+        Err(EditConflict::Ambiguous {
+            ids: vec!["a".into()]
+        })
+    );
+    // A became B or was deleted and a second B appeared. Neither is proven.
+    assert!(matches!(
+        identities(source, &[("a", 0)]).edit_section(
+            source,
+            "s0",
+            "# B\n# B\n",
+            &hash_content(source)
+        ),
+        Err(EditConflict::Ambiguous { .. })
+    ));
+    let dup_ids = identities(duplicate, &[("first", 0), ("second", 1)]);
+    assert_eq!(
+        dup_ids
+            .edit_section(duplicate, "s0", duplicate, &hash_content(duplicate))
+            .unwrap()
+            .preserved,
+        dup_ids
+    );
+    assert_eq!(
+        dup_ids.edit_section(duplicate, "s0", source, &hash_content(duplicate)),
+        Err(EditConflict::Ambiguous {
+            ids: vec!["first".into(), "second".into()]
+        })
+    );
+}
+
+#[test]
+fn reference_edits_move_the_anchors_without_relying_on_hash_uniqueness() {
+    let input = "[[a]] [[a|x]]\r\n\r\n[[a]] [[a|x]]\r\n\r\nlast";
+    let ids = identities(input, &[("left", 0), ("right", 2), ("unchanged", 4)]);
+    let edited = ids
+        .rewrite_references(input, &BTreeMap::from([("a", "🦀")]))
+        .unwrap();
+    assert_eq!(edited.edit.changes.len(), 4);
+    assert_eq!(
+        edited.preserved,
+        identities(
+            &edited.edit.source,
+            &[("left", 0), ("right", 2), ("unchanged", 4)]
+        )
+    );
+    assert_eq!(
+        ids.rewrite_references(input, &BTreeMap::from([("a", "a")]))
+            .unwrap()
+            .preserved,
+        ids
+    );
+}
+
+#[test]
+fn invalid_maps_are_rejected_before_applying_an_edit() {
+    let source = "🦀";
+    let mut ids = identities(source, &[("stable", 0)]);
+    assert_eq!(
+        ids.edit_block("new base", "stable", "", &hash_content(source)),
+        Err(EditConflict::BaseMismatch {
+            current_sha256: hash_content("new base")
+        })
+    );
+    assert_eq!(
+        ids.edit_block(source, "stable", "", "stale"),
+        Err(EditConflict::HashMismatch {
+            current_sha256: hash_content(source)
+        })
+    );
+    ids.blocks.get_mut("stable").unwrap().span = 1..usize::MAX;
+    assert!(matches!(
+        ids.edit_section(source, "s0", "x", &hash_content(source)),
+        Err(EditConflict::InvalidIdentity { .. })
+    ));
+    assert!(matches!(
+        identities(source, &[("one", 0), ("two", 0)])
+            .rewrite_references(source, &BTreeMap::from([("a", "b")])),
+        Err(EditConflict::InvalidIdentity { .. })
+    ));
+}

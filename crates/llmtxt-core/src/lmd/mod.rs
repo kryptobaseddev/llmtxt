@@ -7,6 +7,7 @@ mod corpus;
 mod edit;
 mod expand;
 mod html;
+mod identity;
 mod offsets;
 mod reference;
 mod scan;
@@ -20,10 +21,11 @@ pub use blocks::{Block, BlockKind, Fence};
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
-    component_manifest, edit_section, rewrite_references,
+    component_manifest, edit_block, edit_section, rewrite_references,
 };
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
+pub use identity::{BlockAnchor, BlockIdMap, TrackedEdit};
 pub use offsets::scan_utf16;
 pub use scan::scan;
 
