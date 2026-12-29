@@ -199,11 +199,14 @@ Stages execute in pack order and are accepted for an object only when pack-time 
 
 ## 7. Safety Limits & Generic External Source Note
 
-`Limits` bounds every open and read operation against untrusted inputs:
-- Flat-file block regions MUST lie strictly within `header_len..tables_off` and MUST be pairwise disjoint; every allocation (index, blocks, compressed/uncompressed tables) is charged against `Limits::max_total_alloc`.
-- Total object slices across a pack are capped by `Limits::max_total_object_slices`, and total reconstructed slice bytes for one object are capped by `Limits::max_object_len`.
+`Limits` bounds concurrent reader working memory and per-operation allocations against untrusted inputs — **never** capping total archive byte size or rejecting archives with more than 65,536 objects:
+- Flat-file block regions MUST lie strictly within `header_len..tables_off` and MUST be pairwise disjoint; `PackReader::from_flat*` streams block payloads on demand via [`PackByteSource`] without copying all blocks into RAM at open.
+- Object table rows, stage lists, slice recipes, and unwrap trees are validated in a streaming pass at open and paged on demand (`<= 256` objects per page), cached under `Limits::max_cache_bytes`.
+- Dictionary-coded strings (`ManifestRow::{task, slug, mime}`, `ObjectRow::stages`, `BlockRow::method`, `RefEdgeRow::kind`, `ReferenceRow::kind`) are interned as `SharedStr` (`Arc<str>`) and every open/decode allocation is charged to one cumulative `Limits::max_total_alloc` working-memory budget.
+- Per-object slice counts are capped by `Limits::max_slices_per_object` (default 4,096), and total reconstructed slice bytes for one object are capped by `Limits::max_object_len`.
 - Every unwrap skeleton, ZIP skeleton, member stream, and base64 output byte is charged against `Limits::max_unwrap_expanded`.
 - Optional `xz/1` decoders enforce `Limits::max_xz_decoder_mem`.
-- `PackReader` enforces `Limits::max_blocks_per_read` on `get`, `get_many`, `unpack_all`, `read`, and `read_range`, and bounds its decode caches by `Limits::max_cache_bytes`.
+- `PackReader` enforces `Limits::max_blocks_per_read` per object on `get`, `get_many`, `unpack_all`, `for_each_object`, `read`, and `read_range`, and strictly bounds its combined block/chunk/object-page caches by `Limits::max_cache_bytes`.
+- `PackBuilder` enforces reader limits at write time (against both `options.limits` and `Limits::default()`), refusing with a typed `PackError::AllocationLimitExceeded` rather than emitting an unreadable archive.
 
 The generic `Source` trait (`derive/1`) is off by default and experimental; nothing in the core crate or `examples/ltxp.rs` depends on git. When an external `Source` is opted into by a host and is absent, returns not-found/unreachable, or returns wrong bytes, affected external or borrowing objects fail per-object while every self-contained object in the same pack continues to restore bit-for-bit.

@@ -326,6 +326,18 @@ pub fn order_by_similarity(
             continue;
         }
         let m = group.len();
+        // For large groups, exact O(M^2) greedy TSP is prohibitive; sort deterministically by
+        // (SimHash, size DESC, SHA-256 ASC) so ordering stays O(M log M) and insertion-order independent.
+        if m > 2048 {
+            group.sort_unstable_by(|&a, &b| {
+                simhashes[a]
+                    .cmp(&simhashes[b])
+                    .then_with(|| sizes[b].cmp(&sizes[a]))
+                    .then_with(|| shas[a].cmp(&shas[b]))
+            });
+            order.extend(group);
+            continue;
+        }
         let mut used = vec![false; m];
         let mut cur = 0usize;
         used[cur] = true;

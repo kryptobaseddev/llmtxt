@@ -12,7 +12,8 @@
 //! exact input bytes.
 
 use crate::pack::error::{
-    CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed, encode_varint_u32,
+    AllocBudget, CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed,
+    encode_varint_u32,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -150,23 +151,26 @@ impl StoredUnwrapTree {
         }
     }
 
-    /// Decode tree safely with recursion depth and allocation bounds.
+    /// Decode tree safely with recursion depth and cumulative allocation bounds.
     pub(crate) fn decode(
         r: &mut CursorReader<'_>,
         limits: &Limits,
         depth: usize,
+        budget: &mut AllocBudget,
     ) -> Result<Self, PackError> {
         if depth > limits.max_unwrap_depth {
             return Err(PackError::AllocationLimitExceeded("unwrap depth"));
         }
         let skeleton_slice_idx = r.read_varint_u32()?;
         let n_nodes = r.read_varint_u32()? as usize;
+        budget.charge_vec::<StoredZipNode>(n_nodes, "unwrap nodes")?;
         let mut nodes = checked_vec_capacity(n_nodes, 4096, r.remaining(), 4, "unwrap nodes")?;
         for _ in 0..n_nodes {
             let parent_offset = r.read_varint_u32()?;
             let is_base64 = r.read_u8()? != 0;
             let zip_skeleton_slice_idx = r.read_varint_u32()?;
             let n_mem = r.read_varint_u32()? as usize;
+            budget.charge_vec::<ZipMemberRecipe>(n_mem, "unwrap members")?;
             let mut members =
                 checked_vec_capacity(n_mem, 65_536, r.remaining(), 4, "unwrap members")?;
             for _ in 0..n_mem {
@@ -183,6 +187,7 @@ impl StoredUnwrapTree {
                             limits.max_unwrap_expanded,
                             "preflate corrections",
                         )?;
+                        budget.charge(corr.len(), "preflate corrections")?;
                         DeflateRecipe::Preflate {
                             corrections: corr.to_vec(),
                         }
@@ -208,16 +213,72 @@ impl StoredUnwrapTree {
             });
         }
         let n_children = r.read_varint_u32()? as usize;
+        budget.charge_vec::<StoredUnwrapTree>(n_children, "unwrap children")?;
         let mut children =
             checked_vec_capacity(n_children, 65_536, r.remaining(), 3, "unwrap children")?;
         for _ in 0..n_children {
-            children.push(Self::decode(r, limits, depth + 1)?);
+            children.push(Self::decode(r, limits, depth + 1, budget)?);
         }
         Ok(Self {
             skeleton_slice_idx,
             nodes,
             children,
         })
+    }
+
+    /// Skip and validate an encoded tree without allocating nodes (used by streaming/paged open).
+    pub(crate) fn skip_validate(
+        r: &mut CursorReader<'_>,
+        limits: &Limits,
+        depth: usize,
+    ) -> Result<(), PackError> {
+        if depth > limits.max_unwrap_depth {
+            return Err(PackError::AllocationLimitExceeded("unwrap depth"));
+        }
+        let _skeleton_slice_idx = r.read_varint_u32()?;
+        let n_nodes = r.read_varint_u32()? as usize;
+        if n_nodes > 4096 {
+            return Err(PackError::AllocationLimitExceeded("unwrap nodes"));
+        }
+        for _ in 0..n_nodes {
+            let _parent_offset = r.read_varint_u32()?;
+            let _is_base64 = r.read_u8()?;
+            let _zip_skeleton_slice_idx = r.read_varint_u32()?;
+            let n_mem = r.read_varint_u32()? as usize;
+            if n_mem > 65_536 {
+                return Err(PackError::AllocationLimitExceeded("unwrap members"));
+            }
+            for _ in 0..n_mem {
+                let _skeleton_offset = r.read_varint_u32()?;
+                let _comp_len = r.read_varint_u32()?;
+                let _payload_idx = r.read_varint_u32()?;
+                let rkind = r.read_u8()?;
+                match rkind {
+                    0x01 => {
+                        let _ = r.read_u8()?;
+                    }
+                    0x02 => {
+                        let _ = r.read_len_prefixed_bytes(
+                            limits.max_unwrap_expanded,
+                            "preflate corrections",
+                        )?;
+                    }
+                    other => {
+                        return Err(PackError::StageDecodeFailed(format!(
+                            "unknown deflate/1 recipe kind 0x{other:02x}"
+                        )));
+                    }
+                }
+            }
+        }
+        let n_children = r.read_varint_u32()? as usize;
+        if n_children > 65_536 {
+            return Err(PackError::AllocationLimitExceeded("unwrap children"));
+        }
+        for _ in 0..n_children {
+            Self::skip_validate(r, limits, depth + 1)?;
+        }
+        Ok(())
     }
 
     /// Reconstruct exact original bytes from a slice resolver and [`Limits`].

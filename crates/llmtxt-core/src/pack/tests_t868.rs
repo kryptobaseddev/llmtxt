@@ -107,11 +107,11 @@ fn manifest_aliases_dedup_and_zero_block_listing() {
         );
         // Third alias added via ManifestRow directly
         builder.add_manifest_row(ManifestRow {
-            task: "T900".to_string(),
-            slug: "snapshot".to_string(),
+            task: "T900".into(),
+            slug: "snapshot".into(),
             version_uid: "ver-003".to_string(),
             parent_version_uid: Some("ver-002".to_string()),
-            mime: "text/markdown".to_string(),
+            mime: "text/markdown".into(),
             sha256: s1,
             byte_size: shared_body.len() as u64,
             cold: false,
@@ -290,9 +290,7 @@ fn typed_read_outcomes_limits_and_byte_range() {
 
     // Incomplete: unknown stage id and unknown block codec id
     let mut t_stage = tables.clone();
-    t_stage.objects[0]
-        .stages
-        .push("unknown-stage/9".to_string());
+    t_stage.objects[0].stages.push("unknown-stage/9".into());
     let mut r_stage = PackReader::from_tables(t_stage).unwrap();
     assert!(matches!(
         r_stage.read(&sha_big, None, &Limits::default()),
@@ -300,7 +298,7 @@ fn typed_read_outcomes_limits_and_byte_range() {
     ));
 
     let mut t_codec = tables.clone();
-    t_codec.blocks[0].method = "unknown-codec/9".to_string();
+    t_codec.blocks[0].method = "unknown-codec/9".into();
     let mut r_codec = PackReader::from_tables(t_codec).unwrap();
     assert!(matches!(
         r_codec.read(&sha_big, None, &Limits::default()),
@@ -740,7 +738,7 @@ fn optional_rebuildable_index_tables_and_restart_restore() {
         vec![RefEdgeRow {
             from_id: hex::encode(sha_b),
             to_id: hex::encode(sha_a),
-            kind: "sha256".to_string(),
+            kind: "sha256".into(),
         }]
     );
 }

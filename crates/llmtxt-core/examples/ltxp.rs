@@ -15,14 +15,48 @@
 //! - Default codec: `zstd/1` (always available); `xz/1` is available when compiled with `pack-xz`.
 
 use llmtxt_core::pack::{
-    BlockRow, CODEC_XZ_1, CODEC_ZSTD_1, CodecRegistry, Limits, PackBuilder, PackError, PackOptions,
-    PackProfile, PackReader, PackTables, StageRegistry, sha256_bytes,
+    BlockRow, CODEC_XZ_1, CODEC_ZSTD_1, CodecRegistry, Limits, PackBuilder, PackByteSource,
+    PackError, PackOptions, PackProfile, PackReader, PackTables, StageRegistry, sha256_bytes,
 };
 use rusqlite::{Connection, params};
+use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+struct FileByteSource {
+    file: Mutex<fs::File>,
+    len: u64,
+}
+
+impl FileByteSource {
+    fn open(path: &Path) -> Result<Self, String> {
+        let f = fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        Ok(Self {
+            file: Mutex::new(f),
+            len,
+        })
+    }
+}
+
+impl PackByteSource for FileByteSource {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PackError> {
+        let mut f = self
+            .file
+            .lock()
+            .map_err(|_| PackError::CorruptData("file lock poisoned".into()))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| PackError::Truncated)?;
+        f.read_exact(buf).map_err(|_| PackError::Truncated)
+    }
+}
 
 // ============================================================================
 // SQLite Glue (host-side only — never in llmtxt-core library!)
@@ -97,7 +131,7 @@ fn write_sqlite_store(
                 ins_b
                     .execute(params![
                         b.id as i64,
-                        &b.method,
+                        b.method.as_str(),
                         b.raw_len as i64,
                         &b.sha256[..],
                         &b.data
@@ -167,7 +201,7 @@ fn read_sqlite_store(
         sha.copy_from_slice(&sha_v);
         blocks.push(BlockRow {
             id: id as u32,
-            method,
+            method: method.into(),
             raw_len: raw_len as u32,
             sha256: sha,
             data,
@@ -200,8 +234,8 @@ fn open_reader(store_path: &Path) -> Result<PackReader, String> {
         PackReader::from_tables_with(tables, codecs, StageRegistry::default(), limits)
             .map_err(|e| e.to_string())
     } else {
-        let bytes = fs::read(store_path).map_err(|e| e.to_string())?;
-        PackReader::from_flat_with(&bytes, codecs, StageRegistry::default(), limits)
+        let src: Arc<dyn PackByteSource> = Arc::new(FileByteSource::open(store_path)?);
+        PackReader::from_flat_source_with(src, codecs, StageRegistry::default(), limits)
             .map_err(|e| e.to_string())
     }
 }
@@ -303,18 +337,38 @@ fn cmd_bench(corpus_dir: &Path) -> Result<(), String> {
 
     let mut raw_total = 0usize;
     let mut shas = Vec::with_capacity(names.len());
+    let mut expected_unique: HashSet<[u8; 32]> = HashSet::with_capacity(names.len());
     for name in &names {
         let bytes = fs::read(corpus_dir.join(name)).map_err(|e| e.to_string())?;
         raw_total += bytes.len();
-        shas.push(sha256_bytes(&bytes));
+        let sha = sha256_bytes(&bytes);
+        expected_unique.insert(sha);
+        shas.push(sha);
     }
 
     let mut reader = open_reader(&store_path)?;
     let t_unpack = Instant::now();
-    let unpacked = reader.unpack_all(None).map_err(|e| e.to_string())?;
+    let mut verified_shas: HashSet<[u8; 32]> = HashSet::with_capacity(expected_unique.len());
+    reader
+        .for_each_object(None, |sha, bytes| {
+            let actual = sha256_bytes(&bytes);
+            if actual != sha {
+                return Err(PackError::ObjectDigestMismatch {
+                    expected: sha,
+                    actual,
+                });
+            }
+            verified_shas.insert(sha);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
     let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
-    if unpacked.len() != reader.list_objects().len() {
-        return Err("unpack object count mismatch".into());
+    if verified_shas != expected_unique {
+        return Err(format!(
+            "SHA-256 verification mismatch: verified {} of {} unique corpus objects",
+            verified_shas.len(),
+            expected_unique.len()
+        ));
     }
 
     // Measure cold read latency (fresh cache per read) and warm read latency
@@ -323,27 +377,38 @@ fn cmd_bench(corpus_dir: &Path) -> Result<(), String> {
     for sha in shas.iter().take(sample_n) {
         reader.reset_decode_cache();
         let t = Instant::now();
-        let _ = reader.get(sha, None).map_err(|e| e.to_string())?;
+        let bytes = reader.get(sha, None).map_err(|e| e.to_string())?;
+        if sha256_bytes(&bytes) != *sha {
+            return Err("cold read SHA-256 mismatch".into());
+        }
         cold_ms_sum += t.elapsed().as_secs_f64() * 1000.0;
     }
     let cold_avg_ms = cold_ms_sum / sample_n.max(1) as f64;
 
     let t_warm = Instant::now();
-    let _ = reader
+    let warm_items = reader
         .get_many(&shas[..sample_n], None)
         .map_err(|e| e.to_string())?;
+    for (sha, bytes) in &warm_items {
+        if sha256_bytes(bytes) != *sha {
+            return Err("warm read SHA-256 mismatch".into());
+        }
+    }
     let warm_avg_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / sample_n.max(1) as f64;
 
     let _ = fs::remove_file(&store_path);
     println!(
-        "ltxp bench: objects={} raw={} B store={} B ratio={:.2}x unpack={:.2}ms cold_read_avg={:.3}ms warm_read_avg={:.3}ms lossless=true",
+        "ltxp bench: objects={} unique={} raw={} B store={} B ratio={:.2}x unpack={:.2}ms cold_read_avg={:.3}ms warm_read_avg={:.3}ms verified_all_sha256={}/{} lossless=true",
         shas.len(),
+        expected_unique.len(),
         raw_total,
         store_sz,
         raw_total as f64 / store_sz.max(1) as f64,
         unpack_ms,
         cold_avg_ms,
         warm_avg_ms,
+        verified_shas.len(),
+        expected_unique.len(),
     );
     Ok(())
 }

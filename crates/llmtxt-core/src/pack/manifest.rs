@@ -4,8 +4,8 @@
 //! inside the flat-file `tables_blob`. Listing the manifest never decompresses any block.
 
 use crate::pack::error::{
-    CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed, encode_varint_u32,
-    encode_varint_u64,
+    AllocBudget, CursorReader, Limits, PackError, SharedStr, checked_vec_capacity,
+    encode_len_prefixed, encode_varint_u32, encode_varint_u64,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,16 +15,16 @@ use std::collections::{BTreeMap, HashMap};
 /// body while storing the body once. Listing never decompresses a block.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ManifestRow {
-    /// Owning task or namespace identifier (e.g. `"T868"`).
-    pub task: String,
-    /// Logical document slug within `task`.
-    pub slug: String,
+    /// Owning task or namespace identifier (e.g. `"T868"`), interned across rows.
+    pub task: SharedStr,
+    /// Logical document slug within `task`, interned across rows.
+    pub slug: SharedStr,
     /// Unique version identifier for this save (e.g. `"v1"`, ULID, UUID).
     pub version_uid: String,
     /// Parent version identifier (`None` for the initial save of a document).
     pub parent_version_uid: Option<String>,
-    /// MIME media type (e.g. `"text/markdown"`, `"application/json"`).
-    pub mime: String,
+    /// MIME media type (e.g. `"text/markdown"`, `"application/json"`), interned across rows.
+    pub mime: SharedStr,
     /// 32-byte SHA-256 of the body bytes referenced by this alias.
     pub sha256: [u8; 32],
     /// Exact byte length of the referenced body.
@@ -67,8 +67,8 @@ pub struct RefEdgeRow {
     pub from_id: String,
     /// Target document/object identifier.
     pub to_id: String,
-    /// Edge relationship kind (e.g. `"pull-in"`, `"sha256"`, `"link"`, `"supersedes"`).
-    pub kind: String,
+    /// Edge relationship kind (e.g. `"pull-in"`, `"sha256"`, `"link"`, `"supersedes"`), interned.
+    pub kind: SharedStr,
 }
 
 /// One group bit-plane row of the optional, rebuildable literal-search index (`search_index` table).
@@ -146,27 +146,31 @@ pub(crate) fn encode_manifest_section(
     }
 }
 
-/// Decode `manifest` rows safely with strict bounds checks.
+/// Decode `manifest` rows safely with interned strings and strict cumulative allocation bounds.
 pub(crate) fn decode_manifest_section(
     r: &mut CursorReader<'_>,
     object_shas: &[[u8; 32]],
     limits: &Limits,
+    budget: &mut AllocBudget,
 ) -> Result<Vec<ManifestRow>, PackError> {
-    let read_dict =
-        |r: &mut CursorReader<'_>, label: &'static str| -> Result<Vec<String>, PackError> {
-            let n = r.read_varint_u32()? as usize;
-            let mut dict = checked_vec_capacity(n, limits.max_objects, r.remaining(), 1, label)?;
-            for _ in 0..n {
-                dict.push(r.read_len_prefixed_str(1024, label)?);
-            }
-            Ok(dict)
-        };
-    let tasks = read_dict(r, "manifest tasks")?;
-    let slugs = read_dict(r, "manifest slugs")?;
-    let mimes = read_dict(r, "manifest mimes")?;
+    let read_dict = |r: &mut CursorReader<'_>,
+                     budget: &mut AllocBudget,
+                     label: &'static str|
+     -> Result<Vec<SharedStr>, PackError> {
+        let n = r.read_varint_u32()? as usize;
+        let mut dict = checked_vec_capacity(n, limits.max_objects, r.remaining(), 1, label)?;
+        for _ in 0..n {
+            dict.push(r.read_len_prefixed_shared_str(1024, label, budget)?);
+        }
+        Ok(dict)
+    };
+    let tasks = read_dict(r, budget, "manifest tasks")?;
+    let slugs = read_dict(r, budget, "manifest slugs")?;
+    let mimes = read_dict(r, budget, "manifest mimes")?;
 
     let n = r.read_varint_u32()? as usize;
     let max_aliases = limits.max_objects.saturating_mul(4);
+    budget.charge_vec::<ManifestRow>(n, "manifest rows")?;
     let mut rows = checked_vec_capacity(n, max_aliases, r.remaining(), 6, "manifest rows")?;
     for _ in 0..n {
         let ti = r.read_varint_u32()? as usize;
@@ -180,10 +184,15 @@ pub(crate) fn decode_manifest_section(
             .ok_or(PackError::OutOfRangeOrdinal("manifest slug index"))?
             .clone();
         let version_uid = r.read_len_prefixed_str(512, "manifest version_uid")?;
+        budget.charge(version_uid.len(), "manifest version_uid")?;
         let has_parent = r.read_u8()?;
         let parent_version_uid = match has_parent {
             0 => None,
-            1 => Some(r.read_len_prefixed_str(512, "manifest parent_version_uid")?),
+            1 => {
+                let p = r.read_len_prefixed_str(512, "manifest parent_version_uid")?;
+                budget.charge(p.len(), "manifest parent_version_uid")?;
+                Some(p)
+            }
             _ => {
                 return Err(PackError::CorruptData(
                     "invalid manifest parent flag".into(),
@@ -250,22 +259,26 @@ pub(crate) fn encode_ref_graph_section(edges: &[RefEdgeRow], out: &mut Vec<u8>) 
     }
 }
 
-/// Decode `ref_graph` rows safely with bounds checks.
+/// Decode `ref_graph` rows safely with interned kinds and cumulative allocation bounds.
 pub(crate) fn decode_ref_graph_section(
     r: &mut CursorReader<'_>,
     limits: &Limits,
+    budget: &mut AllocBudget,
 ) -> Result<Vec<RefEdgeRow>, PackError> {
     let nk = r.read_varint_u32()? as usize;
     let mut kinds = checked_vec_capacity(nk, 4096, r.remaining(), 1, "ref_graph kinds")?;
     for _ in 0..nk {
-        kinds.push(r.read_len_prefixed_str(256, "ref_graph kind")?);
+        kinds.push(r.read_len_prefixed_shared_str(256, "ref_graph kind", budget)?);
     }
     let ne = r.read_varint_u32()? as usize;
     let max_edges = limits.max_chunks;
+    budget.charge_vec::<RefEdgeRow>(ne, "ref_graph edges")?;
     let mut edges = checked_vec_capacity(ne, max_edges, r.remaining(), 3, "ref_graph edges")?;
     for _ in 0..ne {
         let from_id = r.read_len_prefixed_str(512, "ref_graph from_id")?;
+        budget.charge(from_id.len(), "ref_graph from_id")?;
         let to_id = r.read_len_prefixed_str(512, "ref_graph to_id")?;
+        budget.charge(to_id.len(), "ref_graph to_id")?;
         let ki = r.read_varint_u32()? as usize;
         let kind = kinds
             .get(ki)
@@ -297,31 +310,35 @@ pub(crate) fn encode_search_index_section(rows: &[SearchIndexRow], out: &mut Vec
     }
 }
 
-/// Decode `search_index` rows safely with strict bounds checks.
+/// Decode `search_index` rows safely with strict cumulative allocation bounds.
 pub(crate) fn decode_search_index_section(
     r: &mut CursorReader<'_>,
     limits: &Limits,
+    budget: &mut AllocBudget,
 ) -> Result<Vec<SearchIndexRow>, PackError> {
     let n = r.read_varint_u32()? as usize;
     let max_rows = limits.max_blocks.saturating_mul(2);
+    budget.charge_vec::<SearchIndexRow>(n, "search_index rows")?;
     let mut rows = checked_vec_capacity(n, max_rows, r.remaining(), 8, "search_index rows")?;
     for _ in 0..n {
         let scope = r.read_len_prefixed_str(64, "search_index scope")?;
+        budget.charge(scope.len(), "search_index scope")?;
         let group_id = r.read_varint_u32()?;
         let tok_buckets = r.read_varint_u32()?;
         let bg_buckets = r.read_varint_u32()?;
         let q_buckets = r.read_varint_u32()?;
         let q = r.read_u8()?;
         let win = r.read_u8()?;
-        let tok_plane = r
-            .read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?
-            .to_vec();
-        let bg_plane = r
-            .read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?
-            .to_vec();
-        let q_plane = r
-            .read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?
-            .to_vec();
+        let tok_slice =
+            r.read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?;
+        budget.charge(tok_slice.len(), "search_index tok_plane")?;
+        let tok_plane = tok_slice.to_vec();
+        let bg_slice = r.read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?;
+        budget.charge(bg_slice.len(), "search_index bg_plane")?;
+        let bg_plane = bg_slice.to_vec();
+        let q_slice = r.read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?;
+        budget.charge(q_slice.len(), "search_index q_plane")?;
+        let q_plane = q_slice.to_vec();
         rows.push(SearchIndexRow {
             scope,
             group_id,

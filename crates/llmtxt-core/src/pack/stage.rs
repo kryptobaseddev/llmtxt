@@ -80,10 +80,11 @@ impl StageRegistry {
     }
 
     /// Validate that every stage id in `stages` is known to this reader.
-    pub fn validate(&self, stages: &[String]) -> Result<(), PackError> {
+    pub fn validate<S: AsRef<str>>(&self, stages: &[S]) -> Result<(), PackError> {
         for s in stages {
-            if !self.known.contains(s) {
-                return Err(PackError::UnknownStage(s.clone()));
+            let s_ref = s.as_ref();
+            if !self.known.contains(s_ref) {
+                return Err(PackError::UnknownStage(s_ref.to_string()));
             }
         }
         Ok(())

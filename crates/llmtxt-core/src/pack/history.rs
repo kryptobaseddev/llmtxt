@@ -266,7 +266,7 @@ fn repack_into_builder(
         builder.add_manifest_row(m.clone());
     }
     for edge in &existing.ref_graph {
-        builder.add_ref_edge(edge.from_id.clone(), edge.to_id.clone(), edge.kind.clone());
+        builder.add_ref_edge(edge.from_id.clone(), edge.to_id.clone(), edge.kind.as_str());
     }
     for (k, v) in &existing.meta {
         if !matches!(
@@ -288,11 +288,11 @@ fn repack_into_builder(
         let sha = builder.add_object(item.bytes.clone());
         for alias in &item.aliases {
             builder.add_manifest_row(ManifestRow {
-                task: alias.task.clone(),
-                slug: alias.slug.clone(),
+                task: alias.task.as_str().into(),
+                slug: alias.slug.as_str().into(),
                 version_uid: alias.version_uid.clone(),
                 parent_version_uid: alias.parent_version_uid.clone(),
-                mime: alias.mime.clone(),
+                mime: alias.mime.as_str().into(),
                 sha256: sha,
                 byte_size,
                 cold: alias.cold,
