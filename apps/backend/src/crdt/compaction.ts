@@ -14,10 +14,10 @@
  *  - CRDT_COMPACT_IDLE_MS   (default 30000) — used by the periodic job
  */
 
-import { and, eq, lt } from 'drizzle-orm';
+import { and, eq, isNotNull, lt, or } from 'drizzle-orm';
 import { db, dbDriver, schema } from '../db/index.js';
 import { loadSectionState } from './persistence.js';
-import { checkStored, replayable, replayUpdates, reportPending, sectionLock, verifiedPrune, type UpdateRow } from './replay.js';
+import { checkStored, pastDeadline, replayable, replayUpdates, reportPending, sectionLock, verifiedPrune, type UpdateRow } from './replay.js';
 
 export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOLD ?? '100', 10);
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
@@ -33,7 +33,10 @@ export async function compactSection(
   if (!current) return 0;
 
   const rows: UpdateRow[] = await db.select().from(updates).where(and(log, replayable(),
-    beforeSeq === undefined ? undefined : lt(updates.seq, dbDriver === 'postgres' ? beforeSeq : Number(beforeSeq)),
+    beforeSeq === undefined ? undefined : or(
+      lt(updates.seq, dbDriver === 'postgres' ? beforeSeq : Number(beforeSeq)),
+      and(isNotNull(updates.pendingHash), pastDeadline()),
+    ),
   )).orderBy(updates.seq);
   const { state, applied, pending } = await replayUpdates(documentId, sectionId, current.crdtState, rows);
   if (pending.length) reportPending(documentId, sectionId, pending.length);

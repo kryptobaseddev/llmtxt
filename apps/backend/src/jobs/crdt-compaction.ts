@@ -18,6 +18,7 @@
 
 import { db, dbDriver } from '../db/index.js';
 import { compactSection } from '../crdt/compaction.js';
+import { RETENTION_MS } from '../crdt/replay.js';
 import { sql } from 'drizzle-orm';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -25,7 +26,7 @@ import { sql } from 'drizzle-orm';
 const COMPACTION_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const MAX_UPDATES_PER_SECTION = 100;
 const KEEP_WINDOW = 50; // keep the N most recent update rows
-const MAX_AGE_DAYS = 7;
+
 
 // ── Job ───────────────────────────────────────────────────────────────────────
 
@@ -41,7 +42,7 @@ async function runCompaction(): Promise<void> {
   try {
     // Find (document_id, section_id) pairs needing compaction.
     // Criteria: count > MAX_UPDATES_PER_SECTION OR min(created_at) < 7 days ago
-    const cutoffDate = new Date(Date.now() - MAX_AGE_DAYS * 24 * 60 * 60 * 1000);
+    const cutoffDate = new Date(Date.now() - RETENTION_MS);
 
     const candidateQuery = await db.execute(sql`
       SELECT
@@ -51,6 +52,7 @@ async function runCompaction(): Promise<void> {
         MIN(seq) AS min_seq,
         MAX(seq) AS max_seq
       FROM section_crdt_updates
+      WHERE pending_hash IS DISTINCT FROM 'quarantined'
       GROUP BY document_id, section_id
       HAVING COUNT(*) > ${MAX_UPDATES_PER_SECTION}
          OR MIN(created_at) < ${cutoffDate.toISOString()}
@@ -78,7 +80,7 @@ async function runCompaction(): Promise<void> {
 
       // Delete updates older than (max_seq - KEEP_WINDOW)
       const keepFromSeq = BigInt(maxSeq) - BigInt(KEEP_WINDOW);
-      if (keepFromSeq <= 0n) continue;
+      // Even small sections can have expired rows waiting for another replay.
 
       try {
         const rowsDeleted = await compactSection(documentId, sectionId, keepFromSeq);

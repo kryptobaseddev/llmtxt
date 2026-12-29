@@ -161,7 +161,9 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
       },
     },
   } as unknown as FastifyInstance);
-  await connect(socket, { params: { slug: 'doc', sid: 'ws' }, headers: {}, query: {} });
+  const opening = connect(socket, { params: { slug: 'doc', sid: 'ws' }, headers: {}, query: {} });
+  assert.equal(typeof handlers.message, 'function', 'install the listener synchronously');
+  await opening;
   try {
     assert.ok(hasSectionSessions('doc', 'ws'));
     assert.equal(frames.at(-1)?.[0], 1);
@@ -184,6 +186,19 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
     assert.deepEqual(await read('ws'), { text, clock: 0, pending: 1 });
     assert.equal(socket.close.mock.callCount(), 0);
     assert.equal(crdt_get_text(crdt_apply_update(base, frames.at(-1)!.subarray(1))), text);
+
+    let local = crdt_apply_update(base, frames.at(-1)!.subarray(1));
+    const burst = [];
+    const start = frames.length;
+    for (let i = 0; i < MAX_PENDING_ROWS + 4; i++) {
+      const update = crdt_make_incremental_update(local, String(i));
+      local = crdt_apply_update(local, update);
+      burst.push(handlers.message(Buffer.concat([Buffer.from([3]), update])));
+    }
+    await Promise.all(burst);
+    assert.equal((await read('ws')).text, crdt_get_text(local));
+    assert.equal(frames.slice(start).some(frame => frame[0] === 123), false);
+    assert.equal(socket.close.mock.callCount(), 0);
   } finally {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     await handlers.close();
@@ -328,4 +343,23 @@ it('blocks legacy compaction and six-hour cleanup after a pending acknowledgemen
   const { newState } = await persistCrdtUpdate('doc', sid, a, 'owner');
   assert.equal(crdt_get_text(newState), 'original edit-A later');
   assert.equal(await compactSection('doc', sid), 2);
+});
+
+it('expires a full active queue without losing rows and heals them on periodic replay', async () => {
+  const sid = 'old';
+  const missing = crdt_apply_update(base, a);
+  const old = Array.from({ length: MAX_PENDING_ROWS }, (_, i) => crdt_make_incremental_update(missing, 'old' + i));
+  await seed(sid, old);
+  await db.update(updates).set({ createdAt: pg ? new Date(0) : 0 }).where(eq(updates.sectionId, sid));
+  const fresh = crdt_make_incremental_update(missing, 'fresh');
+  await assert.rejects(persistCrdtUpdate('doc', sid, fresh, 'owner'),
+    (err: unknown) => err instanceof PendingCrdtUpdate && err.stored);
+  assert.deepEqual(await retained(sid), [fresh]);
+  const archived = await db.select().from(updates).where(eq(updates.pendingHash, 'expired')).orderBy(updates.seq);
+  assert.deepEqual(archived.map((r: { updateBlob: Buffer }) => Buffer.from(r.updateBlob)), old);
+  await persistCrdtUpdate('doc', sid, a, 'owner');
+  assert.equal(await compactSection('doc', sid, -1n), old.length);
+  const { text } = await read(sid);
+  for (let i = 0; i < old.length; i++) assert.ok(text.includes('old' + i));
+  assert.ok(text.includes('fresh'));
 });

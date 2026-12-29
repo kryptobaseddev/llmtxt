@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
-import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
-import { db, schema } from '../db/index.js';
+import { and, eq, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { db, dbDriver, schema } from '../db/index.js';
 import { logger } from '../lib/logger.js';
 import { crdtPendingTotal, crdtQuarantinedTotal } from '../middleware/metrics.js';
 import { crdt_apply_update, crdt_merge_updates } from './primitives.js';
@@ -39,6 +39,13 @@ export interface UpdateRow {
 }
 
 const QUARANTINED = 'quarantined';
+const ARCHIVED = 'expired';
+export const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function pastDeadline() {
+  const cutoff = Date.now() - RETENTION_MS;
+  return lt(schema.sectionCrdtUpdates.createdAt, dbDriver === 'postgres' ? new Date(cutoff) : cutoff);
+}
 
 export function replayable() {
   const { pendingHash } = schema.sectionCrdtUpdates;
@@ -50,7 +57,7 @@ export class InvalidCrdtUpdate extends Error {}
 export function pendingRows(documentId: string, sectionId: string, tx = db, idsOnly = false) {
   const u = schema.sectionCrdtUpdates;
   return tx.select(idsOnly ? { id: u.id } : { id: u.id, updateBlob: u.updateBlob, pendingHash: u.pendingHash })
-    .from(u).where(and(eq(u.documentId, documentId), eq(u.sectionId, sectionId), ne(u.pendingHash, QUARANTINED)))
+    .from(u).where(and(eq(u.documentId, documentId), eq(u.sectionId, sectionId), ne(u.pendingHash, QUARANTINED), ne(u.pendingHash, ARCHIVED)))
     .orderBy(u.seq, u.id);
 }
 
@@ -113,6 +120,20 @@ export async function replayUpdates(
     if (marked.length) {
       crdtQuarantinedTotal.inc(marked.length);
       logger.error({ documentId, sectionId, count: marked.length, firstId: marked[0].id }, 'Quarantined CRDT update rows');
+    }
+  }
+  // Only the hot retry window expires. Cold rows keep their original IDs and
+  // bytes, and are replayed at compaction even inside the recent-row window.
+  const unresolved = remaining.filter(row => row !== incoming);
+  if (unresolved.length) {
+    const u = schema.sectionCrdtUpdates;
+    const archived = await db.update(u).set({ pendingHash: ARCHIVED }).where(and(
+      eq(u.documentId, documentId), eq(u.sectionId, sectionId), pastDeadline(),
+      ne(u.pendingHash, QUARANTINED), ne(u.pendingHash, ARCHIVED), inArray(u.id, unresolved.map(r => r.id)),
+    )).returning({ id: u.id });
+    if (archived.length) {
+      logger.warn({ documentId, sectionId, count: archived.length, firstId: archived[0].id },
+        'CRDT active retry window expired, retaining updates for compaction');
     }
   }
   return { state, applied, pending: remaining };

@@ -38,7 +38,7 @@ export async function persistCrdtUpdate(
   const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
   const log = and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId));
 
-  for (;;) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const base = (await loadSectionState(documentId, sectionId))?.crdtState;
     const retained: UpdateRow[] = await pendingRows(documentId, sectionId);
     const incoming: UpdateRow = { id: crypto.randomUUID(), updateBlob, pendingHash: null };
@@ -120,6 +120,7 @@ export async function persistCrdtUpdate(
     }
     return { seq, newState };
   }
+  throw new Error('CRDT write contention, retry the original update');
 }
 
 // ── Load current state ────────────────────────────────────────────────────────

@@ -124,6 +124,42 @@ interface SessionEntry {
 }
 
 const activeSessions = new Map<string, Set<SessionEntry>>();
+const sectionTails = new Map<string, Promise<void>>();
+
+// Register before the first authentication await. Buffering is bounded even
+// for an unauthenticated socket, and work starts only after authorization.
+function queueFrames(socket: { on(event: "message", fn: (raw: Buffer) => void): unknown; close(code: number, reason: string): void }, key: string) {
+	const early: Buffer[] = [];
+	let receive: ((raw: Buffer) => Promise<void>) | undefined;
+	let queued = 0;
+	let bytes = 0;
+	function dispatch(raw: Buffer) {
+		if (++queued > 256 || (bytes += raw.length) > 8 * 1024 * 1024) {
+			socket.close(1013, "Retry after resync");
+			return;
+		}
+		if (!receive) {
+			early.push(raw);
+			return;
+		}
+		const handle = receive;
+		const tail = (sectionTails.get(key) ?? Promise.resolve()).then(() => handle(raw))
+			.catch(() => socket.close(4500, "CRDT frame failed"))
+			.finally(() => {
+				queued--;
+				bytes -= raw.length;
+				if (sectionTails.get(key) === tail) sectionTails.delete(key);
+			});
+		sectionTails.set(key, tail);
+		return tail;
+	}
+	socket.on("message", dispatch);
+	return (handler: (raw: Buffer) => Promise<void>) => {
+		receive = handler;
+		queued = bytes = 0;
+		for (const raw of early.splice(0)) dispatch(raw);
+	};
+}
 
 // ── Drain hook: close all CRDT WS sessions on shutdown (T092) ────────────────
 shutdownCoordinator.registerDrainHook('ws-crdt-sessions', async () => {
@@ -305,6 +341,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 		{ websocket: true },
 		async (socket, request) => {
 			const { slug, sid } = request.params;
+			const receiveFrames = queueFrames(socket, sessionKey(slug, sid));
 
 			// ── Auth: resolve user before processing any messages ─────────────────
 			const user = await resolveWsUser({
@@ -424,11 +461,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 			socket.send(framed(SYNC_STEP_1, serverVv));
 
 			// ── Message handler ────────────────────────────────────────────────────
-			(
-				socket as unknown as {
-					on(event: string, handler: (raw: Buffer | string) => void): void;
-				}
-			).on("message", async (raw: Buffer | string) => {
+			receiveFrames(async (raw: Buffer | string) => {
 				const buf: Buffer = Buffer.isBuffer(raw)
 					? raw
 					: Buffer.from(raw as string, "binary");
