@@ -921,15 +921,19 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
 
     // 1. Standalone compact round-trip (pack_object_shas = None)
     let standalone_bytes = web.encode_compact(None).expect("encode standalone compact");
-    let decoded_standalone = IndexWeb::decode_compact(&standalone_bytes, None, &Limits::default())
-        .expect("decode standalone compact");
+    let decoded_standalone = IndexWeb::decode_compact(
+        &standalone_bytes,
+        &web.pack_digest,
+        None,
+        &Limits::default(),
+    )
+    .expect("decode standalone compact");
     assert_eq!(
         decoded_standalone, web,
         "standalone compact decode must preserve every single column of all 9 tables"
     );
 
-    // 2. Real in-pack storage: embed compact IndexWeb inside pack meta["index_web/1"], write flat pack,
-    //    open with PackReader::from_flat_owned, extract meta, decode with pack's object SHAs!
+    // 2. Real in-pack storage via library path: attach_index_web -> flat pack -> PackReader::load_index_web!
     let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
     let embedded_bytes = web
         .encode_compact(Some(&pack_shas))
@@ -938,19 +942,29 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
 
     let mut tables_with_idx = tables.clone();
     tables_with_idx
-        .meta
-        .push((INDEX_WEB_META_KEY.to_string(), embedded_bytes));
+        .attach_index_web(&web)
+        .expect("attach digest-bound index_web/1");
+    assert_eq!(
+        tables_with_idx.pack_digest(),
+        web.pack_digest,
+        "pack_digest must remain invariant when index_web/1 is embedded"
+    );
+    assert_eq!(
+        tables_with_idx
+            .load_index_web(&Limits::default())
+            .expect("load_index_web from PackTables"),
+        Some(web.clone())
+    );
     let flat_with_idx = tables_with_idx
         .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
         .expect("write flat pack with embedded index_web/1");
 
     let mut reader = PackReader::from_flat_owned(flat_with_idx).expect("open flat pack");
-    let stored_blob = reader
-        .meta_get(INDEX_WEB_META_KEY)
+    assert_eq!(reader.pack_digest(), web.pack_digest);
+    let decoded = reader
+        .load_index_web()
+        .expect("load embedded index_web/1")
         .expect("index_web/1 present in pack meta");
-    let reader_shas = reader.list_objects();
-    let decoded = IndexWeb::decode_compact(stored_blob, Some(&reader_shas), &Limits::default())
-        .expect("decode embedded index_web/1");
     assert_eq!(
         decoded, web,
         "in-pack decoded IndexWeb must equal original across every column"
@@ -1253,7 +1267,9 @@ fn atlas_read_address_resolves_document_section_heading_and_block_with_sha256() 
 /// - Looking up every document after build + repack must return the exact right bytes.
 #[test]
 fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document() {
-    let mut b = PackBuilder::new(PackOptions::live());
+    let mut b_opts = PackOptions::live();
+    b_opts.embed_index_web = Some(IndexProfile::Default);
+    let mut b = PackBuilder::new(b_opts);
     let mut expected_bodies: Vec<(String, String, Vec<u8>)> = Vec::new();
     for i in 0..10usize {
         let slug = format!("doc-{i}");
@@ -1268,24 +1284,13 @@ fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document(
         );
         expected_bodies.push((format!("T1/{slug}"), "v1".to_string(), body));
     }
-    let (tables, _) = b.build_tables().expect("build initial tables");
-    let web = IndexWeb::rebuild_strict(
-        &tables,
-        &[],
-        None,
-        &Limits::default(),
-        IndexProfile::Default,
-    )
-    .expect("build initial IndexWeb");
-
-    let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
-    let embedded = web
-        .encode_compact(Some(&pack_shas))
-        .expect("encode compact");
-    let mut tables_with_idx = tables.clone();
-    tables_with_idx
-        .meta
-        .push((INDEX_WEB_META_KEY.to_string(), embedded));
+    let (tables_with_idx, _) = b.build_tables().expect("build initial tables with index");
+    let (flat_with_idx, _) = b.build_flat().expect("build initial flat pack with index");
+    let initial_reader = PackReader::from_flat(&flat_with_idx).expect("open initial flat");
+    let web = initial_reader
+        .load_index_web()
+        .expect("load initial embedded index")
+        .expect("builder with embed_index_web must embed index_web/1");
 
     // Stamped digest must match the pack that actually holds the index.
     assert_eq!(
@@ -1293,10 +1298,7 @@ fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document(
         web.pack_digest,
         "stamped pack_digest must match the pack that holds index_web/1"
     );
-
-    let flat_with_idx = tables_with_idx
-        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
-        .expect("serialize flat pack with index");
+    assert_eq!(initial_reader.pack_digest(), web.pack_digest);
 
     // Repack with a new version of T1/doc-0 plus a new document T1/doc-10 so object ordinals shift.
     let doc0_v2 = b"# Document 0\nUpdated v2 content for T1/doc-0 after repack.\n".to_vec();
@@ -1329,7 +1331,8 @@ fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document(
         },
     ];
 
-    let (repacked_flat, _) = repack_flat(
+    // 1. Repack with default options (embed_index_web = None) MUST drop the stale index_web/1!
+    let (repacked_dropped, _) = repack_flat(
         &flat_with_idx,
         &loose,
         PackOptions::live(),
@@ -1337,33 +1340,117 @@ fn repack_flat_does_not_corrupt_in_pack_index_and_lookup_matches_every_document(
         None,
         &Limits::default(),
     )
-    .expect("repack_flat");
+    .expect("repack_flat drop");
+    let mut dropped_reader =
+        PackReader::from_flat_owned(repacked_dropped.clone()).expect("open dropped repack");
+    assert!(
+        dropped_reader.meta_get(INDEX_WEB_META_KEY).is_none(),
+        "repack_flat with embed_index_web=None must drop stale index_web/1"
+    );
+    assert_eq!(
+        dropped_reader.load_index_web().expect("load_index_web"),
+        None
+    );
+
+    // Passing the old pack's IndexWeb to lookup/read_address/search_atlas on the new pack MUST error!
+    let stale_lk = lookup(
+        &web,
+        &mut dropped_reader,
+        "T1/doc-7",
+        8192,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(stale_lk.stop_reason, StopReason::Error);
+    assert!(stale_lk.error.is_some());
+    assert!(stale_lk.body.is_empty());
+
+    let stale_ra = read_address(
+        &web,
+        &mut dropped_reader,
+        "T1/doc-7",
+        8192,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(stale_ra.stop_reason, StopReason::Error);
+    assert!(stale_ra.error.is_some());
+
+    let stale_sr = search_atlas(
+        &web,
+        &mut dropped_reader,
+        b"Document 7",
+        &SearchOptions::default(),
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(stale_sr.stop_reason, StopReason::Error);
+    assert!(stale_sr.error.is_some());
+
+    // Manually transplanting the old index_web/1 into the repacked pack MUST be refused by every reader!
+    let mut tampered_tables = PackTables::from_flat_bytes(
+        &repacked_dropped,
+        &CodecRegistry::default(),
+        &Limits::default(),
+    )
+    .expect("open repacked tables");
+    assert!(matches!(
+        tampered_tables.attach_index_web(&web),
+        Err(PackError::IndexDigestMismatch { .. })
+    ));
+    let old_blob = initial_reader
+        .meta_get(INDEX_WEB_META_KEY)
+        .expect("old blob")
+        .to_vec();
+    tampered_tables
+        .meta
+        .push((INDEX_WEB_META_KEY.to_string(), old_blob.clone()));
+    assert!(matches!(
+        tampered_tables.load_index_web(&Limits::default()),
+        Err(PackError::IndexDigestMismatch { .. })
+    ));
+    let tampered_flat = tampered_tables
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .expect("serialize tampered flat");
+    let tampered_reader = PackReader::from_flat_owned(tampered_flat).expect("open tampered flat");
+    assert!(matches!(
+        tampered_reader.load_index_web(),
+        Err(PackError::IndexDigestMismatch { .. })
+    ));
+    assert!(matches!(
+        IndexWeb::decode_compact(
+            &old_blob,
+            &tampered_reader.pack_digest(),
+            Some(&tampered_reader.list_objects()),
+            &Limits::default()
+        ),
+        Err(PackError::IndexDigestMismatch { .. })
+    ));
+
+    // 2. Repack with embed_index_web = Some(Default) MUST rebuild a freshly bound index_web/1!
+    let mut repack_opts = PackOptions::live();
+    repack_opts.embed_index_web = Some(IndexProfile::Default);
+    let (repacked_flat, _) = repack_flat(
+        &flat_with_idx,
+        &loose,
+        repack_opts,
+        CodecRegistry::default(),
+        None,
+        &Limits::default(),
+    )
+    .expect("repack_flat rebuild");
 
     let mut repacked_reader =
-        PackReader::from_flat_owned(repacked_flat.clone()).expect("open repacked flat");
-    let repacked_web = if let Some(blob) = repacked_reader.meta_get(INDEX_WEB_META_KEY) {
-        IndexWeb::decode_compact(
-            blob,
-            Some(&repacked_reader.list_objects()),
-            &Limits::default(),
-        )
-        .expect("if repack retains index_web/1, it must be freshly rebuilt and valid")
-    } else {
-        let repacked_tables = PackTables::from_flat_bytes(
-            &repacked_flat,
-            &CodecRegistry::default(),
-            &Limits::default(),
-        )
-        .expect("reopen repacked tables");
-        IndexWeb::rebuild_strict(
-            &repacked_tables,
-            &[],
-            None,
-            &Limits::default(),
-            IndexProfile::Default,
-        )
-        .expect("rebuild after repack dropped stale index")
-    };
+        PackReader::from_flat_owned(repacked_flat).expect("open repacked flat");
+    let repacked_web = repacked_reader
+        .load_index_web()
+        .expect("load freshly rebuilt embedded index_web/1")
+        .expect("repack with embed_index_web=Some must embed fresh index_web/1");
+    assert_eq!(repacked_web.pack_digest, repacked_reader.pack_digest());
+    assert_ne!(repacked_web.pack_digest, web.pack_digest);
 
     for (doc_id, expected_ver, expected_body) in &expected_bodies {
         let lk = lookup(
@@ -1556,14 +1643,14 @@ fn index_web_decode_compact_rejects_hostile_ref_amplification_bomb() {
         max_total_alloc: 4 * 1024 * 1024,
         ..Limits::default()
     };
-    let res_tight = IndexWeb::decode_compact(&blob, None, &tight_limits);
+    let res_tight = IndexWeb::decode_compact(&blob, &digest, None, &tight_limits);
     assert!(
         matches!(res_tight, Err(PackError::AllocationLimitExceeded(_))),
         "hostile ref bomb must be rejected under tight max_total_alloc, got {:?}",
         res_tight.err()
     );
 
-    let res_default = IndexWeb::decode_compact(&blob, None, &Limits::default());
+    let res_default = IndexWeb::decode_compact(&blob, &digest, None, &Limits::default());
     assert!(
         matches!(res_default, Err(PackError::AllocationLimitExceeded(_))),
         "hostile 655 MB ref bomb must be rejected under Limits::default(), got {:?}",

@@ -30,9 +30,13 @@ use std::io::{Cursor, Read};
 pub const INDEX_WEB_META_KEY: &str = "index_web/1";
 const COMPACT_INDEX_MAGIC: &[u8; 8] = b"LTXIDX1\0";
 
-/// Compute the canonical 32-byte digest of a [`PackTables`] snapshot.
+/// Compute the canonical 32-byte digest of a [`PackTables`] snapshot over everything the
+/// [`IndexWeb`] indexes.
 ///
-/// Covers every block's `(id, method, raw_len, sha256)` plus the deterministic `tables_blob`.
+/// Covers every block's `(id, method, raw_len, sha256)` plus the deterministic `tables_blob`
+/// excluding the optional self-embedded `meta["index_web/1"]` entry, so embedding an index
+/// inside a pack preserves the exact digest it is bound to while any change to blocks, chunks,
+/// objects, manifest, refs, identifiers, search index, or host metadata invalidates the binding.
 pub fn pack_digest(tables: &PackTables) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"LTXP2-DIGEST");
@@ -44,9 +48,54 @@ pub fn pack_digest(tables: &PackTables) -> [u8; 32] {
         h.update(b.raw_len.to_le_bytes());
         h.update(b.sha256);
     }
-    let blob = tables.encode_tables_blob();
+    let blob = tables.encode_indexed_tables_blob();
     h.update((blob.len() as u64).to_le_bytes());
     h.update(&blob);
+    let out = h.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// Compute the exact same canonical 32-byte pack digest directly from flat-pack parsed slices
+/// (blocks metadata + `tables_raw` prefix/suffix around Section 6 `meta`), excluding
+/// `meta["index_web/1"]` without eagerly materializing all `ObjectRow`s.
+pub(crate) fn compute_pack_digest_from_parts<'a, I>(
+    blocks: I,
+    n_blocks: usize,
+    tables_prefix: &[u8],
+    meta: &[(String, Vec<u8>)],
+    tables_suffix: &[u8],
+) -> [u8; 32]
+where
+    I: IntoIterator<Item = (u32, &'a str, u32, &'a [u8; 32])>,
+{
+    let mut h = Sha256::new();
+    h.update(b"LTXP2-DIGEST");
+    h.update((n_blocks as u64).to_le_bytes());
+    for (id, method, raw_len, sha256) in blocks {
+        h.update(id.to_le_bytes());
+        h.update((method.len() as u32).to_le_bytes());
+        h.update(method.as_bytes());
+        h.update(raw_len.to_le_bytes());
+        h.update(sha256);
+    }
+    let mut meta_filtered: Vec<&(String, Vec<u8>)> = meta
+        .iter()
+        .filter(|(k, _)| k.as_str() != INDEX_WEB_META_KEY)
+        .collect();
+    meta_filtered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut meta_buf = Vec::new();
+    encode_varint_u32(meta_filtered.len() as u32, &mut meta_buf);
+    for (k, v) in meta_filtered {
+        encode_len_prefixed(k.as_bytes(), &mut meta_buf);
+        encode_len_prefixed(v, &mut meta_buf);
+    }
+    let total_blob_len = (tables_prefix.len() + meta_buf.len() + tables_suffix.len()) as u64;
+    h.update(total_blob_len.to_le_bytes());
+    h.update(tables_prefix);
+    h.update(&meta_buf);
+    h.update(tables_suffix);
     let out = h.finalize();
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
@@ -1073,18 +1122,22 @@ impl IndexWeb {
             IndexProfile::Default => 1,
             IndexProfile::Full => 2,
         });
-        out.push(u8::from(self.complete));
+        let flags = u8::from(self.complete) | (u8::from(pack_object_shas.is_some()) << 1);
+        out.push(flags);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&compressed);
         Ok(out)
     }
 
-    /// Decode a compact [`IndexWeb`] blob written by [`Self::encode_compact`], enforcing `limits`.
+    /// Decode a compact [`IndexWeb`] blob written by [`Self::encode_compact`], verifying that its
+    /// stamped `pack_digest` matches `expected_pack_digest` before decompressing or trusting any
+    /// row, and enforcing `limits`.
     ///
     /// Pass the same `pack_object_shas` slice used during encoding (e.g. `Some(&reader.list_objects())`
     /// for an in-pack index, or `None` for a standalone index).
     pub fn decode_compact(
         data: &[u8],
+        expected_pack_digest: &[u8; 32],
         pack_object_shas: Option<&[[u8; 32]]>,
         limits: &Limits,
     ) -> Result<Self, PackError> {
@@ -1096,6 +1149,12 @@ impl IndexWeb {
         }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&data[8..40]);
+        if digest != *expected_pack_digest {
+            return Err(PackError::IndexDigestMismatch {
+                expected: *expected_pack_digest,
+                actual: digest,
+            });
+        }
         let profile = match data[40] {
             0 => IndexProfile::Minimal,
             1 => IndexProfile::Default,
@@ -1106,15 +1165,21 @@ impl IndexWeb {
                 )));
             }
         };
-        let complete = match data[41] {
-            0 => false,
-            1 => true,
-            other => {
-                return Err(PackError::CorruptData(format!(
-                    "invalid compact index complete flag {other}"
-                )));
-            }
-        };
+        let flags = data[41];
+        if (flags & !0x03) != 0 {
+            return Err(PackError::CorruptData(format!(
+                "invalid compact index flags {flags}"
+            )));
+        }
+        let complete = (flags & 1) != 0;
+        let uses_pack_shas = (flags & 2) != 0;
+        if uses_pack_shas != pack_object_shas.is_some() {
+            return Err(PackError::CorruptData(if uses_pack_shas {
+                "in-pack compact index requires pack object table".into()
+            } else {
+                "standalone compact index must not be decoded with pack object table".into()
+            }));
+        }
         let raw_len = u32::from_le_bytes([data[42], data[43], data[44], data[45]]) as usize;
         if raw_len > limits.max_table_len {
             return Err(PackError::AllocationLimitExceeded("compact index raw_len"));

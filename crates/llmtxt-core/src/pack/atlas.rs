@@ -181,6 +181,28 @@ pub fn lookup(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> LookupResult {
+    if web.pack_digest != reader.pack_digest() {
+        return LookupResult {
+            stop_reason: StopReason::Error,
+            error: Some(format!(
+                "index pack_digest mismatch: index={} pack={}",
+                hex::encode(web.pack_digest),
+                hex::encode(reader.pack_digest())
+            )),
+            ambiguous_candidates: Vec::new(),
+            index_complete: web.complete,
+            doc_id: None,
+            version_uid: None,
+            sha256: None,
+            citation: None,
+            superseded: false,
+            cold: false,
+            body: Vec::new(),
+            truncated: false,
+            tokens_used: 0,
+            budget_tokens,
+        };
+    }
     let resolved: TargetMatch<'_, VersionIndexRow> = match resolve_document(web, id, allowed_ids) {
         TargetMatch::Unique(d) => match web
             .versions

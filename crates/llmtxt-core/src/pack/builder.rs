@@ -13,6 +13,7 @@ use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
 use crate::pack::error::{Limits, PackError, SharedStr, sha256_bytes};
 use crate::pack::history::plan_history_layout;
 use crate::pack::ids::{IdentDict, escape_high_bytes};
+use crate::pack::index_web::{INDEX_WEB_META_KEY, IndexBuildOptions, IndexProfile, IndexWeb};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
 use crate::pack::stage::{
@@ -60,6 +61,9 @@ pub struct PackOptions {
     pub external_groups: usize,
     /// Search index configuration covering external `Source` objects.
     pub external_search: SearchIndexConfig,
+    /// Optionally build and embed a pack-digest-bound compact [`IndexWeb`] under
+    /// `meta["index_web/1"]` at build time (default: `None`).
+    pub embed_index_web: Option<IndexProfile>,
     /// Safety limits enforced during pack-time verification.
     pub limits: Limits,
 }
@@ -86,6 +90,7 @@ impl PackOptions {
             pack_search: SearchIndexConfig::default(),
             external_groups: 32,
             external_search: SearchIndexConfig::compact(),
+            embed_index_web: None,
             limits: Limits::default(),
         }
     }
@@ -109,6 +114,7 @@ impl PackOptions {
             pack_search: SearchIndexConfig::default(),
             external_groups: 32,
             external_search: SearchIndexConfig::compact(),
+            embed_index_web: None,
             limits: Limits::default(),
         }
     }
@@ -784,7 +790,9 @@ impl PackBuilder {
             meta.push(("wrt_dict".to_string(), wrt.serialize()));
         }
         for (k, v) in &self.extra_meta {
-            meta.push((k.clone(), v.clone()));
+            if k.as_str() != INDEX_WEB_META_KEY {
+                meta.push((k.clone(), v.clone()));
+            }
         }
 
         let stats = PackStats {
@@ -799,7 +807,7 @@ impl PackBuilder {
             text_blocks_bytes,
         };
 
-        let tables = PackTables {
+        let mut tables = PackTables {
             blocks,
             chunks: chunk_locs,
             objects: objects_rows,
@@ -810,6 +818,19 @@ impl PackBuilder {
             references,
             meta,
         };
+        if let Some(profile) = self.options.embed_index_web {
+            let web = IndexWeb::rebuild_with_options(
+                &tables,
+                &[],
+                None,
+                effective_limits,
+                IndexBuildOptions {
+                    profile,
+                    strict: false,
+                },
+            )?;
+            tables.attach_index_web(&web)?;
+        }
         Ok((tables, stats))
     }
 

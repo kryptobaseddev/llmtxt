@@ -15,11 +15,11 @@
 
 use llmtxt_core::pack::{
     BlockIndexRow, CODEC_ZSTD_1, CodecRegistry, CompositionRow, DocumentIndexRow,
-    INDEX_WEB_META_KEY, IdentOccurrenceRow, IdentifierRow, IndexBuildOptions, IndexProfile,
-    IndexTableSizes, IndexWeb, Limits, ListFilter, LooseObject, ManifestAlias, MapLevel,
-    PackBuilder, PackOptions, PackReader, ReadOutcome, RefEdgeRow, SearchIndexRow, SearchOptions,
-    StampedRefRow, StopReason, VersionChangeRow, VersionIndexRow, backlinks, corpus_map, entry,
-    estimate_tokens, list, lookup, outline, read_address, repack_flat, search_atlas, sha256_bytes,
+    IdentOccurrenceRow, IdentifierRow, IndexBuildOptions, IndexProfile, IndexTableSizes, IndexWeb,
+    Limits, ListFilter, LooseObject, ManifestAlias, MapLevel, PackBuilder, PackOptions, PackReader,
+    ReadOutcome, RefEdgeRow, SearchIndexRow, SearchOptions, StampedRefRow, StopReason,
+    VersionChangeRow, VersionIndexRow, backlinks, corpus_map, entry, estimate_tokens, list, lookup,
+    outline, read_address, repack_flat, search_atlas, sha256_bytes,
 };
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -1232,28 +1232,20 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     }
     let _ = fs::remove_file(&sq_tmp);
 
-    // Real written & decoded full-column compact in-pack IndexWeb
-    let pack_shas: Vec<[u8; 32]> = tables1000.objects.iter().map(|o| o.sha256).collect();
-    let compact_blob = web_def
-        .encode_compact(Some(&pack_shas))
-        .map_err(|e| e.to_string())?;
+    // Real written & decoded full-column compact in-pack IndexWeb via library attach/load paths
     let mut tables_with_idx = tables1000.clone();
     tables_with_idx
-        .meta
-        .push((INDEX_WEB_META_KEY.to_string(), compact_blob));
+        .attach_index_web(&web_def)
+        .map_err(|e| e.to_string())?;
     let flat_with_idx = tables_with_idx
         .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
         .map_err(|e| e.to_string())?;
     let in_pack_index_delta = flat_with_idx.len().saturating_sub(flat1000.len());
     let reader_idx = PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
-    let decoded_web = IndexWeb::decode_compact(
-        reader_idx
-            .meta_get(INDEX_WEB_META_KEY)
-            .ok_or("missing embedded index_web/1 in long_doc")?,
-        Some(&reader_idx.list_objects()),
-        &Limits::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let decoded_web = reader_idx
+        .load_index_web()
+        .map_err(|e| e.to_string())?
+        .ok_or("missing embedded index_web/1 in long_doc")?;
     if decoded_web != web_def {
         return Err("long_doc in-pack compact IndexWeb round-trip mismatch!".into());
     }
@@ -1474,27 +1466,19 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     }
     let _ = fs::remove_file(&sq_tmp);
 
-    let pack_shas: Vec<[u8; 32]> = tables10k.objects.iter().map(|o| o.sha256).collect();
-    let compact_blob = web_def
-        .encode_compact(Some(&pack_shas))
-        .map_err(|e| e.to_string())?;
     let mut tables_with_idx = tables10k.clone();
     tables_with_idx
-        .meta
-        .push((INDEX_WEB_META_KEY.to_string(), compact_blob));
+        .attach_index_web(&web_def)
+        .map_err(|e| e.to_string())?;
     let flat_with_idx = tables_with_idx
         .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
         .map_err(|e| e.to_string())?;
     let in_pack_index_delta = flat_with_idx.len().saturating_sub(flat10k.len());
     let reader_idx = PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
-    let decoded_web = IndexWeb::decode_compact(
-        reader_idx
-            .meta_get(INDEX_WEB_META_KEY)
-            .ok_or("missing embedded index_web/1 in 10k")?,
-        Some(&reader_idx.list_objects()),
-        &Limits::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let decoded_web = reader_idx
+        .load_index_web()
+        .map_err(|e| e.to_string())?
+        .ok_or("missing embedded index_web/1 in 10k")?;
     if decoded_web != web_def {
         return Err("10k in-pack compact IndexWeb round-trip mismatch!".into());
     }
@@ -1755,17 +1739,13 @@ fn run_atlas_public_bench(
         let _ = fs::remove_file(&tmp_full);
     }
 
-    // Real written & decoded full-column compact in-pack IndexWeb (embedded in pack meta["index_web/1"])
-    let pack_shas: Vec<[u8; 32]> = tables.objects.iter().map(|o| o.sha256).collect();
-    let in_pack_blob = web_def
-        .encode_compact(Some(&pack_shas))
-        .map_err(|e| e.to_string())?;
+    // Real written & decoded full-column compact in-pack IndexWeb via library attach/load paths
     let standalone_compact_blob = web_def.encode_compact(None).map_err(|e| e.to_string())?;
     let standalone_compact_bytes = standalone_compact_blob.len();
     let mut tables_with_idx = tables.clone();
     tables_with_idx
-        .meta
-        .push((INDEX_WEB_META_KEY.to_string(), in_pack_blob));
+        .attach_index_web(&web_def)
+        .map_err(|e| e.to_string())?;
     let flat_with_idx = tables_with_idx
         .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
         .map_err(|e| e.to_string())?;
@@ -1774,15 +1754,10 @@ fn run_atlas_public_bench(
 
     let mut reader_with_idx =
         PackReader::from_flat_owned(flat_with_idx).map_err(|e| e.to_string())?;
-    let stored_idx_blob = reader_with_idx
-        .meta_get(INDEX_WEB_META_KEY)
+    let web_def_from_in_pack = reader_with_idx
+        .load_index_web()
+        .map_err(|e| e.to_string())?
         .ok_or("embedded index_web/1 missing from flat pack")?;
-    let web_def_from_in_pack = IndexWeb::decode_compact(
-        stored_idx_blob,
-        Some(&reader_with_idx.list_objects()),
-        &Limits::default(),
-    )
-    .map_err(|e| e.to_string())?;
     if web_def_from_in_pack != web_def {
         return Err("In-pack compact IndexWeb decoder round-trip did not match original!".into());
     }

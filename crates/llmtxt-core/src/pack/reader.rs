@@ -120,6 +120,7 @@ impl ObjectTableBackend {
 
 /// Verified streaming/paged reader for LTXP v2 packs (pure bytes-in, bytes-out; zero I/O).
 pub struct PackReader {
+    pub(crate) pack_digest: [u8; 32],
     pub(crate) blocks: BlockBackend,
     pub(crate) chunks: Vec<ChunkLoc>,
     pub(crate) objects: ObjectTableBackend,
@@ -220,6 +221,7 @@ impl PackReader {
         };
         let objects = ObjectTableBackend::Paged(parsed.objects);
         Self::assemble(
+            parsed.pack_digest,
             blocks,
             parsed.chunks,
             objects,
@@ -308,7 +310,9 @@ impl PackReader {
             }
         }
 
+        let pack_digest = crate::pack::index_web::pack_digest(&tables);
         Self::assemble(
+            pack_digest,
             BlockBackend::InMemory(tables.blocks),
             tables.chunks,
             ObjectTableBackend::InMemory(tables.objects),
@@ -327,6 +331,7 @@ impl PackReader {
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(
+        pack_digest: [u8; 32],
         blocks: BlockBackend,
         chunks: Vec<ChunkLoc>,
         objects: ObjectTableBackend,
@@ -415,6 +420,7 @@ impl PackReader {
         };
 
         Ok(Self {
+            pack_digest,
             blocks,
             chunks,
             objects,
@@ -503,6 +509,40 @@ impl PackReader {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_slice())
+    }
+
+    /// Canonical 32-byte digest of this pack (over everything indexed by [`crate::pack::IndexWeb`],
+    /// excluding any embedded `meta["index_web/1"]` entry).
+    pub fn pack_digest(&self) -> [u8; 32] {
+        self.pack_digest
+    }
+
+    /// Load and verify an embedded `meta["index_web/1"]` against this pack's canonical digest
+    /// and object table using this reader's [`Limits`].
+    ///
+    /// Returns `Ok(None)` when no embedded index is present, and
+    /// `Err(PackError::IndexDigestMismatch { .. })` when the embedded index does not match this pack.
+    pub fn load_index_web(&self) -> Result<Option<crate::pack::index_web::IndexWeb>, PackError> {
+        self.load_index_web_with_limits(&self.limits)
+    }
+
+    /// Load and verify an embedded `meta["index_web/1"]` against this pack's canonical digest
+    /// and object table under explicit `limits`.
+    pub fn load_index_web_with_limits(
+        &self,
+        limits: &Limits,
+    ) -> Result<Option<crate::pack::index_web::IndexWeb>, PackError> {
+        let Some(blob) = self.meta_get(crate::pack::index_web::INDEX_WEB_META_KEY) else {
+            return Ok(None);
+        };
+        let pack_shas = self.list_objects();
+        crate::pack::index_web::IndexWeb::decode_compact(
+            blob,
+            &self.pack_digest,
+            Some(&pack_shas),
+            limits,
+        )
+        .map(Some)
     }
 
     /// Load a single [`ObjectRow`] by ordinal, decoding its page on demand for flat packs.

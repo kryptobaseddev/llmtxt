@@ -267,6 +267,28 @@ pub fn read_address(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> AddressReadResult {
+    if web.pack_digest != reader.pack_digest() {
+        return AddressReadResult {
+            stop_reason: StopReason::Error,
+            error: Some(format!(
+                "index pack_digest mismatch: index={} pack={}",
+                hex::encode(web.pack_digest),
+                hex::encode(reader.pack_digest())
+            )),
+            ambiguous_candidates: Vec::new(),
+            index_complete: web.complete,
+            address: address.to_string(),
+            sha256: None,
+            doc_sha256: None,
+            citation: None,
+            superseded: false,
+            cold: false,
+            bytes: Vec::new(),
+            truncated: false,
+            tokens_used: 0,
+            budget_tokens,
+        };
+    }
     let (base, frag) = match address.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (address, None),
@@ -589,6 +611,22 @@ pub fn search_atlas(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> SearchResult {
+    if web.pack_digest != reader.pack_digest() {
+        return SearchResult {
+            index_complete: web.complete,
+            hits: Vec::new(),
+            total_matching: 0,
+            tokens_used: 0,
+            budget_tokens: options.budget_tokens,
+            stop_reason: StopReason::Error,
+            error: Some(format!(
+                "index pack_digest mismatch: index={} pack={}",
+                hex::encode(web.pack_digest),
+                hex::encode(reader.pack_digest())
+            )),
+            next_cursor: None,
+        };
+    }
     let raw_hits = match reader.search(literal, source) {
         Ok(h) => h,
         Err(err) => {

@@ -275,6 +275,7 @@ fn repack_from_reader(
                 | "wrt_dict"
                 | "pack_search_index"
                 | "ext_search_index"
+                | crate::pack::index_web::INDEX_WEB_META_KEY
         ) {
             builder.add_meta(k.clone(), v.clone());
         }

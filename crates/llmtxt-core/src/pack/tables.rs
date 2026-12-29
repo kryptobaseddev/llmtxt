@@ -303,6 +303,7 @@ impl PagedObjectTable {
 
 /// Parsed streaming flat pack metadata (no block payloads and no eager `ObjectRow` vecs).
 pub(crate) struct ParsedFlatPack {
+    pub pack_digest: [u8; 32],
     pub blocks: Vec<BlockMeta>,
     pub chunks: Vec<ChunkLoc>,
     pub objects: PagedObjectTable,
@@ -867,7 +868,9 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     }
 
     // 6. Meta
+    let meta_start = r.pos();
     let meta = decode_meta_section_inner::<VALIDATE_ONLY>(&mut r, limits, budget)?;
+    let meta_end = r.pos();
 
     // 7-9. Manifest, RefGraph, SearchIndex
     let (manifest, ref_graph, search_index) = if r.remaining() == 0 {
@@ -904,6 +907,15 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     let tables_raw = tables_buf
         .into_arc()
         .expect("VALIDATE_ONLY=false always has Owned Arc<[u8]>");
+    let pack_digest = crate::pack::index_web::compute_pack_digest_from_parts(
+        blocks
+            .iter()
+            .map(|b| (b.id, b.method.as_str(), b.raw_len, &b.sha256)),
+        blocks.len(),
+        &tables_raw[..meta_start],
+        &meta,
+        &tables_raw[meta_end..],
+    );
     let objects = PagedObjectTable {
         tables_raw,
         stage_dict,
@@ -916,6 +928,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     };
 
     Ok(Some(ParsedFlatPack {
+        pack_digest,
         blocks,
         chunks,
         objects,
@@ -1340,8 +1353,61 @@ impl PackTables {
         validate_flat_open_sections(&index_buf, header_len, index_off, &tables_raw, &unbounded)
     }
 
+    /// Compute the canonical 32-byte digest over everything indexed by [`crate::pack::IndexWeb`]
+    /// (blocks + all tables excluding the optional self-embedded `meta["index_web/1"]` entry).
+    pub fn pack_digest(&self) -> [u8; 32] {
+        crate::pack::index_web::pack_digest(self)
+    }
+
+    /// Verify that `web.pack_digest` matches this pack and embed its full-column compact encoding
+    /// into `self.meta` under [`crate::pack::INDEX_WEB_META_KEY`].
+    pub fn attach_index_web(
+        &mut self,
+        web: &crate::pack::index_web::IndexWeb,
+    ) -> Result<(), PackError> {
+        let expected = self.pack_digest();
+        if web.pack_digest != expected {
+            return Err(PackError::IndexDigestMismatch {
+                expected,
+                actual: web.pack_digest,
+            });
+        }
+        let pack_shas: Vec<[u8; 32]> = self.objects.iter().map(|o| o.sha256).collect();
+        let blob = web.encode_compact(Some(&pack_shas))?;
+        self.meta
+            .retain(|(k, _)| k.as_str() != crate::pack::index_web::INDEX_WEB_META_KEY);
+        self.meta
+            .push((crate::pack::index_web::INDEX_WEB_META_KEY.to_string(), blob));
+        Ok(())
+    }
+
+    /// Load and verify an embedded `meta["index_web/1"]` against this pack's canonical digest
+    /// and object table. Returns `Ok(None)` if no embedded index is present and
+    /// `Err(PackError::IndexDigestMismatch { .. })` if the index does not match this pack.
+    pub fn load_index_web(
+        &self,
+        limits: &Limits,
+    ) -> Result<Option<crate::pack::index_web::IndexWeb>, PackError> {
+        let Some(blob) = self.meta_get(crate::pack::index_web::INDEX_WEB_META_KEY) else {
+            return Ok(None);
+        };
+        let expected = self.pack_digest();
+        let pack_shas: Vec<[u8; 32]> = self.objects.iter().map(|o| o.sha256).collect();
+        crate::pack::index_web::IndexWeb::decode_compact(blob, &expected, Some(&pack_shas), limits)
+            .map(Some)
+    }
+
     /// Encode the logical tables (everything except block payloads) into a deterministic byte blob.
     pub fn encode_tables_blob(&self) -> Vec<u8> {
+        self.encode_tables_blob_inner(true)
+    }
+
+    /// Encode the logical tables excluding `meta["index_web/1"]` for canonical index binding.
+    pub(crate) fn encode_indexed_tables_blob(&self) -> Vec<u8> {
+        self.encode_tables_blob_inner(false)
+    }
+
+    fn encode_tables_blob_inner(&self, include_index_web_meta: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.objects.len() * 64 + self.chunks.len() * 6 + 1024);
 
         // 1. Chunks (monotonic block_id deltas + lengths; offsets reconstructed on decode!)
@@ -1475,7 +1541,13 @@ impl PackTables {
         }
 
         // 6. Meta key-value pairs (sorted by key for determinism)
-        let mut meta_sorted: Vec<&(String, Vec<u8>)> = self.meta.iter().collect();
+        let mut meta_sorted: Vec<&(String, Vec<u8>)> = self
+            .meta
+            .iter()
+            .filter(|(k, _)| {
+                include_index_web_meta || k.as_str() != crate::pack::index_web::INDEX_WEB_META_KEY
+            })
+            .collect();
         meta_sorted.sort_by(|a, b| a.0.cmp(&b.0));
         encode_varint_u32(meta_sorted.len() as u32, &mut out);
         for (k, v) in meta_sorted {
