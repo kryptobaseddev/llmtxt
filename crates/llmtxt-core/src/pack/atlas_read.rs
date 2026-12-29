@@ -233,10 +233,7 @@ pub fn search_atlas(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> SearchResult {
-    let raw_hits = match reader.search(literal, source) {
-        Ok(h) => h,
-        Err(_) => Vec::new(),
-    };
+    let raw_hits = reader.search(literal, source).unwrap_or_default();
     let hit_set: HashSet<[u8; 32]> = raw_hits.into_iter().collect();
 
     let mut matching_vers: Vec<&VersionIndexRow> = web
