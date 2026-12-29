@@ -230,3 +230,52 @@ pub fn check_citations<'a>(
         })
     })
 }
+
+/// A candidate from the host's authorized snapshot. The address identifies
+/// this particular revision, even when two records have the same subject.
+#[derive(Debug)]
+pub struct SubjectRecord<'a> {
+    pub subject: &'a str,
+    pub scope: &'a str,
+    pub address: &'a str,
+    pub target: &'a CitationTarget,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SubjectLookup<'a> {
+    Missing,
+    Found {
+        address: &'a str,
+        revision: &'a str,
+        text: &'a str,
+    },
+    Conflict {
+        addresses: Vec<&'a str>,
+    },
+}
+
+/// Match both keys exactly. Never pick a winner by version or input order.
+pub fn lookup_subject<'a>(
+    records: &[SubjectRecord<'a>],
+    subject: &str,
+    scope: &str,
+) -> SubjectLookup<'a> {
+    let mut live = records.iter().filter(|r| {
+        r.subject == subject && r.scope == scope && matches!(r.target.state, RevisionState::Current)
+    });
+    let Some(first) = live.next() else {
+        return SubjectLookup::Missing;
+    };
+    let Some(second) = live.next() else {
+        return SubjectLookup::Found {
+            address: first.address,
+            revision: &first.target.revision,
+            text: &first.target.text,
+        };
+    };
+    let mut addresses = vec![first.address, second.address];
+    addresses.extend(live.map(|r| r.address));
+    addresses.sort_unstable();
+    SubjectLookup::Conflict { addresses }
+}

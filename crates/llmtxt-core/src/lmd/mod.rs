@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub use blocks::{Block, BlockKind, Fence};
 pub use citations::{
     AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, Passage, RevisionState,
-    check_citations, cite,
+    SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
 };
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use edit::{

@@ -404,3 +404,54 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
     assert!(!rendered.html.contains("wrong body"));
     assert!(!rendered.html.contains("hx-get"));
 }
+
+#[test]
+fn subject_lookup_reports_only_in_force_records_or_a_scoped_conflict() {
+    let target = |state, text: &str| CitationTarget {
+        state,
+        text: text.into(),
+        revision: "3".into(),
+    };
+    let replaced = target(
+        RevisionState::Replaced {
+            successor: "B@3".into(),
+        },
+        "obsolete",
+    );
+    let changed = target(RevisionState::Changed, "previous");
+    let current = target(RevisionState::Current, RULE);
+    let other = target(RevisionState::Current, "different");
+    let candidate = |subject, scope, address, target| SubjectRecord {
+        subject,
+        scope,
+        address,
+        target,
+    };
+    let mut records = vec![
+        candidate("receipt", "sales", "A@3", &replaced),
+        candidate("receipt", "sales", "D@3", &changed),
+        candidate("receipt", "other", "E@3", &other),
+        candidate("price", "sales", "F@3", &other),
+    ];
+    assert_eq!(
+        lookup_subject(&records, "receipt", "sales"),
+        SubjectLookup::Missing
+    );
+    records.push(candidate("receipt", "sales", "B@3", &current));
+    assert_eq!(
+        lookup_subject(&records, "receipt", "sales"),
+        SubjectLookup::Found {
+            address: "B@3",
+            revision: "3",
+            text: RULE,
+        }
+    );
+    records.push(candidate("receipt", "sales", "C@3", &other));
+    records.reverse();
+    assert_eq!(
+        lookup_subject(&records, "receipt", "sales"),
+        SubjectLookup::Conflict {
+            addresses: vec!["B@3", "C@3"],
+        }
+    );
+}

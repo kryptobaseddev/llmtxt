@@ -23,6 +23,8 @@ pub fn component_manifest(source: &str) -> ComponentManifest<'_>
 pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, CiteError>
 pub fn check_citations<'a>(source: &'a str, resolver: &'a dyn Resolver)
     -> impl Iterator<Item = CheckedCitation<'a>>
+pub fn lookup_subject<'a>(records: &[SubjectRecord<'a>], subject: &str, scope: &str)
+    -> SubjectLookup<'a>
 pub fn lint(source: &str) -> Vec<Diagnostic>
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
@@ -151,6 +153,8 @@ Use `block.span.clone()` to cite a complete block with its original line endings
 `Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Plain LMD links can still use symbolic pins such as `@rev`. These cannot supply an AKB checked citation. Literal at-signs in ordinary links such as `[[user@example.com]]`, `[[@alice]]`, `[[my doc@3]]` and `[[pkg@1.2]]` belong to the target. Malformed numeric pins, reserved namespace pins and fingerprints remain text. The engine never retries a rejected pin as an unpinned address.
 
 Implement `Resolver::resolve_citation` to check access and return a `CitationTarget` containing the complete pinned text, the revision actually served, and its `RevisionState`. The host owns the version history and identifies a newer version or a superseding address. The default method returns `None`. The engine never consults the ordinary link resolver as a fallback.
+
+For a subject query, supply the authorized snapshot as `SubjectRecord` entries with an exact subject and scope, a revision-specific address and a borrowed `CitationTarget`. The host supplies the revision states. `lookup_subject` filters both keys and returns only the single `Current` record's address, revision and text. Changed and replaced versions cannot answer a subject query, even if their successors are absent. No current match returns `Missing`. Multiple matches return `Conflict` with sorted addresses and no bodies. An explicit checked citation can still quote a historical version.
 
 `check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. For a digest without a passage the ordinary resolver supplies the document. In both cases the engine hashes the actual returned bytes and checks the pin independently of any host hash.
 
