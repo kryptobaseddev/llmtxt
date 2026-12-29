@@ -223,6 +223,24 @@ fn a_budget_inside_a_table_omits_the_whole_table_and_its_handles() {
         },
     );
     assert!(short.contains("h2\tL0\tH"));
+    assert!(short.ends_with("!cut remaining=1 cursor=1\n"));
+    let rest = view(
+        source,
+        AgentViewOptions {
+            cursor: 1,
+            ..Default::default()
+        },
+    );
+    assert!(rest.contains("table\tL2"));
+    assert!(!rest.contains("!cut") && !rest.contains("h2\tL0"));
+    assert!(
+        from_agent_view(
+            source,
+            &ids(source),
+            &short.replace("!cut remaining=1 cursor=1\n", "")
+        )
+        .is_err()
+    );
     assert!(!short.contains("table"));
     assert!(!short.contains("$0"));
     assert_eq!(
@@ -239,13 +257,18 @@ fn a_budget_inside_a_table_omits_the_whole_table_and_its_handles() {
         text.len() / 4,
         text.len().div_ceil(4),
     ] {
-        let partial = view(
-            source,
+        let projected = agent_view(
+            &leaves(source, &ids(source)).unwrap(),
             AgentViewOptions {
                 max_tokens: Some(budget),
                 ..Default::default()
             },
         );
+        if budget * 4 < short.len() {
+            assert_eq!(projected, Err(EditConflict::BudgetTooSmall));
+            continue;
+        }
+        let partial = projected.unwrap();
         assert!(partial.len() <= budget * 4);
         assert_eq!(
             from_agent_view(source, &ids(source), &partial)
@@ -279,10 +302,10 @@ fn record_runs_have_one_header_and_guard_each_edited_row() {
         record("L2", json!(""), json!("null")),
     ];
     let base = human_view(&doc);
-    let source = format!("{base}after\n");
+    let source = format!("{base}after the table\n");
     let map = ids(&source);
     let text = view(&source, Default::default());
-    assert!(text.ends_with("record.id\tname\tvalue\nL0\tone\t=[\"X\",7]\nL1\t==🦀\\n$$0\\t\t=null\nL2\t\tnull\n\nprose\tL3\tafter\n"), "{text}");
+    assert!(text.ends_with("record.id\tname\tvalue\nL0\tone\t=[\"X\",7]\nL1\t==🦀\\n$$0\\t\t=null\nL2\t\tnull\n\nprose\tL3\tafter the table\n"), "{text}");
     assert_eq!(
         from_agent_view(&source, &map, &text).unwrap().edit.source,
         source
@@ -301,7 +324,7 @@ fn record_runs_have_one_header_and_guard_each_edited_row() {
         assert!(from_agent_view(&source, &map, &invalid).is_err());
     }
 
-    let cut = text.find("L2\t").unwrap() + 2;
+    let cut = text.find("L2\t").unwrap() + "!cut remaining=2 cursor=2\n".len();
     let part = view(
         &source,
         AgentViewOptions {
@@ -310,7 +333,7 @@ fn record_runs_have_one_header_and_guard_each_edited_row() {
         },
     );
     assert!(part.len() <= cut);
-    assert!(part.ends_with("\t=null\n"));
+    assert!(part.ends_with("\t=null\n!cut remaining=2 cursor=2\n"));
     assert_eq!(
         from_agent_view(&source, &map, &part).unwrap().edit.source,
         source
@@ -347,4 +370,38 @@ fn repeated_record_values_pay_for_the_guard_and_round_trip() {
     let result = from_agent_view(&base, &ids(&base), &text).unwrap();
     assert!(result.edit.changes.is_empty());
     assert_eq!(result.edit.source, base);
+}
+
+#[test]
+fn budget_cursor_resumes_without_omitting_or_repeating_a_leaf() {
+    let source =
+        "first long paragraph here\n\nsecond long paragraph here\n\nthird long paragraph here";
+    let doc = leaves(source, &ids(source)).unwrap();
+    let page = |cursor| {
+        agent_view(
+            &doc,
+            AgentViewOptions {
+                cursor,
+                max_bytes: Some(132),
+                ..Default::default()
+            },
+        )
+    };
+    let pages = [page(0).unwrap(), page(1).unwrap(), page(2).unwrap()];
+    assert!(pages[0].ends_with("!cut remaining=2 cursor=1\n"));
+    assert!(pages[1].ends_with("!cut remaining=1 cursor=2\n"));
+    assert!(!pages[2].contains("!cut"));
+    for (i, value) in pages.iter().enumerate() {
+        assert!(value.len() <= 132);
+        assert!(value.contains(&format!("prose\tL{}\t", 2 * i)));
+        assert_eq!(value.matches("prose\t").count(), 1);
+        assert_eq!(
+            from_agent_view(source, &ids(source), value)
+                .unwrap()
+                .edit
+                .source,
+            source
+        );
+    }
+    assert_eq!(page(4), Err(EditConflict::InvalidView));
 }

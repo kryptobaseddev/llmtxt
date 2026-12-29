@@ -1,0 +1,20 @@
+{
+  "codec": "entries/self-index/codec-project-conditional",
+  "objects": 5111,
+  "raw_bytes": 186999555,
+  "lossless": true,
+  "pack_seconds": 7.42,
+  "store_bytes": 1773568,
+  "asset_bytes": 0,
+  "ratio": 105.44,
+  "ratio_store_only": 105.44,
+  "sqlite_store": true,
+  "unpack_seconds": 1.94,
+  "warm_get_ms_avg": 0.803,
+  "cold_get_ms_p50": 96.61,
+  "cold_get_ms_max": 192.98,
+  "search_queries": 20,
+  "search_wrong": 0,
+  "search_ms_p50": 613.33,
+  "search_ms_max": 713.05
+}

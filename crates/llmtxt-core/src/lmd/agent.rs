@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct AgentViewOptions<'a> {
     pub leaf_ids: Option<&'a [&'a str]>,
     pub section: Option<&'a str>,
+    /// Next ordinal in the same selected outline and body, starting at zero.
+    pub cursor: usize,
     pub max_bytes: Option<usize>,
     /// Estimated as ceil(UTF-8 bytes / 4).
     pub max_tokens: Option<usize>,
@@ -191,6 +193,12 @@ pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<Stri
     let mut expected = String::new();
     let mut rows = String::new();
     outline.extend(body);
+    let total = outline.len();
+    let outline = outline
+        .get(options.cursor..)
+        .ok_or(EditConflict::InvalidView)?;
+    let mut next = options.cursor;
+    let mut fits_with_marker: Option<(usize, usize, usize, String)> = None;
     let mut after_records = false;
     'runs: for run in outline.chunk_by(|&a, &b| {
         matches!((&source[a].content, &source[b].content),
@@ -208,7 +216,6 @@ pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<Stri
         }
         for (n, &i) in run.iter().enumerate() {
             let leaf = &source[i];
-            let checkpoint = (handles.header.len(), rows.len());
             if n == 0 && after_records {
                 rows.push('\n');
             }
@@ -233,13 +240,27 @@ pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<Stri
             } else {
                 write_leaf(leaf, &mut handles, &mut rows)
             };
-            // '!', 64 hex digits, LF.
-            if rows.len() + handles.header.len() + 66 > allowed {
-                handles.header.truncate(checkpoint.0);
-                rows.truncate(checkpoint.1);
+            // Don't reserve the marker when the complete response fits.
+            let size = rows.len() + handles.header.len() + 66;
+            if size > allowed {
+                let Some((header, body, hashes, marker)) = fits_with_marker else {
+                    return Err(EditConflict::BudgetTooSmall);
+                };
+                handles.header.truncate(header);
+                rows.truncate(body);
+                expected.truncate(hashes);
+                rows.push_str(&marker);
+                expected.push_str(&marker);
                 break 'runs;
             }
             expect(&mut expected, i, leaf, kind);
+            next += 1;
+            if next < total {
+                let marker = format!("!cut remaining={} cursor={next}\n", total - next);
+                if size + marker.len() <= allowed {
+                    fits_with_marker = Some((handles.header.len(), rows.len(), expected.len(), marker));
+                }
+            }
         }
         after_records = run.len() > 1;
     }
@@ -370,6 +391,11 @@ pub fn from_agent_view(
     let mut edits = BTreeMap::new();
     let mut columns = None;
     while let Some(mut line) = input.next() {
+        if line.starts_with("!cut ") && !line.contains('\t') && input.peek().is_none() {
+            expected.push_str(line);
+            expected.push('\n');
+            break;
+        }
         if line.is_empty() && columns.take().is_some() {
             continue;
         }

@@ -21,6 +21,7 @@ pub enum EditConflict {
     UnknownSection,
     UnknownBlock,
     InvalidView,
+    BudgetTooSmall,
     BaseMismatch { current_sha256: String },
     InvalidIdentity { id: String },
     MissingSectionNewline,
@@ -142,17 +143,12 @@ pub struct Rewrite {
     pub changes: Vec<SpanChange>,
 }
 
-/// Bare links only. Invalid substitutions leave the entire source unchanged.
-/// Use `rewrite_references_in` to inspect the conflict or select another scope.
-pub fn rewrite_references<K, V>(source: &str, mapping: &BTreeMap<K, V>) -> Rewrite
-where
-    K: Borrow<str> + Ord,
-    V: AsRef<str>,
-{
-    rewrite_references_in(source, ReferenceKind::Link, None, mapping).unwrap_or_else(|_| Rewrite {
-        source: source.to_owned(),
-        changes: Vec::new(),
-    })
+/// Bare links only. Reject an invalid substitution before returning any edit.
+pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
+    source: &str,
+    mapping: &BTreeMap<K, V>,
+) -> Result<Rewrite, EditConflict> {
+    rewrite_references_in(source, ReferenceKind::Link, None, mapping)
 }
 
 pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(

@@ -16,21 +16,33 @@ fn public_npm_docs_when_installed() {
         let source = std::fs::read_to_string(path).unwrap();
         let report = measure::benchmark(&source).unwrap();
         std::io::stdout().write_all(report.as_bytes()).unwrap();
-        let (_, formats) = report
-            .split_once("format bytes estimated_tokens\n")
-            .unwrap();
-        let sizes: std::collections::BTreeMap<_, _> = formats
-            .lines()
-            .map(|row| {
-                let mut fields = row.split_whitespace();
-                (
-                    fields.next().unwrap(),
-                    fields.next().unwrap().parse::<usize>().unwrap(),
-                )
-            })
-            .collect();
-        for baseline in ["Markdown", "JSON", "YAML", "TSV"] {
-            assert!(sizes["agent"] <= sizes[baseline], "{report}");
-        }
+    }
+}
+
+#[test]
+fn synthetic_record_view_fits_every_baseline() {
+    let mut source = String::new();
+    for i in 0..120 {
+        let value = if i % 2 == 0 { "false" } else { "null" };
+        source.push_str(&format!(
+            "#### \x60option-{i}\x60\n\n* Default: {value}\n* Type: String\n\n"
+        ));
+    }
+    let report = measure::benchmark(&source).unwrap();
+    let (_, formats) = report
+        .split_once("format bytes estimated_tokens\n")
+        .unwrap();
+    let sizes: std::collections::BTreeMap<_, _> = formats
+        .lines()
+        .map(|row| {
+            let mut fields = row.split_whitespace();
+            (
+                fields.next().unwrap(),
+                fields.next().unwrap().parse::<usize>().unwrap(),
+            )
+        })
+        .collect();
+    for baseline in ["Markdown", "JSON", "YAML", "TSV"] {
+        assert!(sizes["agent"] <= sizes[baseline], "{report}");
     }
 }

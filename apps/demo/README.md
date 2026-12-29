@@ -7,8 +7,6 @@ LLMtxt's multi-agent collaboration capabilities against a live API.
 
 **v2026.4.6**: Mesh demo (`scripts/mesh-example.js`) exercises P2P sync with no server. CRDT WebSocket endpoint now uses Loro framing (`0x01`/`0x02`/`0x03`) — legacy Yjs clients will be rejected.
 
-> For the high-level overview and live-demo instructions, see
-> [`docs/demo/README.md`](../../docs/demo/README.md).
 > Full SDK reference: [docs.llmtxt.my](https://docs.llmtxt.my)
 
 ---
@@ -248,9 +246,6 @@ and converge on shared database state.
 ---
 
 ## Known Limitations
-
-See [`docs/demo/README.md#known-limitations`](../../docs/demo/README.md#known-limitations)
-for the full list. Short version:
 
 - **T380** — agents don't attach `X-Agent-Signature` on writes yet
 - **T381** — agents use REST PUT, not the CRDT WebSocket endpoint
