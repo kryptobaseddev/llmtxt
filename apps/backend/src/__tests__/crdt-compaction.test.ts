@@ -232,9 +232,18 @@ it('reports retained HTTP posts and publishes all edits when the dependency arri
       stateVectorBase64: crdt_state_vector(base).toString('base64'),
     });
     assert.deepEqual(await retained(sid), [orphan]);
+    const unrelated = crdt_make_state('unrelated');
+    for (let i = 1; i < MAX_PENDING_ROWS; i++) {
+      assert.equal((await send(crdt_make_incremental_update(unrelated, String(i)))).code, 202);
+    }
+    assert.deepEqual(await send(crdt_make_incremental_update(unrelated, 'overflow')), {
+      code: 429, status: 'pending_limit', stored: false, applied: false,
+      stateVectorBase64: crdt_state_vector(base).toString('base64'),
+    });
+    assert.equal((await retained(sid)).length, MAX_PENDING_ROWS);
     assert.equal(broadcasts.length, 0);
     assert.equal((await send(a)).code, 200);
-    assert.deepEqual(await retained(sid), []);
+    assert.equal((await retained(sid)).length, MAX_PENDING_ROWS - 1);
     assert.equal((await read(sid)).text, 'original edit-A dependent');
     assert.equal(broadcasts.length, 1);
     assert.equal(crdt_get_text(crdt_apply_update(base, broadcasts[0])), 'original edit-A dependent');
@@ -270,6 +279,16 @@ it('serializes writes with compaction and preserves both edits', async () => {
   const expected = crdt_get_text(crdt_apply_update(crdt_apply_update(base, a), b));
   assert.deepEqual(await read('race'), { text: expected, clock: 0, pending: 0 });
   assert.ok((await loadSectionState('doc', 'race'))?.updatedAt instanceof Date);
+});
+
+it('never acknowledges a retained edit when its insert was ignored', { skip: Boolean(pg) }, async () => {
+  await persistCrdtUpdate('doc', 'ignore-insert', base, 'owner');
+  sqlite.exec(`CREATE TRIGGER ignore_insert BEFORE INSERT ON section_crdt_updates
+    WHEN NEW.section_id = 'ignore-insert' BEGIN SELECT RAISE(IGNORE); END`);
+  const orphan = crdt_make_incremental_update(crdt_apply_update(base, a), ' dependent');
+  await assert.rejects(persistCrdtUpdate('doc', 'ignore-insert', orphan, 'owner'), /Failed to store CRDT update/);
+  assert.deepEqual(await retained('ignore-insert'), []);
+  assert.deepEqual(await read('ignore-insert'), { text: 'original', clock: 1, pending: 1 });
 });
 
 it('rolls back the SQLite log insert if the state upsert fails', { skip: Boolean(pg) }, async () => {

@@ -67,7 +67,7 @@ export async function persistCrdtUpdate(
       (base ? current && base.equals(current) : !current) &&
       ids.length === retained.length && ids.every((row, i) => row.id === retained[i].id);
     const insert = (tx: typeof db, seq: number | bigint) => tx.insert(updates)
-      .values({ ...key, ...incoming, clientId, seq });
+      .values({ ...key, ...incoming, clientId, seq }).returning({ id: updates.id });
     const save = (tx: typeof db, clock: number) => {
       const value = {
         crdtState: newState, clock: Math.max(0, clock - verified.length) + 1,
@@ -87,7 +87,8 @@ export async function persistCrdtUpdate(
           if (refusal) throw refusal;
           const [row] = await next(tx);
           const seq = BigInt(row.seq);
-          await insert(tx, seq);
+          const [inserted] = await insert(tx, seq);
+          if (inserted?.id !== incoming.id) throw new Error('Failed to store CRDT update');
           const [stored] = await save(tx, current?.clock ?? 0);
           checkStored(stored, newState);
           if (verified.length) await prune(tx);
@@ -98,7 +99,7 @@ export async function persistCrdtUpdate(
           if (!unchanged(current?.crdtState, pendingRows(documentId, sectionId, tx, true).all())) return;
           if (refusal) throw refusal;
           const { seq } = next(tx).get();
-          insert(tx, seq).run();
+          if (insert(tx, seq).get()?.id !== incoming.id) throw new Error('Failed to store CRDT update');
           checkStored(save(tx, current?.clock ?? 0).get(), newState);
           if (verified.length) prune(tx).run();
           return BigInt(seq);
