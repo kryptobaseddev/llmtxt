@@ -1,9 +1,9 @@
 //! Flat LTXP packs for JavaScript. Only manifest metadata crosses as JSON.
 use super::reader::{BlockBackend, ObjectTableBackend};
-use super::{PackBuilder, PackOptions, PackReader};
+use super::{PackBuilder, PackError, PackOptions, PackReader};
 use js_sys::{Array, JsString, Reflect, Uint8Array};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 
 const MAX_VERSIONS: usize = 16_384;
@@ -95,6 +95,10 @@ impl PackArchive {
         if let BlockBackend::Flat { metas, .. } = &reader.blocks {
             for block in metas {
                 reader.codecs.get(&block.method)?;
+                // A block that cannot fit would be decompressed again for every chunk.
+                if block.raw_len as usize > reader.limits.max_cache_bytes {
+                    return Err(JsError::new("pack block exceeds WASM cache limit"));
+                }
             }
         }
         if let ObjectTableBackend::Paged(table) = &reader.objects {
@@ -157,7 +161,23 @@ impl PackArchive {
 
     /// Reconstruct and verify every object, including historical versions.
     pub fn verify(&mut self) -> Result<(), JsError> {
-        self.0.for_each_object(None, |_, _| Ok(()))?;
+        let mut sizes = HashMap::new();
+        for row in self.0.list_manifest() {
+            if sizes
+                .insert(row.sha256, row.byte_size)
+                .is_some_and(|n| n != row.byte_size)
+            {
+                return Err(JsError::new("pack version length mismatch"));
+            }
+        }
+        self.0.for_each_object(None, |sha, bytes| {
+            if sizes.get(&sha).is_some_and(|&n| n != bytes.len() as u64) {
+                return Err(PackError::CorruptData(
+                    "pack version length mismatch".into(),
+                ));
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }

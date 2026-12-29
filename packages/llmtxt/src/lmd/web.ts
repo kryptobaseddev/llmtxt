@@ -14,10 +14,17 @@
  *
  * @module lmd/web
  */
-import { webWasm } from '../web-wasm.js';
+import { createWebWasm } from '../web-wasm.js';
 import { createLmd } from './api.js';
 
-export { init, type InitSource } from '../web-wasm.js';
+export type { InitSource } from '../web-wasm.js';
+/**
+ * Await this entry's init() before use, even if the other browser entry is
+ * ready. Both currently share one load. Later and concurrent calls ignore
+ * their source, and the next call retries after a failed load.
+ */
+const { init, webWasm } = createWebWasm();
+export { init };
 export type * from './types.js';
 export { utf16Span } from './api.js';
 

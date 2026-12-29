@@ -11,7 +11,7 @@
 
 use crate::pack::chunk::ChunkRef;
 use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
-use crate::pack::error::{Limits, PackError, sha256_bytes};
+use crate::pack::error::{AllocBudget, Limits, PackError, sha256_bytes};
 use crate::pack::ids::{IdentDict, IdentifierRow, unescape_high_bytes};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::VocabFreeHybridIndex;
@@ -53,12 +53,14 @@ impl BlockBackend {
         block_id: u32,
         codecs: &CodecRegistry,
         limits: &Limits,
+        budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, PackError> {
         match self {
             BlockBackend::InMemory(v) => {
                 let row = v
                     .get(block_id as usize)
                     .ok_or(PackError::OutOfRangeOrdinal("block_id"))?;
+                budget.charge(row.raw_len as usize, "max_decode_bytes")?;
                 let codec = codecs.get(&row.method)?;
                 let dec = codec.decompress(&row.data, row.raw_len as usize, limits)?;
                 if sha256_bytes(&dec) != row.sha256 {
@@ -77,6 +79,7 @@ impl BlockBackend {
                 {
                     return Err(PackError::AllocationLimitExceeded("block len"));
                 }
+                budget.charge(meta.raw_len as usize, "max_decode_bytes")?;
                 let mut comp = vec![0u8; clen];
                 source.read_exact_at(meta.offset, &mut comp)?;
                 let codec = codecs.get(&meta.method)?;
@@ -602,7 +605,9 @@ impl PackReader {
             .sha_to_obj
             .get(sha256)
             .ok_or(PackError::ObjectNotFound(*sha256))?;
-        self.reconstruct_object(idx, source)
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
+        self.reconstruct_object_bounded(idx, source, &lim, &mut budget)
     }
 
     /// Retrieve and SHA-256-verify multiple objects, batching external source fetches.
@@ -611,6 +616,8 @@ impl PackReader {
         shas: &[[u8; 32]],
         source: Option<&dyn Source>,
     ) -> Result<Vec<VerifiedObject>, PackError> {
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
         let mut obj_idxs = Vec::with_capacity(shas.len());
         let mut needed_ext: Vec<usize> = Vec::new();
         for sha in shas {
@@ -626,7 +633,7 @@ impl PackReader {
         }
         let mut out = Vec::with_capacity(shas.len());
         for (sha, idx) in shas.iter().zip(obj_idxs) {
-            let bytes = self.reconstruct_object(idx, source)?;
+            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
             out.push((*sha, bytes));
         }
         Ok(out)
@@ -641,6 +648,8 @@ impl PackReader {
     where
         F: FnMut([u8; 32], Vec<u8>) -> Result<(), PackError>,
     {
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
         let n_refs = self.references.len();
         if n_refs > 0 {
             let all_ext: Vec<usize> = (0..n_refs).collect();
@@ -652,7 +661,7 @@ impl PackReader {
                 .objects
                 .sha_at(idx)
                 .ok_or(PackError::OutOfRangeOrdinal("object_id"))?;
-            let bytes = self.reconstruct_object(idx, source)?;
+            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
             f(sha, bytes)?;
         }
         Ok(())
@@ -682,6 +691,7 @@ impl PackReader {
             all.sort_unstable();
             return Ok(all);
         }
+        let mut budget = AllocBudget::new(self.limits.max_decode_bytes);
         let finder = Finder::new(literal);
         let mut hits: Vec<[u8; 32]> = Vec::new();
         let lim = self.limits;
@@ -741,7 +751,7 @@ impl PackReader {
                         .any(|c| matches!(c, ChunkRef::BorrowedExternal { .. }))
                 });
                 if has_unwrap || has_borrow {
-                    let full = self.reconstruct_object(oi, source)?;
+                    let full = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
                     if finder.find(&full).is_some() {
                         hits.push(obj.sha256);
                     }
@@ -762,7 +772,7 @@ impl PackReader {
                                 break;
                             }
                         } else {
-                            let decoded = self.get_decoded_chunk(cid)?;
+                            let decoded = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
                             let h = finder.find(&decoded).is_some();
                             chunk_hit_cache.insert(cid, h);
                             if h {
@@ -776,7 +786,7 @@ impl PackReader {
                     let mut tail: Vec<u8> = Vec::with_capacity(qlen);
                     for cr in sl {
                         if let ChunkRef::Local(cid) = *cr {
-                            let slice = self.get_decoded_chunk(cid)?;
+                            let slice = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
                             if !tail.is_empty() {
                                 seam_buf.clear();
                                 seam_buf.extend_from_slice(&tail);
@@ -938,13 +948,14 @@ impl PackReader {
         &mut self,
         block_id: u32,
         limits: &Limits,
+        budget: &mut AllocBudget,
     ) -> Result<Arc<[u8]>, PackError> {
         if let Some(cached) = self.block_cache.get(&block_id) {
             return Ok(Arc::clone(cached));
         }
         let dec = self
             .blocks
-            .decompress_block(block_id, &self.codecs, limits)?;
+            .decompress_block(block_id, &self.codecs, limits, budget)?;
         self.blocks_decoded += 1;
         let len = dec.len();
         let arc: Arc<[u8]> = Arc::from(dec);
@@ -961,15 +972,17 @@ impl PackReader {
         &mut self,
         cid: u32,
         limits: &Limits,
+        budget: &mut AllocBudget,
     ) -> Result<Arc<[u8]>, PackError> {
         if let Some(cached) = self.chunk_cache.get(&cid) {
+            budget.charge(cached.len(), "max_decode_bytes")?;
             return Ok(Arc::clone(cached));
         }
         let loc = *self
             .chunks
             .get(cid as usize)
             .ok_or(PackError::OutOfRangeOrdinal("chunk_id"))?;
-        let blk = self.get_block_bounded(loc.block_id, limits)?;
+        let blk = self.get_block_bounded(loc.block_id, limits, budget)?;
         let start = loc.offset as usize;
         let end = start
             .checked_add(loc.len as usize)
@@ -1001,6 +1014,7 @@ impl PackReader {
         };
 
         let len = decoded.len();
+        budget.charge(len, "max_decode_bytes")?;
         let arc: Arc<[u8]> = Arc::from(decoded);
         if len <= limits.max_cache_bytes {
             self.evict_caches_for(len, limits.max_cache_bytes);
@@ -1009,20 +1023,6 @@ impl PackReader {
             self.chunk_cache.insert(cid, Arc::clone(&arc));
         }
         Ok(arc)
-    }
-
-    fn get_decoded_chunk(&mut self, cid: u32) -> Result<Arc<[u8]>, PackError> {
-        let lim = self.limits;
-        self.get_decoded_chunk_bounded(cid, &lim)
-    }
-
-    fn reconstruct_object(
-        &mut self,
-        idx: usize,
-        source: Option<&dyn Source>,
-    ) -> Result<Vec<u8>, PackError> {
-        let lim = self.limits;
-        self.reconstruct_object_bounded(idx, source, &lim)
     }
 }
 

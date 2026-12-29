@@ -42,7 +42,11 @@ export interface Pack {
   search(literal: Uint8Array): PackEntry[];
   /** Verify every object one at a time. Throws on corruption or a missing external source. */
   verify(): void;
-  /** Release the reader, its pack bytes and its caches. */
+  /**
+   * Release the reader, its pack bytes and its caches. Safe to call twice.
+   * Forgetting close() keeps them in WASM memory until garbage collection
+   * runs the wasm-bindgen finalizer, which may never happen.
+   */
   close(): void;
 }
 
@@ -60,30 +64,57 @@ export interface PackApi {
    *
    * @remarks
    * The reader allows 1,000,000 objects, 5,000,000 chunks and 65,536 blocks.
-   * Each block expands to at most 128 MiB. Each metadata table, JSON listing
+   * Each block expands to at most 64 MiB. Each metadata table, JSON listing
    * and restored object is limited to 64 MiB. A read touches at most 64 blocks
    * and 4,096 slices per object. Unwrapping allows four levels and 32 MiB of
    * expansion per object. The decode allocation budget is 256 MiB and caches
    * share 64 MiB. These budgets exclude the input copy and JavaScript results.
+   * Each read, search or verify allows 1 GiB of combined block decompression
+   * and decoded chunk bytes across all objects. Repeated decompressions and
+   * each use of a cached chunk count toward that limit.
    */
   open(data: Uint8Array): Pack;
 }
 
 type Bindings = Pick<typeof import('../../wasm/llmtxt_core.js'), 'pack_build' | 'PackArchive'>;
 
+// Reject detached buffers in JS and give WASM an unmodified length getter.
+function byteView(value: Uint8Array): Uint8Array {
+  if (!(value instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
+  const length = value.length;
+  const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (view.length !== length) throw new TypeError('invalid Uint8Array length');
+  return view;
+}
+
 /** Wrap the selected WASM instance without loading either target here. */
 export function createPack(wasm: () => Bindings): PackApi {
   return {
-    build: (versions) => wasm().pack_build(versions),
+    build(versions) {
+      const { pack_build } = wasm();
+      if (!Array.isArray(versions)) throw new TypeError('expected an array of pack versions');
+      // Bound the temporary array before mapping the input for Rust.
+      if (versions.length > 16_384) throw new RangeError('too many pack versions');
+      return pack_build(versions.map(({ task, slug, versionUid, parentVersionUid, mime, bytes }) => ({
+        task, slug, versionUid, parentVersionUid, mime, bytes: byteView(bytes),
+      })));
+    },
     open(data) {
       const { PackArchive } = wasm();
-      const reader = new PackArchive(data);
+      let reader: InstanceType<typeof PackArchive> | null = new PackArchive(byteView(data));
+      function current() {
+        if (!reader) throw new Error('pack is closed');
+        return reader;
+      }
       return {
-        list: () => JSON.parse(reader.list()) as PackEntry[],
-        read: (version) => reader.read(version),
-        search: (literal) => JSON.parse(reader.search(literal)) as PackEntry[],
-        verify: () => reader.verify(),
-        close: () => reader.free(),
+        list: () => JSON.parse(current().list()) as PackEntry[],
+        read: (version) => current().read(version),
+        search: (literal) => JSON.parse(current().search(byteView(literal))) as PackEntry[],
+        verify: () => current().verify(),
+        close() {
+          reader?.free();
+          reader = null;
+        },
       };
     },
   };
