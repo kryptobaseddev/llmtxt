@@ -194,3 +194,58 @@ Expansion and rendering allow 256 embed attempts across the document and its chi
 Supply `docs` as unique `(address, source)` pairs. `graph` returns `edges`, `backlinks` and sorted `dangling` targets. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
 
 T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
+
+## Leaves and views
+
+A **leaf** is the unit a caller addresses, reads and edits. Its opaque ID comes from the caller and stays outside the prose. Its SHA-256 covers the exact UTF-8 bytes of the leaf's Markdown projection. It carries one payload and the outgoing addresses found by the scanner, including pins and fragments. The stored document is an ordered `Vec<Leaf>`. The caller can derive the routing index (the Spine) and both views from that list.
+
+`LeafContent` is a tagged value. The text variants are `Heading`, `Prose`, `Code`, `Table` and `List`. The `Record` variant contains typed JSON fields including numbers, booleans, arrays, objects and nulls. Construct one with `Leaf::record(id, fields)`. Its Markdown projection is a `:::record` block containing a compact JSON object, using LF and a final newline. Only a byte-identical canonical record is imported as typed fields. Other components retain their exact text.
+
+```rust
+pub fn leaves(source: &str, ids: &BlockIdMap) -> Result<Vec<Leaf>, EditConflict>
+pub fn agent_view(source: &[Leaf], options: AgentViewOptions<'_>) -> Result<String, EditConflict>
+pub fn from_agent_view(base_source: &str, id_map: &BlockIdMap, edited_view: &str)
+    -> Result<TrackedEdit<Rewrite>, EditConflict>
+pub fn human_view(source: &[Leaf]) -> String
+```
+
+**The ordered leaves cover every byte of imported UTF-8 Markdown.** Each top-level block becomes one leaf, including separators. The list preserves the BOM, frontmatter, HTML comments, reference definitions, whitespace, Markdown delimiters, mixed line endings and the presence or absence of a final newline. Import needs a caller ID for every block. After import, `human_view(&leaves)` restores the exact source from the ordered leaves alone. An empty document needs no leaves.
+
+The agent view omits whitespace-only leaves and can select a subset. An edit therefore needs the base projection and its ID map. Generate HTML on demand with `render_html(&human_view(&document), options)`. Neither view needs a stored copy. Imported text leaves still contain their original Markdown delimiters for exact editing. The renderer reparses the generated Markdown and shows records as ordinary components. The existing storage adapters still take strings. This module adds no persistence or storage migration.
+
+### Agent format
+
+Fields are tab-separated. The handle table comes first, then the write guard, then the editable outline and content. This example abbreviates the guard and shows literal tabs.
+
+```text
+$0	https://example.org/reference/guide
+!<64 hex digits>
+h2	plan	Plan
+prose	goal	Read $0
+table	modes	Name	Default
+	cache	true
+```
+
+Headings appear only in the outline, with the level in the kind. Remaining leaves follow document order. Single leaves begin with kind, caller ID and a payload. A table has one header row and tab-prefixed data rows. Markdown alignment and padding are retained in the base. A single record uses compact JSON. Line feeds, carriage returns, tabs and backslashes inside fields use `\n`, `\r`, `\t` and `\`. Literal dollars become `$$`. Long paths, URLs and digests use zero-based handles. Handle values are literal and never recursively expanded.
+
+Consecutive selected records with the same nonempty field names share one header. The first column, `record.id`, holds the caller ID. Each row is a separate leaf. The run ends at a blank line or the end of the response.
+
+```text
+record.id	default	enabled
+cache	local	=true
+network	==literal	=false
+```
+
+Strings appear directly. An initial `=` introduces a JSON value. Double a leading literal equals sign, as in `==literal` for the string `=literal`. For example, `null` is a string and `=null` is JSON null. Repeated cells can use handles when sharing a declaration saves bytes. Keep the columns unchanged and edit individual cells. The budget can stop between record rows, while a Markdown table remains a single leaf.
+
+Use `AgentViewOptions::default()` for the whole document. Combine `leaf_ids` and `section` to intersect the selection. Section IDs use the existing literal level-two split. The section at a leaf's start owns it. The tighter of `max_bytes` and `4 * max_tokens` applies, including handle declarations and guard. A truncated view ends with a line such as `!cut remaining=2 cursor=3`. Both counts are in selected leaves, in outline-first order. Pass the cursor as `AgentViewOptions.cursor` with the same revision and filters to resume. The default cursor is zero. The marker counts against the budget and the guard covers it. A view without the marker is complete for its selection. If no complete leaf and necessary marker fit, the call returns `BudgetTooSmall`. An empty selection is a no-op.
+
+Edit payloads only. Keep the handle definitions, guard, kinds, IDs, ordering and table shape intact. One SHA-256 guard binds the dictionary to each selected leaf's position, kind, full expected hash and length-delimited ID. This checks the snapshot, without repeating each digest in the response. It does not authenticate the writer. The inverse validates the base and all anchors before returning a single tracked rewrite with changes in source order. Use its returned source and preserved map to import the new revision. An unknown ID, stale base, changed guard, malformed view or ambiguous split fails the batch. Handle expansion has a cumulative byte limit of the input lengths plus the original IDs and 5 MiB.
+
+### Public npm benchmark
+
+Run `cargo run --example npm_agent_view` from this crate. The example looks for a local npm installation on PATH and reads only `docs/content/using-npm/config.md`. Pass the npm docs directory as the first argument to select a specific installation. It never starts npm or downloads anything.
+
+The fixed question set for a given printed source hash is every option with a Default item, including deprecated options, blank defaults and wrapped lines. Each query asks for that option's default and a citation. Each strategy counts a verified citation of the exact default item pinned to the source digest, plus LF. Whole counts the full source. Outline plus section counts every Markdown heading and the requested option's heading through the start of the next peer or parent. These are npm's level-four option sections. Leaf uses an exact option-key lookup in a prebuilt map, returning the list leaf with its original evidence, ID, guard and handles. The reader never downloads the whole map. Index construction, query text, transport framing and answer generation are excluded. The example checks the extracted value and citation mechanically. It does not test a model's accuracy.
+
+Percentiles use nearest ranks. Each ratio divides the whole-document bytes at that percentile by the strategy's bytes. The separate format comparison stores the same sorted option/default pairs only, with continuation lines joined by spaces and values kept as strings. It compares Markdown bullets, a compact JSON object, quoted YAML, a TSV header plus rows and the editable agent view of one typed record per option. A fixed synthetic corpus checks the editable size against every baseline. The installed npm benchmark prints measurements without a size assertion because the corpus changes between releases. For tiny runs or unique cells the fixed write guard can outweigh compression. Bytes are primary. Token estimates use `ceil(UTF-8 bytes / 4)`. No tokenizer runs.
