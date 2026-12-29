@@ -69,7 +69,8 @@ export async function replayUpdates(
   let state = base;
   const applied: UpdateRow[] = [];
   const invalid: UpdateRow[] = [];
-  let remaining = incoming ? [incoming, ...rows] : rows;
+  // A new writer cannot displace an older edit by reusing its operation IDs.
+  let remaining = incoming ? [...rows, incoming] : rows;
   while (remaining.length) {
     const pending: UpdateRow[] = [];
     for (let i = 0; i < remaining.length;) {
@@ -104,7 +105,10 @@ export async function replayUpdates(
           }
           const message = err instanceof Error ? err.message : String(err);
           if (!message.startsWith('Invalid Loro update:')) throw err;
-          if (row === incoming) throw new InvalidCrdtUpdate(message);
+          if (row === incoming || (incoming && applied.includes(incoming) &&
+            message === 'Invalid Loro update: conflicting peer history')) {
+            throw new InvalidCrdtUpdate(message);
+          }
           invalid.push(row);
         }
       }

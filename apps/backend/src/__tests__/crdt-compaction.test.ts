@@ -57,7 +57,7 @@ before(async () => {
     for (const name of ['20260418220000_rls_documents', '20260418250000_rls_crdt_tables', '20260418260000_rls_remaining_tables']) {
       const file = new URL(`../db/migrations-pg/${name}/migration.sql`, import.meta.url);
       statements.push(...readFileSync(file, 'utf8').split('--> statement-breakpoint').filter(stmt =>
-        /(?:ALTER TABLE|ON) (?:documents|document_roles|section_crdt_states|section_crdt_updates)\b/.test(stmt)));
+        /(?:ALTER TABLE|CREATE POLICY \w+ ON) (?:documents|document_roles|section_crdt_states|section_crdt_updates)\b/.test(stmt)));
     }
   }
   const migration = new URL(`../db/migrations${pg ? '-pg' : ''}/20261228000000_crdt_pending/migration.sql`, import.meta.url);
@@ -123,6 +123,19 @@ it('quarantines a reused peer counter instead of pruning a different edit', asyn
   };
   const left = edit('L');
   const right = edit('R');
+  await seed('older-edit', [left]);
+  await assert.rejects(persistCrdtUpdate('doc', 'older-edit', right, 'owner'), /conflicting peer history/);
+  assert.deepEqual(await retained('older-edit'), [left]);
+  assert.equal(await compactSection('doc', 'older-edit'), 1);
+  assert.equal((await read('older-edit')).text, 'Loriginal');
+  // Even if a new snapshot supplies the missing base and a competing ID,
+  // the earlier acknowledgement must remain recoverable.
+  await assert.rejects(persistCrdtUpdate('doc', 'orphan-collision', left, 'owner'), PendingCrdtUpdate);
+  await assert.rejects(persistCrdtUpdate('doc', 'orphan-collision', crdt_apply_update(base, right), 'owner'),
+    /conflicting peer history/);
+  assert.deepEqual(await retained('orphan-collision'), [left]);
+  const healed = await persistCrdtUpdate('doc', 'orphan-collision', base, 'owner');
+  assert.equal(crdt_get_text(healed.newState), 'Loriginal');
   await seed('collision', [left, right]);
   assert.equal(await compactSection('doc', 'collision'), 1);
   assert.equal((await read('collision')).text, 'Loriginal');

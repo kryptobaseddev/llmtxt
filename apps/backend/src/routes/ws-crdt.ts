@@ -10,10 +10,10 @@
  * Auth (T197):
  *   - Accepts Bearer token via `?token=<key>` query param (same pattern as ws.ts).
  *   - Also accepts session cookie (passed through upgrade headers).
- *   - Viewers (read-only) who request the write subprotocol are rejected 4403.
+ *   - Viewers can subscribe. Write permission is checked on each mutation.
  *   - Unauthenticated connections: close 4401.
  *   - Authorized with editor+ role (document owner counts as editor):
- *     - Currently: any authenticated user can edit (RBAC future work).
+ *     - Only the authenticated owner can currently write.
  *     - Owner is determined by document.ownerId === user.id.
  *
  * Loro sync protocol (T392, spec P1 §3.2):
@@ -28,7 +28,7 @@
  *       0x04 = AwarenessRelay (raw relay, unchanged from T256)
  *
  *   On connect:
- *     1. Load consolidated state from backendCore.getCrdtState.
+ *     1. Load consolidated state in the authenticated context.
  *     2. Apply any pending updates from section_crdt_updates.
  *     3. Send SyncStep1 [0x01 | serverVersionVector] to client.
  *
@@ -39,6 +39,7 @@
  *
  *   On receive Update (0x03) from client:
  *     - Persist update via backendCore.applyCrdtUpdate (write-before-broadcast).
+ *     - An applied Update gets a matching SHA-256 receipt.
  *     - JSON status pending_dependencies means stored but not applied.
  *       pending_limit means refused. Both include stored/applied and are
  *       followed by SyncStep1 so the writer can supply missing history.
@@ -543,11 +544,6 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 						return;
 					}
 
-					if (msgType === MSG_UPDATE) {
-						socket.send(Buffer.from(JSON.stringify({
-							type: "crdt_status", status: "applied", stored: true, applied: true, updateHash: hashBlob(payload),
-						})));
-					}
 					broadcastLocal(slug, sid, broadcast, user.id);
 
 					// Publish to Redis/EventEmitter for cross-instance delivery (T199)
@@ -557,6 +553,11 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 							"[ws-crdt] pubsub publish failed (non-fatal)",
 						);
 					});
+					if (msgType === MSG_UPDATE) {
+						socket.send(Buffer.from(JSON.stringify({
+							type: "crdt_status", status: "applied", stored: true, applied: true, updateHash: hashBlob(payload),
+						})));
+					}
 				} else if (msgType === MSG_AWARENESS_RELAY) {
 					// Awareness message (0x04): relay raw bytes to all other peers.
 					// Update presence registry (no server-side awareness decode).
