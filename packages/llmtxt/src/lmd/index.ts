@@ -134,6 +134,7 @@ export type DiagnosticCode =
   | 'unsafeUrl'
   | 'cycle'
   | 'depthLimit'
+  | 'embedLimit'
   | 'byteLimit'
   | 'unknownView'
   | 'zeroWidth'
@@ -146,7 +147,7 @@ export interface Diagnostic {
   code: DiagnosticCode;
   /** Canonical address of the expanded document it occurred in, if not the input. */
   address: string | null;
-  /** Location of the problem. */
+  /** Location in the input, or in the selected part of the document at `address`. */
   span: Span;
   /** Line of the problem. */
   line: number;
@@ -167,14 +168,6 @@ export interface ResolvedDocument {
  * not exist or that the reader may not see. Leave out what was not fetched yet.
  */
 export type ResolvedDocuments = Record<string, ResolvedDocument | null>;
-
-/** A reference that was needed but is not in {@link ResolvedDocuments}. */
-export interface MissingReference {
-  /** Key to add to {@link ResolvedDocuments}. */
-  address: string;
-  /** Syntax that needed it. Only an `embed` uses the text of the document. */
-  kind: ReferenceKind;
-}
 
 /** How an embed shows its document. */
 export type View = 'full' | 'outline' | 'summary' | 'card';
@@ -203,12 +196,12 @@ export interface Source {
 export interface Expanded {
   /** The text, in which unresolved embeds remain as written. */
   text: string;
-  /** Embeds that were not expanded. Spans are in UTF-8 bytes. */
+  /** Embeds that were not expanded. */
   diagnostics: Diagnostic[];
   /** Unique documents used, in order of first use. */
   sources: Source[];
-  /** References to fetch before calling again, sorted by address. */
-  missing: MissingReference[];
+  /** Sorted addresses that were needed but are not in `resolved`. */
+  missing: string[];
 }
 
 /** Options for {@link renderHtml}. */
@@ -223,6 +216,11 @@ export interface RenderOptions {
   embedUrlTemplate?: string;
   /** HTTP(S) URL against which relative links and images are resolved. */
   baseUrl?: string;
+  /**
+   * Maximum size of the source, and of its expansion, in UTF-8 bytes. A larger
+   * source returns empty HTML and a `byteLimit` diagnostic. Defaults to 5 MiB.
+   */
+  maxBytes?: number;
   /** Whether to fill {@link Rendered.toc}. Defaults to `false`. */
   toc?: boolean;
 }
@@ -243,19 +241,16 @@ export interface Rendered {
   html: string;
   /** Headings in document order, if requested. */
   toc: TocEntry[];
-  /**
-   * Hidden characters, unsafe URLs and unresolved references. Spans are in
-   * UTF-8 bytes and may refer to the expanded text.
-   */
+  /** Hidden characters, unsafe URLs, exceeded limits and unresolved references. */
   diagnostics: Diagnostic[];
   /** The frontmatter of the input in UTF-8 bytes. It is not in the HTML. */
   frontmatter: Span | null;
-  /** Title as plain text, from the frontmatter or the first heading. */
+  /** Title from the frontmatter or first heading. Escape it before inserting it into HTML. */
   title: string | null;
-  /** Summary as plain text, from the frontmatter. */
+  /** Summary from the frontmatter. Escape it before inserting it into HTML. */
   summary: string | null;
-  /** References to fetch before calling again. Empty without `resolved`. */
-  missing: MissingReference[];
+  /** Sorted addresses that were needed but are not in `resolved`, if given. */
+  missing: string[];
 }
 
 /** A document of a corpus, as a pair of unique address and source. */
@@ -346,7 +341,8 @@ export function expand(source: string, options: ExpandOptions = {}): Expanded {
  * @remarks
  * With `resolved`, use the same loop as for {@link expand}. Start with an empty
  * object to learn what is needed. Links, mentions and tags are looked up too,
- * so that unavailable ones can be marked.
+ * so that unavailable ones can be marked. Always supply whole documents,
+ * because an embed may use the same address as a link.
  *
  * @param source - The document.
  * @param options - Fetched documents and URL settings.

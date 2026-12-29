@@ -1,8 +1,6 @@
 //! JSON bindings for JavaScript hosts. Strings cross the boundary, and an async
 //! host answers the `missing` list instead of supplying a resolver callback.
-use super::{
-    ExpandOptions, LmdDoc, Reference, ReferenceKind, RenderOptions, Resolution, Resolver, Span,
-};
+use super::{ExpandOptions, LmdDoc, Reference, RenderOptions, Resolution, Resolver, Span};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +26,7 @@ pub fn lmd_lint(source: &str, offsets: &str) -> Result<String, String> {
 }
 
 /// Expand embeds from the `resolved` map in `options_json`. The result also
-/// lists the `missing` references that the map did not mention.
+/// lists the `missing` addresses that the map did not mention.
 #[wasm_bindgen]
 pub fn lmd_expand(source: &str, options_json: &str) -> Result<String, String> {
     let input: ExpandInput = parse(options_json)?;
@@ -46,15 +44,15 @@ pub fn lmd_expand(source: &str, options_json: &str) -> Result<String, String> {
 pub fn lmd_render_html(source: &str, options_json: &str) -> Result<String, String> {
     let input: RenderInput = parse(options_json)?;
     let resolver = input.resolved.map(Supplied::new);
-    let result = super::render_html(
-        source,
-        RenderOptions {
-            resolver: resolver.as_ref().map(|r| r as &dyn Resolver),
-            embed_url_template: input.embed_url_template.as_deref(),
-            base_url: input.base_url.as_deref(),
-            include_toc: input.toc,
-        },
-    );
+    let defaults = RenderOptions::default();
+    let options = RenderOptions {
+        resolver: resolver.as_ref().map(|r| r as &dyn Resolver),
+        embed_url_template: input.embed_url_template.as_deref(),
+        base_url: input.base_url.as_deref(),
+        include_toc: input.toc,
+        max_source_bytes: input.max_bytes.unwrap_or(defaults.max_source_bytes),
+    };
+    let result = super::render_html(source, options);
     json(&WithMissing {
         result,
         missing: resolver.map_or_else(BTreeSet::new, |r| r.missing.into_inner()),
@@ -100,25 +98,20 @@ struct RenderInput {
     resolved: Option<Documents>,
     embed_url_template: Option<String>,
     base_url: Option<String>,
+    max_bytes: Option<usize>,
     toc: bool,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct MissingReference {
-    address: String,
-    kind: ReferenceKind,
 }
 
 #[derive(Serialize)]
 struct WithMissing<T> {
     #[serde(flatten)]
     result: T,
-    missing: BTreeSet<MissingReference>,
+    missing: BTreeSet<String>,
 }
 
 struct Supplied {
     docs: Documents,
-    missing: RefCell<BTreeSet<MissingReference>>,
+    missing: RefCell<BTreeSet<String>>,
 }
 
 impl Supplied {
@@ -140,10 +133,8 @@ impl Resolver for Supplied {
             },
             Some(None) => Resolution::Missing,
             None => {
-                self.missing.borrow_mut().insert(MissingReference {
-                    address: reference.address.to_owned(),
-                    kind: reference.kind,
-                });
+                let mut missing = self.missing.borrow_mut();
+                missing.insert(reference.address.to_owned());
                 Resolution::Missing
             }
         }
@@ -267,10 +258,7 @@ mod tests {
         let result = run(r#"{"resolved":{"b":null}}"#);
         assert_eq!(result["text"], "![[a]] ![[b]]");
         assert_eq!(result["diagnostics"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            result["missing"],
-            serde_json::json!([{"address": "a", "kind": "embed"}])
-        );
+        assert_eq!(result["missing"], serde_json::json!(["a"]));
         let a = r#"{"text":"A","address":"a","hash":"h"}"#;
         let result = run(&format!(r#"{{"resolved":{{"a":{a},"b":null}}}}"#));
         assert_eq!(result["text"], "A ![[b]]");

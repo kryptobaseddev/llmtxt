@@ -86,7 +86,7 @@ describe('lmd expand', () => {
     const source = 'See ![[a]] and [[link]].';
     const first = expand(source);
     assert.equal(first.text, source);
-    assert.deepEqual(first.missing, [{ address: 'a', kind: 'embed' }]);
+    assert.deepEqual(first.missing, ['a']);
     assert.deepEqual(first.diagnostics.map((d) => d.code), ['missing']);
 
     const second = expand(source, { resolved: { a: doc('a', 'text') } });
@@ -138,20 +138,23 @@ describe('lmd renderHtml', () => {
 
   it('returns metadata and a table of contents', () => {
     const page = renderHtml('---\nsummary: Short\n---\n## Notes\n', { toc: true });
-    assert.deepEqual(page.toc, [{ level: 2, id: 'h-notes', title: 'Notes' }]);
+    assert.deepEqual(page.toc, [{ level: 2, id: 'lmd-h-notes', title: 'Notes' }]);
     assert.equal(page.title, 'Notes');
     assert.equal(page.summary, 'Short');
     assert.deepEqual(page.frontmatter, { start: 0, end: 23 });
+  });
+
+  it('rejects a source over the byte budget', () => {
+    const page = renderHtml('🍎🍎', { maxBytes: 7 });
+    assert.equal(page.html, '');
+    assert.deepEqual(page.diagnostics.map((d) => d.code), ['byteLimit']);
   });
 
   it('asks for references only when a resolved map is given', () => {
     const source = '[[link]]\n\n![[a]]\n';
     assert.deepEqual(renderHtml(source).missing, []);
     const first = renderHtml(source, { resolved: {} });
-    assert.deepEqual(first.missing, [
-      { address: 'a', kind: 'embed' },
-      { address: 'link', kind: 'link' },
-    ]);
+    assert.deepEqual(first.missing, ['a', 'link']);
     assert.ok(first.html.includes('lmd-missing'));
     const second = renderHtml(source, {
       resolved: { a: doc('a', '**Bold**'), link: doc('link', '') },
