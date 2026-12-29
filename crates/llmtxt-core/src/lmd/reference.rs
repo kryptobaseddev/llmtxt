@@ -1,5 +1,5 @@
 use super::scan::{letter_or_number, name};
-use super::{Passage, citations::valid_revision};
+use super::{Passage, citations::pin};
 use super::{Reference, ReferenceKind, Span};
 
 fn escaped(before: &str) -> bool {
@@ -96,24 +96,19 @@ pub(super) fn references<'a>(
             continue;
         }
         pos = inner + end + 2;
-        let (address, passage) = match address.split_once('~') {
-            Some((pin, raw)) if pin.contains('@') => {
-                let Some(passage) = Passage::parse(raw, address_start + pin.len() + 1) else {
-                    continue;
-                };
-                (pin, Some(passage))
-            }
-            Some((_, raw)) if raw.matches(':').count() >= 2 => continue,
-            _ => (address, None),
-        };
-        let (base, revision) = match address.rsplit_once('@') {
-            Some((base, rev)) if valid_revision(base, rev) => (base, Some(rev)),
-            Some((base, rev)) if passage.is_none() && super::citations::ordinary_at(base, rev) => {
-                (address, None)
-            }
-            Some(_) => continue,
-            None => (address, None),
-        };
+        // Only a complete checked citation consumes a suffix. All other
+        // addresses retain the ordinary LMD target and revision grammar.
+        let (address, passage) = address
+            .split_once('~')
+            .filter(|(a, _)| fragment.is_none() && pin(a).is_some())
+            .and_then(|(a, raw)| {
+                Passage::parse(raw, address_start + a.len() + 1).map(|passage| (a, Some(passage)))
+            })
+            .unwrap_or((address, None));
+        let (base, revision) = address
+            .rsplit_once('@')
+            .filter(|(t, r)| !t.is_empty() && name(r))
+            .map_or((address, None), |(t, r)| (t, Some(r)));
         let (scheme, target) = base
             .split_once(':')
             .filter(|(s, t)| name(s) && !t.is_empty())
@@ -159,9 +154,6 @@ pub(super) fn references<'a>(
             span: start..pos,
             line,
         };
-        if reference.passage.is_some() && (reference.akb_pin().is_none() || fragment.is_some()) {
-            continue;
-        }
         refs.push(reference);
     }
 }

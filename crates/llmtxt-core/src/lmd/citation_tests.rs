@@ -213,7 +213,7 @@ fn akb_pins_match_whole_tokens_and_decimal_digests_are_opaque() {
 }
 
 #[test]
-fn malformed_or_unsafe_pins_never_fall_back_to_unpinned_resolution() {
+fn invalid_pins_never_become_checked_citations_or_lose_their_suffix() {
     let resolver = Records::default();
     let digits = "1".repeat(64);
     let invalid = [
@@ -241,12 +241,13 @@ fn malformed_or_unsafe_pins_never_fall_back_to_unpinned_resolution() {
         format!("project:bad/extra/key@3~0:1:{digits}"),
     ];
     for address in invalid {
-        let input = format!("![[{address}]]");
-        assert!(scan(&input).references.is_empty(), "{address}");
-        assert_eq!(
-            expand(&input, &resolver, ExpandOptions::default()).text,
-            input
+        let input = format!("[[{address}]]");
+        let doc = scan(&input);
+        assert!(
+            matches!(doc.references.as_slice(), [r] if r.address == address && r.akb_pin().is_none() && r.passage.is_none()),
+            "{address}"
         );
+        assert!(check_citations(&input, &resolver).next().is_none());
         assert_eq!(cite(&address, "ok", 0..2), Err(CiteError::InvalidAddress));
     }
     assert_eq!((resolver.ordinary.get(), resolver.checked.get()), (0, 0));
@@ -294,27 +295,78 @@ fn cite_uses_exact_block_bytes_and_reports_source_spans_in_both_units() {
     }
 }
 
+fn assert_ordinary(address: &str) {
+    let input = format!("[[{address}]]");
+    // Legacy wikilinks split only the last name-like suffix, with any first character.
+    let (base, revision) = address
+        .rsplit_once('@')
+        .filter(|(base, suffix)| {
+            !base.is_empty()
+                && !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+        .map_or((address, None), |(base, suffix)| (base, Some(suffix)));
+    let (scheme, target) = base
+        .split_once(':')
+        .filter(|(s, t)| !t.is_empty() && s.chars().all(char::is_alphabetic))
+        .map_or((None, base), |(s, t)| (Some(s), t));
+    let doc = scan(&input);
+    assert_eq!(doc.references.len(), 1, "{address}");
+    let r = &doc.references[0];
+    assert_eq!(
+        (r.kind, r.address, r.scheme, r.target, r.revision),
+        (ReferenceKind::Link, address, scheme, target, revision)
+    );
+    assert!(r.akb_pin().is_none() && r.passage.is_none(), "{address}");
+    assert_eq!(graph(&[("doc", &input)]).edges[0].to, address);
+    let edited = rewrite_references_in(
+        &input,
+        ReferenceKind::Link,
+        scheme,
+        &BTreeMap::from([(target, "next")]),
+    )
+    .unwrap();
+    let mut wanted = input.clone();
+    wanted.replace_range(r.target_span.clone(), "next");
+    assert_eq!(edited.source, wanted);
+    let html = render_html(&input, RenderOptions::default()).html;
+    assert!(html.contains("class=\"lmd-ref\"") && html.contains(&format!(">{address}</a>")));
+    assert!(html.contains(&format!("data-target=\"{target}\"")));
+}
+
 #[test]
 fn ordinary_at_links_survive_scan_graph_rewrite_and_render() {
-    for target in ["user@example.com", "@alice", "my doc@3", "pkg@1.2"] {
-        let input = format!("[[{target}]]");
-        let doc = scan(&input);
-        assert_eq!(doc.references.len(), 1, "{target}");
-        let r = &doc.references[0];
-        assert_eq!(
-            (r.kind, r.target, r.revision),
-            (ReferenceKind::Link, target, None)
-        );
-        assert_eq!(graph(&[("doc", &input)]).edges.len(), 1);
-        assert_eq!(
-            rewrite_references(&input, &BTreeMap::from([(target, "new")])).source,
-            "[[new]]"
-        );
-        assert!(
-            render_html(&input, RenderOptions::default())
-                .html
-                .contains("class=\"lmd-ref\"")
-        );
+    for target in [
+        "user@example.com",
+        "@alice",
+        "my doc@3",
+        "pkg@1.2",
+        "doc@58e1a",
+        "icon@2x",
+        "release@2024-01-01",
+    ] {
+        assert_ordinary(target);
+    }
+}
+
+#[test]
+fn non_pin_suffixes_preserve_the_legacy_wikilink_grammar() {
+    for base in [
+        "a",
+        "x y",
+        "project:q/key",
+        "ref:key",
+        "other:key",
+        "a@b",
+        "",
+    ] {
+        for first in ["0", "1", "8", "a", "-", "_", ".", "+", "🦀", "@"] {
+            for tail in ["x", "a1", "-01", ".2", "~0:1:partial", "@tail", "/x", "ß"] {
+                assert_ordinary(&format!("{base}@{first}{tail}"));
+            }
+        }
     }
 }
 
