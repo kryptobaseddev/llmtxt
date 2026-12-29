@@ -26,5 +26,14 @@
       "h-i-stanbul",
       "h-literal"
     ]
+  },
+  {
+    "source": "intro\r## Hidden\r\n## A\rB\n## A\rB\r\n## 東京\r## ignored\n",
+    "ids": [
+      "s0",
+      "h-a-b",
+      "h-a-b~2",
+      "h-東京-ignored"
+    ]
   }
 ]

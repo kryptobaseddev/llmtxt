@@ -6,6 +6,20 @@ Import `llmtxt_core::lmd`. The scanner borrows the original UTF-8 text. A `Span`
 
 ```rust
 pub fn scan(source: &str) -> LmdDoc<'_>
+pub fn scan_utf16(source: &str) -> LmdDoc<'_>
+pub fn edit_section(source: &str, section_id: &str, new_text: &str, expected_sha256: &str)
+    -> Result<SectionEdit, EditConflict>
+pub fn edit_block(source: &str, block_id: &str, new_text: &str, expected_sha256: &str)
+    -> Result<SectionEdit, EditConflict>
+pub fn edit_block_at(source: &str, span: Span, new_text: &str, expected_sha256: &str)
+    -> Result<SectionEdit, EditConflict>
+pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
+    source: &str, kind: ReferenceKind, scheme: Option<&str>, mapping: &BTreeMap<K, V>
+) -> Result<Rewrite, EditConflict>
+pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
+    source: &str, mapping: &BTreeMap<K, V>
+) -> Rewrite
+pub fn component_manifest(source: &str) -> ComponentManifest<'_>
 pub fn lint(source: &str) -> Vec<Diagnostic>
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered
@@ -14,9 +28,31 @@ pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String
 pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 ```
 
-`scan` returns `frontmatter`, `sections`, `headings`, `references`, `block_ids`, `components` and `first_paragraph`. Only the section spans partition the entire source. CLEO splits at every literal `## ` line, even inside code. A preamble has ID `s0`. Headings such as `## Plan` yield `h-plan`, then `h-plan~2` on repetition. Each section keeps its trailing newline.
+`scan` returns `frontmatter`, `sections`, `blocks`, `fences`, `headings`, `references`, `block_ids`, `components` and `first_paragraph`. Sections and top-level blocks each partition the entire source. CLEO splits on LF alone, at every literal `## ` line, even inside code. Lone CR stays in the section title used for slugging. Markdown and diagnostic line numbers still recognize lone CR. A preamble has ID `s0`. Headings such as `## Plan` yield `h-plan`, then `h-plan~2` on repetition. Each section keeps its trailing newline.
 
 `lint` reports hidden controls and noninitial BOMs. Each `Diagnostic` carries `code`, `span`, `line` and an optional enclosing document `address`.
+
+## Editing
+
+`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
+
+Top-level blocks include paragraphs, headings, lists, tables, block quotes, thematic breaks, frontmatter, HTML, fenced code, components and `cleo-html`. A list or quote owns its children. The `other` kind covers unclassified content such as indented code, standalone separators, a BOM and blank lines. Concatenating all block slices reconstructs the input exactly.
+
+The block ID is `b-` followed by its full SHA-256. Repeated identical blocks receive `~2`, `~3` and so on in document order. Moving a unique block or editing a different block preserves its ID. Editing its own bytes changes its ID. Inserting or removing an identical earlier copy can change the suffix. These generated IDs are separate from authored `^id` markers in `block_ids`.
+
+* A heading has `marker_span` for the opening hashes or Setext underline and `text_span` for the title.
+* Each reference has a whole `span`, a local `target_span` and optional `revision_span`, `fragment_span`, `label_span` and `view_span`. They slice to the corresponding values without the surrounding separators. The block fragment retains its caret.
+* Components and code fences expose `opening`, `body` and optional `closing` ranges. The opening line includes the info string or attributes and its line ending. An unclosed fence has no closer. A standalone CleoQuery occupies the opening range and has an empty body.
+
+`edit_section` replaces the entire section, including its heading and line endings, after checking its current SHA-256. A nonempty replacement before another section must end with LF or CRLF, otherwise the edit returns `MissingSectionNewline`. Deletion and the final section need no terminator. The result contains `source`, `old_span` and `new_span`. On `UnknownSection` or `HashMismatch { current_sha256 }` no edit is applied.
+
+`edit_block` refuses every duplicate hash ID, including the first occurrence, with `Ambiguous`. Supply a complete current block span to `edit_block_at` to choose a specific copy. Both verify the expected SHA-256.
+
+`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. The two-argument convenience call returns the original text and no changes on rejection. The scoped call reports `InvalidTarget` with the offending source span.
+
+`component_manifest` provides the scanner's component declarations, all reference occurrences as `unresolved_references`, and source provenance (`sha256`, `bytes`). It never resolves a target, fetches data or executes a component.
+
+The [fixture manifest](fixtures/manifest.json) lists versioned raw sources and their complete JSON scans in both offset modes. Read each source as bytes, then decode UTF-8 **without stripping the BOM or converting newlines**. JSON field names use camel case. ASCII inputs share one expectation for both modes.
 
 ## Worked example
 
