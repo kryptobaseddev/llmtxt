@@ -39,6 +39,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 import { AgentIdentity } from '../identity.js';
 import { SyncEngine, type PeerInfo, type PeerRegistry } from '../mesh/sync-engine.js';
@@ -72,20 +73,6 @@ function rmDir(dir: string): void {
 
 function sockPath(dir: string, idx: number): string {
   return path.join(dir, `peer-${idx}.sock`);
-}
-
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = tmpDir('probe');
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await b.open();
-    return b.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    try { await b.close(); } catch { /* ignore */ }
-    rmDir(dir);
-  }
 }
 
 /**
@@ -203,7 +190,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
     // Phase 2: create nodes (backend + transport + registry).
     for (let i = 0; i < PEER_COUNT; i++) {
       const dir = tmpDir(`peer${i}`);
-      const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+      const backend = crrBackend(dir);
       await backend.open();
 
       const sp = sockPath(sockDir, i);
@@ -280,8 +267,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A1] Write phase ────────────────────────────────────────────────────────
 
-  it('[A1] each of 5 peers writes 20 documents independently (100 total before sync)', async () => {
-    if (!crSqliteAvail) return;
+  it('[A1] each of 5 peers writes 20 documents independently (100 total before sync)', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     for (let i = 0; i < PEER_COUNT; i++) {
       const node = peers[i]!;
@@ -306,8 +293,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A2] Sync convergence ───────────────────────────────────────────────────
 
-  it('[A2] after 3 sync rounds all 5 peers converge to 100 documents', async () => {
-    if (!crSqliteAvail) return;
+  it('[A2] after 3 sync rounds all 5 peers converge to 100 documents', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Allow SYNC_ROUNDS full sync cycles at SYNC_INTERVAL_MS each.
     // Each cycle: all peers broadcast to all others; total mesh coverage
@@ -329,8 +316,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A3] Hash convergence ───────────────────────────────────────────────────
 
-  it('[A3] all 5 databases produce identical SHA-256 of sorted id::title', async () => {
-    if (!crSqliteAvail) return;
+  it('[A3] all 5 databases produce identical SHA-256 of sorted id::title', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const fingerprints: string[] = [];
     for (let i = 0; i < PEER_COUNT; i++) {
@@ -349,8 +336,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A4] Reachability: every write is visible on every peer ────────────────
 
-  it('[A4] every document written by any peer is reachable on all 5 peers', async () => {
-    if (!crSqliteAvail) return;
+  it('[A4] every document written by any peer is reachable on all 5 peers', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Collect all expected titles.
     const expectedTitles = new Set<string>();
@@ -375,8 +362,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A5] Bytes-exchanged stats ─────────────────────────────────────────────
 
-  it('[A5] bytes-exchanged and sync-round stats are collected and non-zero', async () => {
-    if (!crSqliteAvail) return;
+  it('[A5] bytes-exchanged and sync-round stats are collected and non-zero', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     let totalSent = 0;
     let totalReceived = 0;
@@ -404,8 +391,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A6] Chaos: kill peer 3, survivors converge, peer 3 restarts ───────────
 
-  it('[A6] killing peer 3 does not corrupt peers 1,2,4,5; after restart peer 3 converges', async () => {
-    if (!crSqliteAvail) return;
+  it('[A6] killing peer 3 does not corrupt peers 1,2,4,5; after restart peer 3 converges', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const victim = peers[3]!;
     const survivors = peers.filter((_, i) => i !== 3);
@@ -521,10 +508,6 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
   // ── Smoke (no cr-sqlite) ────────────────────────────────────────────────────
 
   it('no-CRR smoke: LocalBackend opens cleanly when cr-sqlite absent', async () => {
-    if (crSqliteAvail) {
-      // cr-sqlite IS available — skip this smoke path.
-      return;
-    }
     const dir = tmpDir('nocrr');
     const b = new LocalBackend({
       storagePath: dir,

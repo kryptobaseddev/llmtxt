@@ -82,6 +82,14 @@ jobs:
           node --import tsx/esm --test src/__tests__/crdt-compaction.test.ts
           CRDT_PG_TEST_URL="$DATABASE_URL_PG" node --import tsx/esm --test src/__tests__/crdt-compaction.test.ts
 
+      # The 0.16.3 postinstall uses JSON import assertions removed in Node 24.
+      - name: Verify pinned cr-sqlite for the SDK replication fixture
+        run: |
+          curl -fsSL --retry 3 https://github.com/vlcn-io/cr-sqlite/releases/download/v0.16.3/crsqlite-linux-x86_64.zip -o "$RUNNER_TEMP/crsqlite.zip"
+          echo "8f6fd31a2be2ba8c3101aad067a504a2e63c8e9b51cc4ace786009c02e7ecbae  $RUNNER_TEMP/crsqlite.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/crsqlite.zip" crsqlite.so > "$RUNNER_TEMP/crsqlite.so"
+          echo "CRSQLITE_TEST_PATH=$RUNNER_TEMP/crsqlite.so" >> "$GITHUB_ENV"
+
       - name: SDK contract tests (LocalBackend + PostgresBackend)
         # DATABASE_URL_PG is set above via job-level env so both backends run.
         # LocalBackend always runs; PostgresBackend runs via the service container.

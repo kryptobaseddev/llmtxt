@@ -29,12 +29,13 @@
  *   - DR-P2-04 (owner mandate 2026-04-17)
  */
 
-import { describe, it, before, after } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 
 // ── Test helpers ───────────────────────────────────────────────────────────
@@ -50,60 +51,16 @@ async function cleanupBackend(backend: LocalBackend, dir: string): Promise<void>
 
 /** Open a backend and return it, with teardown recorded for after(). */
 async function openBackend(dir: string): Promise<LocalBackend> {
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+  const b = crrBackend(dir);
   await b.open();
   return b;
 }
 
-// ── Prerequisite probes ────────────────────────────────────────────────────
-
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = tmpDir();
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await b.open();
-    return b.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    await cleanupBackend(b, dir);
-  }
-}
-
-async function isCrdtWasmAvailable(): Promise<boolean> {
-  try {
-    const mod = await import('../crdt-primitives.js');
-    const probe = mod.crdt_make_state('probe');
-    return probe.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-// ── Suite: Loro merge correctness ──────────────────────────────────────────
-
 describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
-  let crSqliteAvail = false;
-  let crdtWasmAvail = false;
-
-  before(async () => {
-    crSqliteAvail = await isCrSqliteAvailable();
-    crdtWasmAvail = await isCrdtWasmAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — Loro+crsqlite tests will skip');
-    }
-    if (!crdtWasmAvail) {
-      console.log('[SKIP] crdt-primitives WASM not available — Loro+crsqlite tests will skip');
-    }
-  });
-
   // A) ── Loro merge proof ──────────────────────────────────────────────────
 
-  it('A) two agents write concurrent sections; merged blob contains text from both (Loro merge, not LWW)', async () => {
-    if (!crSqliteAvail || !crdtWasmAvail) {
-      console.log('[SKIP] prerequisites unavailable');
-      return;
-    }
+  it('A) two agents write concurrent sections; merged blob contains text from both (Loro merge, not LWW)', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const {
       crdt_make_state,
@@ -216,10 +173,6 @@ describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
   // B) ── LWW-disabled proof ────────────────────────────────────────────────
 
   it('B) PROOF: LWW overwrite on blob column WOULD lose text — confirming LWW is prohibited', async () => {
-    if (!crdtWasmAvail) {
-      console.log('[SKIP] crdt-primitives WASM unavailable — skipping LWW-prohibited proof');
-      return;
-    }
 
     // This test simulates the PROHIBITED LWW path entirely in-memory, WITHOUT
     // calling applyChanges, to demonstrate that LWW would lose data.
@@ -282,11 +235,8 @@ describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
 
   // C) ── Convergence: identical bytes on both sides ─────────────────────────
 
-  it('C) two agents editing the same section converge to identical bytes after bidirectional sync', async () => {
-    if (!crSqliteAvail || !crdtWasmAvail) {
-      console.log('[SKIP] prerequisites unavailable');
-      return;
-    }
+  it('C) two agents editing the same section converge to identical bytes after bidirectional sync', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const {
       crdt_make_state,
@@ -379,17 +329,13 @@ describe('loro-crsqlite: crdt_state merge via Loro (DR-P2-04)', () => {
 // ── Suite: applyChanges with no crdt_state rows (regression guard) ─────────
 
 describe('loro-crsqlite: applyChanges non-crdt_state rows still work (LWW path)', () => {
-  it('non-crdt_state columns use LWW normally after changeset exchange', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available');
-      return;
-    }
+  it('non-crdt_state columns use LWW normally after changeset exchange', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dirA = tmpDir();
     const dirB = tmpDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
 

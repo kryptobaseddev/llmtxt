@@ -29,6 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 import { crdt_get_text, crdt_make_incremental_update, crdt_make_state } from '../crdt-primitives.js';
 
@@ -142,42 +143,12 @@ describe('LocalBackend.hasCRR — invalid crsqliteExtPath', () => {
 // ---------------------------------------------------------------------------
 
 describe('LocalBackend.hasCRR — package present (conditional)', () => {
-  it('hasCRR is true when @vlcn.io/crsqlite is installed and ext loads', async () => {
-    // Two-stage availability check:
-    // 1. Can the JS package be imported? (package installed)
-    // 2. Can the native .so extension actually load? (binary present for this platform)
-    // Both must be true to run the positive assertion. Either failure = graceful skip.
-
-    let packageAvailable = false;
-    try {
-      await import('@vlcn.io/crsqlite');
-      packageAvailable = true;
-    } catch {
-      // package not installed — skip
-    }
-
-    if (!packageAvailable) {
-      console.log(
-        '[SKIP] @vlcn.io/crsqlite not installed — skipping hasCRR=true assertion'
-      );
-      return;
-    }
-
+  it('hasCRR is true on the native CRR fixture', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
     const dir = tmpDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     try {
       await backend.open();
-
-      // The package JS is present but the native .so may be absent in this env
-      // (e.g. CI without the platform binary). hasCRR reflects actual load success.
-      if (!backend.hasCRR) {
-        console.log(
-          '[SKIP] @vlcn.io/crsqlite JS package present but native extension failed ' +
-          'to load (missing .so for this platform) — skipping hasCRR=true assertion'
-        );
-        return;
-      }
-
       assert.strictEqual(backend.hasCRR, true, 'hasCRR should be true when extension loads');
 
       // Verify basic operation still works with CRR enabled
