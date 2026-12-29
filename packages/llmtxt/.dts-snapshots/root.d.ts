@@ -5,7 +5,7 @@
  * collaborative document lifecycle, versioning, and retrieval planning.
  * Provider-agnostic. Only external dependency: zod.
  */
-export { encodeBase62, decodeBase62, compress, decompress, zstdCompressBytes, zstdDecompressBytes, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
+export { encodeBase62, decodeBase62, compress, decompress, decompressBounded, zstdCompressBytes, zstdDecompressBytes, zstdDecompressBytesBounded, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
 export type { DiffResult, StructuredDiffLine, StructuredDiffResult } from './compression.js';
 export { validateJson, validateText, validateContent, autoValidate, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LINE_BYTES, } from './validation.js';
 export type { ValidationResult, ValidationError, ValidateContentOptions, } from './validation.js';

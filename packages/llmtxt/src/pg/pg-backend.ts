@@ -3320,7 +3320,7 @@ export class PostgresBackend implements Backend {
    *  1. Resolve slug → document row.
    *  2. listVersions() to find the latest version.
    *  3. getVersion() to get the full row (including compressedData).
-   *  4. Decompress compressedData → string content via the SDK decompress().
+   *  4. Decompress compressedData → string content via bounded SDK decompression.
    *
    * @throws {ExportError} DOC_NOT_FOUND when the slug does not resolve.
    * @throws {ExportError} VERSION_NOT_FOUND when the document has no versions.
@@ -3361,11 +3361,11 @@ export class PostgresBackend implements Backend {
       const buf = compressedData instanceof Buffer
         ? compressedData
         : Buffer.from(compressedData as ArrayBuffer);
-      // Use SDK decompress (Brotli/zstd via WASM).
-      const { decompress } = await import('llmtxt' as string) as unknown as {
-        decompress: (buf: Buffer) => Promise<string>;
+      // Use bounded SDK decompression (zstd/legacy zlib via WASM).
+      const { decompressBounded } = await import('llmtxt' as string) as unknown as {
+        decompressBounded: (buf: Buffer) => Promise<string>;
       };
-      content = await decompress(buf);
+      content = await decompressBounded(buf);
     } else {
       throw new ExportError('VERSION_NOT_FOUND', `Version content missing for ${slug}`);
     }

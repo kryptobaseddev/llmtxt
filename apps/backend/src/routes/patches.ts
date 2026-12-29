@@ -43,7 +43,7 @@ export async function patchRoutes(fastify: FastifyInstance) {
 
       // Decompress current content
       const currentContent = docRow.compressedData
-        ? (await import('llmtxt')).decompress(Buffer.from(docRow.compressedData as ArrayBuffer))
+        ? (await import('llmtxt')).decompressBounded(Buffer.from(docRow.compressedData as ArrayBuffer))
         : '';
 
       // Apply patch

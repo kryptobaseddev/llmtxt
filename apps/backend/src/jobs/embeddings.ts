@@ -20,7 +20,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { db, DATABASE_PROVIDER } from '../db/index.js';
 import { sectionEmbeddings } from '../db/schema-pg.js';
-import { decompress, generateOverview, hashContent } from 'llmtxt';
+import { decompressBounded, generateOverview, hashContent } from 'llmtxt';
 import { LocalOnnxEmbeddingProvider } from 'llmtxt/embeddings';
 
 // Singleton provider — lazy-loaded on first embed call
@@ -208,7 +208,7 @@ export async function backfillEmbeddings(limit = 50): Promise<number> {
             ? versionRow.compressed_data
             : Buffer.from(versionRow.compressed_data);
 
-        const content = await decompress(buf);
+        const content = await decompressBounded(buf);
         await computeAndStoreEmbeddings(row.id, content);
         processed++;
       } catch (docErr) {

@@ -7,7 +7,7 @@ import { db } from '../db/index.js';
 import { documents } from '../db/schema.js';
 import { generateOverview } from 'llmtxt/disclosure';
 import { rankBySimilarity } from 'llmtxt/similarity';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { canRead } from '../middleware/rbac.js';
 
 /** Register similarity route: GET /documents/:slug/similar?q=query&method=ngram&threshold=0 to rank document sections by similarity to a query. */
@@ -29,7 +29,7 @@ export async function similarityRoutes(fastify: FastifyInstance) {
       if (!doc.length) return reply.status(404).send({ error: 'Not Found' });
 
       const content = doc[0].compressedData
-        ? await decompress(Buffer.from(doc[0].compressedData as ArrayBuffer))
+        ? await decompressBounded(Buffer.from(doc[0].compressedData as ArrayBuffer))
         : '';
 
       const overview = generateOverview(content);

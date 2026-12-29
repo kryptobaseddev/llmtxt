@@ -11,7 +11,7 @@ import { documents } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import {
   compress,
-  decompress,
+  decompressBounded,
   generateId,
   hashContent,
   calculateCompressionRatio,
@@ -189,7 +189,7 @@ export async function versionRoutes(fastify: FastifyInstance) {
         const oldBuffer = doc.compressedData instanceof Buffer
           ? doc.compressedData
           : Buffer.from(doc.compressedData as ArrayBuffer);
-        const oldContent = await decompress(oldBuffer);
+        const oldContent = await decompressBounded(oldBuffer);
         const diff = structuredDiff(oldContent, content);
         tokensAdded = diff.addedTokens;
         tokensRemoved = diff.removedTokens;
@@ -351,7 +351,7 @@ export async function versionRoutes(fastify: FastifyInstance) {
       const compressedBuffer = version.compressedData instanceof Buffer
         ? version.compressedData
         : Buffer.from(version.compressedData as ArrayBuffer);
-      const content = await decompress(compressedBuffer);
+      const content = await decompressBounded(compressedBuffer);
 
       return reply.send({
         slug,
@@ -421,8 +421,8 @@ export async function versionRoutes(fastify: FastifyInstance) {
         ? toVersion.compressedData
         : Buffer.from(toVersion.compressedData as ArrayBuffer);
 
-      const fromContent = await decompress(fromBuffer);
-      const toContent = await decompress(toBuffer);
+      const fromContent = await decompressBounded(fromBuffer);
+      const toContent = await decompressBounded(toBuffer);
 
       // Use the portable Rust structured diff primitive
       const diff = structuredDiff(fromContent, toContent);
@@ -512,7 +512,7 @@ export async function versionRoutes(fastify: FastifyInstance) {
         const buf = row.compressedData instanceof Buffer
           ? row.compressedData
           : Buffer.from(row.compressedData as ArrayBuffer);
-        contentByVersion.set(num, await decompress(buf));
+        contentByVersion.set(num, await decompressBounded(buf));
       }
 
       const baseContent = contentByVersion.get(baseVersionNumber)!;
@@ -574,7 +574,7 @@ export async function versionRoutes(fastify: FastifyInstance) {
         const buffer = ver.compressedData instanceof Buffer
           ? ver.compressedData
           : Buffer.from(ver.compressedData as ArrayBuffer);
-        const content = await decompress(buffer);
+        const content = await decompressBounded(buffer);
 
         results.push({
           versionNumber: ver.versionNumber,

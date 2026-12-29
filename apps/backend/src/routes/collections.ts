@@ -15,7 +15,7 @@
  */
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { slugify, COLLECTION_EXPORT_SEPARATOR } from 'llmtxt';
 import { auth } from '../auth.js';
 
@@ -364,7 +364,7 @@ export async function collectionRoutes(fastify: FastifyInstance) {
             doc.compressedData instanceof Buffer
               ? doc.compressedData
               : Buffer.from(doc.compressedData as ArrayBuffer);
-          const content = await decompress(buf);
+          const content = await decompressBounded(buf);
           parts.push(`--- Document: ${doc.slug} ---\n${content}`);
           totalTokens += doc.tokenCount ?? 0;
           documentCount++;

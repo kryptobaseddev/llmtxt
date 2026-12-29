@@ -43,7 +43,7 @@ import {
 	webhooks,
 } from "../db/schema-pg.js";
 import { requireAuth } from "../middleware/auth.js";
-import { decompress, generateId } from "../utils/compression.js";
+import { decompressBounded, generateId } from "../utils/compression.js";
 
 // ── Helper: generate a base62 ID ────────────────────────────────────────────
 
@@ -196,7 +196,7 @@ export async function userDataRoutes(fastify: FastifyInstance): Promise<void> {
 							versionRows[0].compressedData instanceof Buffer
 								? versionRows[0].compressedData
 								: Buffer.from(versionRows[0].compressedData as ArrayBuffer);
-						content = await decompress(buf);
+						content = await decompressBounded(buf);
 					} catch {
 						content = "";
 					}

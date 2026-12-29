@@ -12,7 +12,7 @@ import { documents, versions, contributors } from '../db/schema.js';
 import { eq, and, desc } from 'drizzle-orm';
 import {
   compress,
-  decompress,
+  decompressBounded,
   generateId,
   hashContent,
 } from '../utils/compression.js';
@@ -166,7 +166,7 @@ export async function mergeRoutes(fastify: FastifyInstance) {
             row.compressedData instanceof Buffer
               ? row.compressedData
               : Buffer.from(row.compressedData as ArrayBuffer);
-          versionContentMap.set(num, await decompress(buf));
+          versionContentMap.set(num, await decompressBounded(buf));
         }
 
         // ── Map DB version numbers to 0-based indices for the WASM call ─────

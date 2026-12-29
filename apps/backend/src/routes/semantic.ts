@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { eq, and, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { documents, versions, approvals } from '../db/schema.js';
-import { decompress, structuredDiff } from '../utils/compression.js';
+import { decompressBounded, structuredDiff } from '../utils/compression.js';
 import { generateOverview } from 'llmtxt';
 import { createEmbeddingProvider } from '../utils/embeddings.js';
 import { canRead } from '../middleware/rbac.js';
@@ -95,7 +95,7 @@ async function decompressVersion(
     compressedData instanceof Buffer
       ? compressedData
       : Buffer.from(compressedData as ArrayBuffer);
-  return decompress(buf);
+  return decompressBounded(buf);
 }
 
 /** Fetch and decompress a specific document version. */

@@ -17,8 +17,10 @@ import { describe, it } from "node:test";
 import {
   compress,
   decompress,
+  decompressBounded,
   zstdCompressBytes,
   zstdDecompressBytes,
+  zstdDecompressBytesBounded,
 } from "../compression.js";
 
 // RFC 8478 §3.1.1 — 0xFD2FB528 in little-endian byte order
@@ -100,5 +102,53 @@ describe("zstdCompressBytes / zstdDecompressBytes (T752 raw binary API)", () => 
     const c = zstdCompressBytes(data);
     const d = zstdDecompressBytes(c);
     assert.strictEqual(d.length, 0);
+  });
+});
+
+describe("bounded decompression (T862)", () => {
+  it("rejects a large zero frame with a small cap", () => {
+    const compressed = zstdCompressBytes(new Uint8Array(8 * 1024 * 1024));
+    assert.throws(
+      () => zstdDecompressBytesBounded(compressed, 1024),
+      /exceeds 1024-byte limit/
+    );
+  });
+
+  it("accepts output exactly at the cap and rejects one byte over", () => {
+    const input = new Uint8Array(4096).fill(42);
+    const compressed = zstdCompressBytes(input);
+    assert.deepStrictEqual(
+      zstdDecompressBytesBounded(compressed, input.length),
+      input
+    );
+    assert.throws(() => zstdDecompressBytesBounded(compressed, input.length - 1));
+  });
+
+  it("rejects a truncated frame", () => {
+    const compressed = zstdCompressBytes(new Uint8Array(4096));
+    assert.throws(() =>
+      zstdDecompressBytesBounded(compressed.slice(0, -2), 4096)
+    );
+  });
+
+  it("bounds a frame whose declared content size is false", () => {
+    // A single-segment frame declaring zero bytes but containing a four-byte raw block.
+    const lyingFrame = new Uint8Array([
+      0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    assert.throws(
+      () => zstdDecompressBytesBounded(lyingFrame, 3),
+      /exceeds 3-byte limit/
+    );
+  });
+
+  it("bounds legacy zlib output and preserves valid round-trips", async () => {
+    const input = Buffer.from("legacy bounded zlib round-trip");
+    const compressed = zlib.deflateSync(input);
+    assert.strictEqual(await decompressBounded(compressed, input.length), input.toString());
+    await assert.rejects(decompressBounded(compressed, input.length - 1));
+
+    const large = zlib.deflateSync(Buffer.alloc(8 * 1024 * 1024));
+    await assert.rejects(decompressBounded(large, 1024), /exceeds 1024-byte limit/);
   });
 });

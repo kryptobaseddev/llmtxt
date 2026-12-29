@@ -14,7 +14,7 @@ import { documents, versions, contributors } from '../db/schema.js';
 import { eq, and, desc } from 'drizzle-orm';
 import {
   compress,
-  decompress,
+  decompressBounded,
   generateId,
   hashContent,
   calculateTokens,
@@ -53,7 +53,7 @@ async function decompressRow(row: { compressedData: unknown }): Promise<string> 
     row.compressedData instanceof Buffer
       ? row.compressedData
       : Buffer.from(row.compressedData as ArrayBuffer);
-  return decompress(buf);
+  return decompressBounded(buf);
 }
 
 // ── Version persistence helper ────────────────────────────────────────────────

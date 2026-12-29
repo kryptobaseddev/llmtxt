@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { eq, sql as drizzleSql } from 'drizzle-orm';
 import { db, DATABASE_PROVIDER } from '../db/index.js';
 import { documents } from '../db/schema.js';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { tfidfEmbedBatch, cosineSimilarity } from 'llmtxt';
 import { LocalOnnxEmbeddingProvider } from 'llmtxt/embeddings';
 import { canRead } from '../middleware/rbac.js';
@@ -329,7 +329,7 @@ export async function searchRoutes(fastify: FastifyInstance): Promise<void> {
           compressedData instanceof Buffer
             ? compressedData
             : Buffer.from(compressedData as ArrayBuffer);
-        const sourceContent = await decompress(buf);
+        const sourceContent = await decompressBounded(buf);
 
         const allDocs = await db
           .select({ id: documents.id, slug: documents.slug })

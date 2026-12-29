@@ -10,7 +10,7 @@ import { db } from '../db/index.js';
 // Schema type imports for access-stat update (infrastructure concern kept in route layer).
 import { documents } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
-import { decompress } from '../utils/compression.js';
+import { decompressBounded } from '../utils/compression.js';
 import { countTokens } from '../utils/tokenizer.js';
 import {
   generateOverview,
@@ -62,7 +62,7 @@ async function resolveDocument(
   const compressedBuffer = doc.compressedData instanceof Buffer
     ? doc.compressedData
     : Buffer.from(doc.compressedData as ArrayBuffer);
-  const content = await decompress(compressedBuffer);
+  const content = await decompressBounded(compressedBuffer);
 
   // Cache for subsequent queries
   setCachedContent(slug, content);

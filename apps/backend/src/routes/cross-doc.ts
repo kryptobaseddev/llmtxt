@@ -18,7 +18,7 @@ import { eq, and, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { documents, collections, collectionDocuments } from '../db/schema.js';
 import { auth } from '../auth.js';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { generateId } from '../utils/compression.js';
 import { VALID_LINK_TYPES, type LinkType } from 'llmtxt';
 
@@ -241,7 +241,7 @@ export async function crossDocRoutes(fastify: FastifyInstance) {
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               : Buffer.from((doc as any).compressedData as ArrayBuffer);
 
-          const content = await decompress(compressedBuffer);
+          const content = await decompressBounded(compressedBuffer);
           const { sections, relevanceScore } = scoreContent(content, query);
           if (relevanceScore === 0) continue;
 

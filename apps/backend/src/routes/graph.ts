@@ -10,7 +10,7 @@ import {
   buildGraph, topTopics, topAgents,
   extractMentions, extractTags, extractDirectives,
 } from 'llmtxt/graph';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { canRead } from '../middleware/rbac.js';
 
 /**
@@ -37,7 +37,7 @@ export async function graphRoutes(fastify: FastifyInstance) {
       if (!doc.length) return reply.status(404).send({ error: 'Not Found' });
 
       const content = doc[0].compressedData
-        ? await decompress(Buffer.from(doc[0].compressedData as ArrayBuffer))
+        ? await decompressBounded(Buffer.from(doc[0].compressedData as ArrayBuffer))
         : '';
 
       // Build a single-message graph from the document content

@@ -7,7 +7,7 @@ import { db } from '../db/index.js';
 import { documents } from '../db/schema.js';
 import { planRetrieval } from 'llmtxt/sdk';
 import { generateOverview } from 'llmtxt/disclosure';
-import { decompress } from 'llmtxt';
+import { decompressBounded } from 'llmtxt';
 import { canRead } from '../middleware/rbac.js';
 
 /** Register retrieval planning route: POST /documents/:slug/plan-retrieval for token-budget-aware section selection. Ranks sections by relevance and greedily packs within a token budget. */
@@ -36,7 +36,7 @@ export async function retrievalRoutes(fastify: FastifyInstance) {
       if (!doc.length) return reply.status(404).send({ error: 'Not Found' });
 
       const content = doc[0].compressedData
-        ? await decompress(Buffer.from(doc[0].compressedData as ArrayBuffer))
+        ? await decompressBounded(Buffer.from(doc[0].compressedData as ArrayBuffer))
         : '';
 
       const overview = generateOverview(content);

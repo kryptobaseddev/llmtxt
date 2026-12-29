@@ -37,6 +37,21 @@ export async function decompress(data: Buffer): Promise<string> {
 }
 
 /**
+ * Decompress zstd or legacy zlib bytes to UTF-8 with an output limit.
+ *
+ * @param data - Compressed bytes.
+ * @param maxLen - Maximum decompressed bytes (defaults to the 5 MB content limit).
+ * @returns Decompressed UTF-8 text.
+ * @throws Error if decompression fails or output exceeds `maxLen`.
+ */
+export async function decompressBounded(
+  data: Buffer,
+  maxLen = Number(wasmModule.default_max_content_bytes()),
+): Promise<string> {
+  return wasmModule.decompress_bounded(new Uint8Array(data), maxLen);
+}
+
+/**
  * Compress raw bytes using zstd, returning compressed bytes.
  *
  * Use this for binary payloads (blobs, CRDT snapshots) where the
@@ -59,6 +74,18 @@ export function zstdCompressBytes(data: Uint8Array): Uint8Array {
  */
 export function zstdDecompressBytes(data: Uint8Array): Uint8Array {
   return wasmModule.zstd_decompress_bytes(data);
+}
+
+/**
+ * Decompress raw zstd bytes with a maximum output size.
+ *
+ * @param data - zstd-compressed bytes.
+ * @param maxLen - Maximum decompressed bytes.
+ * @returns Decompressed raw bytes.
+ * @throws Error if decompression fails or output exceeds `maxLen`.
+ */
+export function zstdDecompressBytesBounded(data: Uint8Array, maxLen: number): Uint8Array {
+  return wasmModule.zstd_decompress_bytes_bounded(data, maxLen);
 }
 
 // ── Base62 ──────────────────────────────────────────────────────

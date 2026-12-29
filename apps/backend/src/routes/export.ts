@@ -20,7 +20,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { decompress } from '../utils/compression.js';
+import { decompressBounded } from '../utils/compression.js';
 import { canRead } from '../middleware/rbac.js';
 import {
   serializeDocument,
@@ -134,7 +134,7 @@ export async function exportRoutes(fastify: FastifyInstance): Promise<void> {
         const compressedBuffer = versionRow.compressedData instanceof Buffer
           ? versionRow.compressedData
           : Buffer.from(versionRow.compressedData as ArrayBuffer);
-        const content = await decompress(compressedBuffer);
+        const content = await decompressBounded(compressedBuffer);
 
         // 5. Build contributors list.
         const contributors = [

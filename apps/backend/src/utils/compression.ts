@@ -4,6 +4,7 @@ export {
   decodeBase62,
   compress,
   decompress,
+  decompressBounded,
   generateId,
   hashContent,
   calculateTokens,

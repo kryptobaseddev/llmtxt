@@ -15,7 +15,7 @@ import { eq, desc } from 'drizzle-orm';
 import { auth } from '../auth.js';
 import {
   compress,
-  decompress,
+  decompressBounded,
   generateId,
   hashContent,
   calculateCompressionRatio,
@@ -653,7 +653,7 @@ export async function apiRoutes(fastify: FastifyInstance) {
       const compressedBuffer = document.compressedData instanceof Buffer
         ? document.compressedData
         : Buffer.from(document.compressedData as ArrayBuffer);
-      const content = await decompress(compressedBuffer);
+      const content = await decompressBounded(compressedBuffer);
 
       // Cache the decompressed content
       setCachedContent(slug, content);

@@ -8,7 +8,7 @@ import { FastifyRequest, FastifyReply } from 'fastify';
 import { db } from '../db/index.js';
 import { documents } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
-import { decompress } from '../utils/compression.js';
+import { decompressBounded } from '../utils/compression.js';
 import { getDocumentCacheKey, contentCache, setCachedContent, shouldSkipCache } from '../middleware/cache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -64,7 +64,7 @@ export async function getDocumentWithContent(slug: string, request: FastifyReque
       ? doc.compressedData
       : Buffer.from(doc.compressedData as ArrayBuffer);
       
-    content = await decompress(compressedBuffer);
+    content = await decompressBounded(compressedBuffer);
     setCachedContent(slug, content);
   }
   
