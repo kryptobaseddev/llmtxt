@@ -29,3 +29,8 @@ tarpaulin-report.json
 
 # legacy path (pre-2026-04-21) — agent outputs now live in .cleo/agent-outputs/
 claudedocs/
+
+# CLEO runtime state and per-machine agent definitions
+apps/backend/.cleo/
+.claude/agents/
+.opencode/

@@ -1,0 +1,37 @@
+{
+  "harness_verified": false,
+  "mode": "archive",
+  "asset_bytes": 0,
+  "pack_seconds": 33.4850180830108,
+  "sqlite_bytes": 8568832,
+  "blocks": [
+    {
+      "method": "ppm",
+      "objects": 4880,
+      "template_bytes": 117698900,
+      "payload_bytes": 7016446,
+      "load_seconds": 18.36583729099948,
+      "expanded_bytes": 119287183,
+      "expand_seconds": 0.5012434590025805
+    },
+    {
+      "method": "xz",
+      "objects": 231,
+      "template_bytes": 66637752,
+      "payload_bytes": 1085284,
+      "load_seconds": 0.1828342080116272,
+      "expanded_bytes": 67712372,
+      "expand_seconds": 0.28771945799235255
+    }
+  ],
+  "column_bytes_by_width": {
+    "16": 48928,
+    "20": 25180,
+    "32": 291680
+  },
+  "resident_slice_ms_avg": 0.10216111336679508,
+  "flat_bytes": 8498292,
+  "sqlite_extra_bytes": 70540,
+  "expanded_bytes": 186999555,
+  "size_ratio": 21.823225732515237
+}

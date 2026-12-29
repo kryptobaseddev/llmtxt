@@ -41,6 +41,15 @@ describe('withRlsContext (PG only)', { skip: !process.env.DATABASE_URL_PG }, () 
     assert.equal(result, userId);
   });
 
+  it('binds organization IDs as data for the transaction', async () => {
+    const orgIds = "owner's-org,second-org";
+    const value = await withRlsContext(ctx.db, { userId: 'member', orgIds }, async (tx: typeof ctx.db) => {
+      const [row] = await tx.execute(sql`SELECT current_setting('app.current_org_ids') AS val`);
+      return row.val;
+    });
+    assert.equal(value, orgIds);
+  });
+
   it('sets app.is_admin to false by default', async () => {
     const result = await withRlsContext(ctx.db, { userId: 'any-user' }, async (tx) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

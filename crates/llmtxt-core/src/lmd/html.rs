@@ -373,6 +373,9 @@ fn slots(
             });
         }
     }
+    if let Some(state) = state.as_deref_mut() {
+        state.plan(&doc.references);
+    }
     for r in &doc.references {
         slots.push(Slot {
             span: r.span.clone(),

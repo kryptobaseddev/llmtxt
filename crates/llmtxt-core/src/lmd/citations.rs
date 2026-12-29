@@ -43,50 +43,26 @@ impl<'a> Reference<'a> {
     /// Recognize the complete AKB address, without matching a prefix of a
     /// longer key, digest or revision. Generic LMD pins remain separate.
     pub fn akb_pin(&self) -> Option<AkbPin<'a>> {
-        let revision = self.revision?;
-        match self.scheme {
-            Some("ref") if key(self.target) && digest(revision) => Some(AkbPin::Digest(revision)),
-            Some("project")
-                if self
-                    .target
-                    .split_once('/')
-                    .is_some_and(|(space, k)| key(space) && key(k)) =>
-            {
-                counter(revision).map(AkbPin::Revision)
-            }
-            None if key(self.target) => counter(revision).map(AkbPin::Revision),
-            _ => None,
-        }
+        self.revision?;
+        pin(self.address)
     }
 }
 
-/// A literal at-sign is valid in ordinary wikilink titles, email addresses
-/// and dotted package versions. Reserved namespaces never fall back.
-pub(super) fn ordinary_at(base: &str, suffix: &str) -> bool {
-    if base.starts_with("ref:") || base.starts_with("project:") || base.contains('@') {
-        return false;
-    }
-    base.is_empty()
-        || base.contains(char::is_whitespace)
-        || suffix.contains('.') && suffix.split('.').all(|s| !s.is_empty())
-        || !suffix.is_empty()
-            && !suffix.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-'))
-            && !digest(suffix)
-}
-
-/// Only plain LMD permits symbolic revisions. A malformed numeric pin must
-/// never be interpreted as a symbolic or unpinned address.
-pub(super) fn valid_revision(base: &str, revision: &str) -> bool {
-    if base.is_empty() || base.contains(['@', '[']) || base.contains(char::is_whitespace) {
-        return false;
-    }
+pub(super) fn pin(address: &str) -> Option<AkbPin<'_>> {
+    let (base, revision) = address.rsplit_once('@')?;
     if let Some(id) = base.strip_prefix("ref:") {
-        return key(id) && digest(revision);
+        return (key(id) && digest(revision)).then_some(AkbPin::Digest(revision));
     }
-    counter(revision).is_some()
-        || (revision.len() < 64
-            && revision.starts_with(|c: char| c.is_ascii_alphabetic())
-            && super::scan::name(revision))
+    let valid = match base.strip_prefix("project:") {
+        Some(path) => path
+            .split_once('/')
+            .is_some_and(|(space, k)| key(space) && key(k)),
+        None => key(base),
+    };
+    valid
+        .then(|| counter(revision))
+        .flatten()
+        .map(AkbPin::Revision)
 }
 
 #[derive(Debug, Serialize)]
@@ -205,7 +181,9 @@ pub fn check_citations<'a>(
     resolver: &'a dyn Resolver,
 ) -> impl Iterator<Item = CheckedCitation<'a>> {
     let mut state = Expansion::new(resolver, ExpandOptions::default(), source.len(), true);
-    scan(source).references.into_iter().filter_map(move |r| {
+    let refs = scan(source).references;
+    state.plan(&refs);
+    refs.into_iter().filter_map(move |r| {
         if r.passage.is_none() && !matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
             return None;
         }

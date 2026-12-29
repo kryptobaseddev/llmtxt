@@ -1,0 +1,20 @@
+{
+  "codec": "entries/grammar-cm/live-git",
+  "objects": 5111,
+  "raw_bytes": 186999555,
+  "lossless": true,
+  "pack_seconds": 58.67,
+  "store_bytes": 1767424,
+  "asset_bytes": 0,
+  "ratio": 105.8,
+  "ratio_store_only": 105.8,
+  "sqlite_store": true,
+  "unpack_seconds": 6.17,
+  "warm_get_ms_avg": 12.861,
+  "cold_get_ms_p50": 180.72,
+  "cold_get_ms_max": 8467.67,
+  "search_queries": 20,
+  "search_wrong": 0,
+  "search_ms_p50": 5825.63,
+  "search_ms_max": 8753.31
+}

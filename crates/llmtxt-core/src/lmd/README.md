@@ -18,7 +18,7 @@ pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
 ) -> Result<Rewrite, EditConflict>
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
-) -> Rewrite
+) -> Result<Rewrite, EditConflict>
 pub fn component_manifest(source: &str) -> ComponentManifest<'_>
 pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, CiteError>
 pub fn check_citations<'a>(source: &'a str, resolver: &'a dyn Resolver)
@@ -53,7 +53,7 @@ The block ID is `b-` followed by its full SHA-256. Repeated identical blocks rec
 
 `edit_block` refuses every duplicate hash ID, including the first occurrence, with `Ambiguous`. Supply a complete current block span to `edit_block_at` to choose a specific copy. Both verify the expected SHA-256.
 
-`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. The two-argument convenience call returns the original text and no changes on rejection. The scoped call reports `InvalidTarget` with the offending source span.
+`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. Both calls report `InvalidTarget` with the offending source span.
 
 ### Live block identities
 
@@ -150,15 +150,15 @@ assert_eq!(link, "[[project:demo/greeting@3~0:5:2cf24dba5fb0a30e26e83b2ac5b9e29e
 
 Use `block.span.clone()` to cite a complete block with its original line endings. Empty, out-of-bounds and split-codepoint ranges return `CiteError::InvalidSpan`. Invalid addresses and overlong tokens return `InvalidAddress`. Passage ranges are half-open UTF-8 bytes in the target revision. In the citing source, `Reference::passage` exposes `span`, `start_span`, `end_span` and `sha256_span`. Only those source spans change units under `scan_utf16`. The target range `passage.bytes` always counts UTF-8 bytes. A passage takes the place of a fragment.
 
-`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Plain LMD links can still use symbolic pins such as `@rev`. These cannot supply an AKB checked citation. Literal at-signs in ordinary links such as `[[user@example.com]]`, `[[@alice]]`, `[[my doc@3]]` and `[[pkg@1.2]]` belong to the target. Malformed numeric pins, reserved namespace pins and fingerprints remain text. The engine never retries a rejected pin as an unpinned address.
+`Reference::akb_pin()` recognizes a complete `project:name/key@3`, `key@3` or `ref:id@<64 lowercase hex>` address. Counters are positive decimal integers up to 9007199254740991 without leading zeros. Only `ref:` accepts a 64-character digest, even one made entirely of digits. Only a complete AKB pin and a valid passage suffix create a checked passage. Every other address retains the ordinary wikilink grammar. A final name such as `@58e1a`, `@2x` or `@2024-01-01` is an LMD revision. Other at-signs stay in the target. No fallback strips the suffix or tries an unpinned address.
 
 Implement `Resolver::resolve_citation` to check access and return a `CitationTarget` containing the complete pinned text, the revision actually served, and its `RevisionState`. The host owns the version history and identifies a newer version or a superseding address. The default method returns `None`. The engine never consults the ordinary link resolver as a fallback.
 
 For a subject query, supply the authorized snapshot as `SubjectRecord` entries with an exact subject and scope, a revision-specific address and a borrowed `CitationTarget`. The host supplies the revision states. `lookup_subject` filters both keys and returns only the single `Current` record's address, revision and text. Changed and replaced versions cannot answer a subject query, even if their successors are absent. No current match returns `Missing`. Multiple matches return `Conflict` with sorted addresses and no bodies. An explicit checked citation can still quote a historical version.
 
-`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. For a digest without a passage the ordinary resolver supplies the document. In both cases the engine hashes the actual returned bytes and checks the pin independently of any host hash.
+`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. Both routes call `Resolver::resolve_citation` to obtain the status of the pinned revision, even for a whole document. The engine checks a digest against the returned bytes independently of any host hash. A host without a checked resolver gets `Missing`.
 
-One call allows 1,024 distinct lookups, including misses, with separate 5 MiB limits on fetched targets and hashed passage bytes. Checked and ordinary lookups have separate cache keys. Repeated references reuse the same target and passage bytes within a call. Each occurrence gets one status.
+One call allows 1,024 resolver calls including misses. The default passage budget is 5 MiB of distinct cited UTF-8 ranges. Each document is fetched in full, the requested ranges are copied, and the body is released. A passage from a larger document only spends its own length. Repeated ranges reuse their hash and bytes. A newly encountered range in a nested document may require another lookup. Whole-document bodies and resolver metadata have a separate 5 MiB cache budget. Rendering and expansion use their configured byte limit for each budget. Each occurrence gets one status.
 
 | Status | Meaning |
 | --- | --- |

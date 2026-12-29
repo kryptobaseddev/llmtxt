@@ -5,14 +5,10 @@
  * method for HTTP testing without starting a real server.
  *
  * Each describe block is self-contained with its own in-memory SQLite
- * database (default) or isolated Postgres schema (when DATABASE_URL_PG is set).
+ * database for its synchronous Drizzle queries.
  *
  * Run with:
  *   node --import tsx/esm --test src/__tests__/integration.test.ts
- *
- * PostgreSQL mode:
- *   DATABASE_URL_PG=postgres://test:test@localhost:5432/llmtxt_test \
- *     node --import tsx/esm --test src/__tests__/integration.test.ts
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +22,7 @@ import fastifyCookie from '@fastify/cookie';
 import fastifyCsrf from '@fastify/csrf-protection';
 import { securityHeaders } from '../middleware/security.js';
 import { apiVersionPlugin, addVersionResponseHeaders, addDeprecationHeaders, API_VERSION_REGISTRY, CURRENT_API_VERSION } from '../middleware/api-version.js';
-import { setupTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
+import { createSQLiteTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Shared seed helpers
@@ -106,7 +102,7 @@ describe('Document CRUD (baseline)', async () => {
   let testDb: TestDbContext;
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
     app = Fastify({ logger: false });
 
     // Register api version plugin
@@ -335,7 +331,7 @@ describe('API Key Authentication (Epic 1)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
     user = seedUser(testDb.db);
   });
 
@@ -862,7 +858,7 @@ describe('Conflict Detection (Epic 4)', async () => {
   let testDb: TestDbContext;
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
   });
 
   after(async () => { await teardownTestDb(testDb); });
@@ -1007,7 +1003,7 @@ describe('Collections & Cross-Doc (Epic 9)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
     user = seedUser(testDb.db);
   });
 
@@ -1167,7 +1163,7 @@ describe('Real-Time Events (Epic 3)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
     user = seedUser(testDb.db);
   });
 
@@ -1303,7 +1299,7 @@ describe('Audit Logging (Epic 8)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
     user = seedUser(testDb.db);
 
     app = Fastify({ logger: false });
@@ -1444,7 +1440,7 @@ describe('Semantic Diff (Epic 10)', async () => {
   let app: FastifyInstance;
 
   before(async () => {
-    testDb = await setupTestDb();
+    testDb = await createSQLiteTestDb();
 
     app = Fastify({ logger: false });
 
