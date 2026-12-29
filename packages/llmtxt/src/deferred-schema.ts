@@ -28,6 +28,15 @@ export function deferredSchema<T extends object>(build: () => T): T {
   });
 }
 
+let zod: typeof import('zod').z | undefined;
+
+/** Async callers can import Zod before touching a synchronous schema. */
+export async function loadZod(): Promise<typeof import('zod').z> {
+  zod ??= (await import('zod')).z;
+  return zod;
+}
+
 export function zodSchema<T extends object>(build: (z: typeof import('zod').z) => T): T {
-  return deferredSchema(() => build(load('zod').z));
+  // Direct .parse() cannot await import(). Resolve the same ESM file synchronously.
+  return deferredSchema(() => build(zod ??= load('zod').z));
 }

@@ -88,6 +88,8 @@ if (mode === 'time') {
     assert('shape' in api.compressRequestSchema);
     assert(Object.keys(api.compressRequestSchema.shape).includes('content'));
     const { z } = await import('zod');
+    const { loadZod } = await import('../dist/deferred-schema.js');
+    assert.equal(await loadZod(), z, 'synchronous schemas and the consumer must share Zod');
     assert.equal(api.promptV1Schema.constructor, z.ZodObject);
     assert(api.promptV1Schema instanceof z.ZodObject);
   }
@@ -115,6 +117,12 @@ if (mode === 'time') {
   // In the parent process WASM is enabled. Exercise the published root
   // forwarders, including subscribeSection's synchronous socket contract.
   const root = await import('llmtxt');
+  // Exercise the opposite order: async validation imports Zod before any sync access.
+  await assert.rejects(root.createBackend({}), root.TopologyConfigError);
+  const { z } = await import('zod');
+  const { loadZod } = await import('../dist/deferred-schema.js');
+  assert.equal(await loadZod(), z);
+  assert.equal(root.promptV1Schema.constructor, z.ZodObject);
   let socket;
   globalThis.WebSocket = class {
     static CONNECTING = 0;

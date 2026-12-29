@@ -67,6 +67,7 @@
 import type { LocalBackend } from '../local/index.js';
 import type { RemoteBackend } from '../remote/index.js';
 import type { Backend, BackendConfig } from '../core/backend.js';
+import { loadZod } from '../deferred-schema.js';
 import { validateTopologyConfig, TopologyConfigError } from '../topology.js';
 import type {
   TopologyConfig,
@@ -1014,6 +1015,7 @@ export class MeshBackend implements Backend {
  */
 export async function createBackend(config: TopologyConfig): Promise<Backend> {
   // Validate first — throws TopologyConfigError on any violation (§3.3)
+  await loadZod();
   validateTopologyConfig(config);
 
   switch (config.topology) {
