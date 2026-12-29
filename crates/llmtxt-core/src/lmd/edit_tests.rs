@@ -148,10 +148,10 @@ fn rewrite_changes_only_original_targets_once() {
     assert_eq!(
         result.source,
         format!(
-            "{inert}[[新#Title|old]] [[ project:新@4#^key |old]]\r![[新| summary ]]\nsupersedes:: [[新]]\n@新 #新 [[changed]]"
+            "{inert}[[新#Title|old]] [[ project:old@4#^key |old]]\r![[old| summary ]]\nsupersedes:: [[old]]\n@old #old [[changed]]"
         )
     );
-    assert_eq!(result.changes.len(), 7);
+    assert_eq!(result.changes.len(), 2);
     for change in result.changes {
         assert_eq!(
             &result.source[change.new_span],

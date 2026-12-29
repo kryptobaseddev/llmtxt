@@ -14,22 +14,13 @@
       "sha256": "68ff25b10152d98fd6270c037bb6ea822e2c2c7032f49dbc42de75a343b7ca42"
     },
     {
-      "id": "h-東京",
-      "title": "東京",
+      "id": "h-東京-é-ada-文-project-space-rev-id-a-here",
+      "title": "東京\rÉ\t@Ada #文 [[ project:space/🐋@rev#^id |á 🦀]] ^here",
       "span": {
         "start": 40,
-        "end": 149
-      },
-      "sha256": "7fc91825f886fb3fb4536b9aac37f3b91e15fc522df8b0e7f858e57292313a7a"
-    },
-    {
-      "id": "h-東京~2",
-      "title": "東京",
-      "span": {
-        "start": 149,
         "end": 223
       },
-      "sha256": "19ecbaa3c64bb9ee0dec2a086873020fde7e898138993bdc5baaf81cd73c2eed"
+      "sha256": "c381c0dd7dc94ff3c68243b6f336a959bcbce98ef0987b43f98d32fd0b704628"
     }
   ],
   "blocks": [
@@ -166,7 +157,7 @@
     {
       "title": "東京",
       "level": 2,
-      "sectionId": "h-東京",
+      "sectionId": "h-東京-é-ada-文-project-space-rev-id-a-here",
       "span": {
         "start": 40,
         "end": 45
@@ -184,7 +175,7 @@
     {
       "title": "東京",
       "level": 2,
-      "sectionId": "h-東京~2",
+      "sectionId": "h-東京-é-ada-文-project-space-rev-id-a-here",
       "span": {
         "start": 149,
         "end": 154

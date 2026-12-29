@@ -20,7 +20,8 @@ pub use blocks::{Block, BlockKind, Fence};
 pub use corpus::{Edge, LinkGraph, graph, map, read};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
-    component_manifest, edit_section, rewrite_references,
+    component_manifest, edit_block, edit_block_at, edit_section, rewrite_references,
+    rewrite_references_in,
 };
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
@@ -179,6 +180,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod edit_review;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]

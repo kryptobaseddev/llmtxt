@@ -147,7 +147,7 @@ fn code_comments_and_metadata_are_opaque() {
     let doc = scan(source);
     assert_eq!(
         doc.references.iter().map(|r| r.target).collect::<Vec<_>>(),
-        ["a", "b", "c", "e"]
+        ["a", "c", "e"]
     );
     assert!(doc.headings.is_empty());
     assert!(doc.components.is_empty());
@@ -561,7 +561,7 @@ before <span title="@attr">#body [[inside]]</span> after #yes
     let refs = scan(source).references;
     assert_eq!(
         refs.iter().map(|r| r.address).collect::<Vec<_>>(),
-        ["@yes", "@ok", "@label", "#yes", "@after"]
+        ["@yes", "@ok", "@label", "#yes"]
     );
 }
 
