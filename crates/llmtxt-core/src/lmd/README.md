@@ -175,7 +175,7 @@ Section pins cover the UTF-8 bytes of compact JSON in the exact order `{"id":"a"
 | `Changed` | A newer version exists and the pinned passage still verifies |
 | `Replaced { successor }` | The pinned passage verifies and the host reports its successor |
 
-The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. The fingerprint covers the original range. If a boundary splits a nested reference, the reader projection widens to include that whole token and checks it in its original context. Their embeds are never expanded recursively. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each occurrence verifies its own fingerprint.
+The last three outcomes include the verified passage in `text` when a range was specified. Prefix a citation with `!` to expand only that passage. The fingerprint covers the original range. If a boundary splits a nested reference, the reader projection widens to include that whole token and checks it in its original context. A refusal at a split boundary withholds the entire excerpt and its provenance. Their embeds are never expanded recursively. Only the full view is supported. HTML carries the suffix in `data-passage` and disables lazy loading for checked embeds. Each occurrence verifies its own fingerprint.
 
 ## Expansion and corpus access
 

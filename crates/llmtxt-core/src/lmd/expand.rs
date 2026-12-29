@@ -162,6 +162,7 @@ struct Inclusion {
 pub(super) struct Embed {
     pub text: String,
     card: Option<Span>,
+    passage: Option<Span>,
     pub index: usize,
     pub plan: Plan,
 }
@@ -184,6 +185,16 @@ impl Occurrence {
         let item = self.result.as_deref().map_err(|code| *code)?;
         if revoked.contains(&item.source.address) {
             return Err(DiagnosticCode::Missing);
+        }
+        // Do not expose even the outer pin or range of an unsafe excerpt.
+        if let Some(embed) = &item.embed
+            && let Some(range) = &embed.passage
+        {
+            for nested in &embed.plan.0 {
+                if nested.span.start < range.start || nested.span.end > range.end {
+                    nested.visible(revoked)?;
+                }
+            }
         }
         Ok(item)
     }
@@ -635,6 +646,10 @@ impl<'a> Expansion<'a> {
         self.remaining -= replacement.len();
         let index = self.attempts;
         self.active.push(address.as_str().into());
+        let passage = nested
+            .as_ref()
+            .zip(r.passage.as_ref())
+            .map(|((start, _), p)| p.bytes.start - start..p.bytes.end - start);
         let plan = if let Some((start, refs)) = nested {
             let mut plan = self.prepare(&refs, false);
             for item in &mut plan.0 {
@@ -648,6 +663,7 @@ impl<'a> Expansion<'a> {
         Ok(Embed {
             text: replacement.into_owned(),
             card,
+            passage,
             index,
             plan,
         })

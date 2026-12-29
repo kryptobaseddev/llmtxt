@@ -388,8 +388,8 @@ fn passage_edges_cannot_split_a_nested_reference() {
     let start = body.find("retref").unwrap();
     let end = body.find("@3").unwrap();
     for (range, expected) in [
-        (start..body.len(), "… β"),
-        (0..end, "α …"),
+        (start..body.len(), "…"),
+        (0..end, "…"),
         (start..end, "…"),
         (0..body.len(), "α … β"),
     ] {
@@ -398,6 +398,14 @@ fn passage_edges_cannot_split_a_nested_reference() {
         let text = expand(&quote, &host, Default::default());
         assert_eq!(text.text, expected);
         assert_eq!(render(&quote, &host).html, format!("<p>{expected}</p>\n"));
+        if expected == "…" {
+            assert!(text.sources.is_empty());
+            assert!(reader_graph(&[("root", &quote)], &host).edges.is_empty());
+            assert_eq!(
+                reader_map(&[("root", &quote)], usize::MAX, &host).text,
+                map(&[("root", "…")], usize::MAX)
+            );
+        }
     }
 }
 
@@ -515,7 +523,7 @@ fn passage_boundaries_keep_the_original_reference_context() {
     let quote = format!("!{}", cite("quote@1", host.0, start..host.0.len()).unwrap());
     assert_eq!(render(&quote, &host).html, "<p>@literal</p>\n");
     let host = Child("text     [[secretref@3]]");
-    let quote = format!("!{}", cite("quote@1", host.0, 5..14).unwrap());
+    let quote = format!("!{}", cite("quote@1", host.0, 5..host.0.len()).unwrap());
     let text = expand(&quote, &host, Default::default());
     assert_eq!(text.text, "    …");
     assert!(!render(&quote, &host).html.contains("secretref"));

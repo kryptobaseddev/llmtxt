@@ -66,12 +66,11 @@ pub fn reader_graph<'a>(docs: &[(&'a str, &'a str)], resolver: &dyn Resolver) ->
 fn check_corpus<'a>(
     corpus: &BTreeMap<&'a str, Document<'a>>,
     resolver: &dyn Resolver,
-    allow_embeds: bool,
 ) -> (BTreeMap<&'a str, Plan>, HashSet<String>) {
     let mut state = Expansion::new(resolver, Default::default(), 0);
     let mut plans = BTreeMap::new();
     for (&from, input) in corpus {
-        plans.insert(from, state.prepare(&input.doc.references, allow_embeds));
+        plans.insert(from, state.prepare(&input.doc.references, true));
     }
     state.start_delivery();
     for (from, plan) in &mut plans {
@@ -83,7 +82,7 @@ fn check_corpus<'a>(
 fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>) -> LinkGraph<'a> {
     let corpus = index(docs, resolver.is_some());
     let (plans, revoked) = resolver
-        .map(|r| check_corpus(&corpus, r, true))
+        .map(|r| check_corpus(&corpus, r))
         .unwrap_or_default();
     let mut graph = LinkGraph {
         truncated: plans.values().any(|plan| plan.truncated()),
@@ -156,7 +155,7 @@ pub fn reader_map(docs: &[(&str, &str)], token_budget: usize, resolver: &dyn Res
         return result;
     }
     let corpus = index(docs, true);
-    let (plans, revoked) = check_corpus(&corpus, resolver, false);
+    let (plans, revoked) = check_corpus(&corpus, resolver);
     let mut clean = BTreeMap::new();
     for (&address, input) in &corpus {
         let (text, _) = plans[address].redact(
