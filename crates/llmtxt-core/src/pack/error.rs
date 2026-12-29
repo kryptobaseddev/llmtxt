@@ -123,12 +123,17 @@ impl PartialEq<SharedStr> for String {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AllocBudget {
     used: usize,
+    peak: usize,
     limit: usize,
 }
 
 impl AllocBudget {
     pub fn new(limit: usize) -> Self {
-        Self { used: 0, limit }
+        Self {
+            used: 0,
+            peak: 0,
+            limit,
+        }
     }
 
     #[inline]
@@ -137,6 +142,9 @@ impl AllocBudget {
             .used
             .checked_add(bytes)
             .ok_or(PackError::AllocationLimitExceeded(what))?;
+        if self.used > self.peak {
+            self.peak = self.used;
+        }
         if self.used > self.limit {
             return Err(PackError::AllocationLimitExceeded(what));
         }
@@ -159,6 +167,11 @@ impl AllocBudget {
     #[inline]
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    #[inline]
+    pub fn peak(&self) -> usize {
+        self.peak
     }
 }
 
@@ -512,14 +525,39 @@ impl<'a> CursorReader<'a> {
         self.read_exact_slice(len)
     }
 
+    pub fn read_len_prefixed_str_slice(
+        &mut self,
+        max_len: usize,
+        what: &'static str,
+    ) -> Result<&'a str, PackError> {
+        let bytes = self.read_len_prefixed_bytes(max_len, what)?;
+        std::str::from_utf8(bytes).map_err(|_| PackError::InvalidUtf8)
+    }
+
     pub fn read_len_prefixed_str(
         &mut self,
         max_len: usize,
         what: &'static str,
     ) -> Result<String, PackError> {
-        let bytes = self.read_len_prefixed_bytes(max_len, what)?;
-        let s = std::str::from_utf8(bytes).map_err(|_| PackError::InvalidUtf8)?;
-        Ok(s.to_string())
+        Ok(self.read_len_prefixed_str_slice(max_len, what)?.to_string())
+    }
+
+    pub fn read_len_prefixed_shared_str_charged<const VALIDATE_ONLY: bool>(
+        &mut self,
+        max_len: usize,
+        what: &'static str,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<SharedStr>, PackError> {
+        let s = self.read_len_prefixed_str_slice(max_len, what)?;
+        budget.charge(
+            s.len().saturating_add(std::mem::size_of::<SharedStr>()),
+            what,
+        )?;
+        if VALIDATE_ONLY {
+            Ok(None)
+        } else {
+            Ok(Some(SharedStr::from(s)))
+        }
     }
 
     pub fn read_len_prefixed_shared_str(
@@ -528,13 +566,9 @@ impl<'a> CursorReader<'a> {
         what: &'static str,
         budget: &mut AllocBudget,
     ) -> Result<SharedStr, PackError> {
-        let bytes = self.read_len_prefixed_bytes(max_len, what)?;
-        let s = std::str::from_utf8(bytes).map_err(|_| PackError::InvalidUtf8)?;
-        budget.charge(
-            s.len().saturating_add(std::mem::size_of::<SharedStr>()),
-            what,
-        )?;
-        Ok(SharedStr::from(s))
+        Ok(self
+            .read_len_prefixed_shared_str_charged::<false>(max_len, what, budget)?
+            .expect("VALIDATE_ONLY=false always returns Some"))
     }
 }
 
@@ -575,15 +609,14 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Allocate a `Vec<T>` only if `count <= max_count` and `count` cannot exceed remaining bytes
-/// when each element requires at least `min_bytes_per_elem`.
-pub(crate) fn checked_vec_capacity<T>(
+/// Validate `count <= max_count` and that `count * min_bytes_per_elem <= remaining_bytes`.
+pub(crate) fn check_vec_bounds(
     count: usize,
     max_count: usize,
     remaining_bytes: usize,
     min_bytes_per_elem: usize,
     what: &'static str,
-) -> Result<Vec<T>, PackError> {
+) -> Result<(), PackError> {
     if count > max_count {
         return Err(PackError::AllocationLimitExceeded(what));
     }
@@ -595,5 +628,18 @@ pub(crate) fn checked_vec_capacity<T>(
             return Err(PackError::Truncated);
         }
     }
+    Ok(())
+}
+
+/// Allocate a `Vec<T>` only if `count <= max_count` and `count` cannot exceed remaining bytes
+/// when each element requires at least `min_bytes_per_elem`.
+pub(crate) fn checked_vec_capacity<T>(
+    count: usize,
+    max_count: usize,
+    remaining_bytes: usize,
+    min_bytes_per_elem: usize,
+    what: &'static str,
+) -> Result<Vec<T>, PackError> {
+    check_vec_bounds(count, max_count, remaining_bytes, min_bytes_per_elem, what)?;
     Ok(Vec::with_capacity(count.min(65_536)))
 }

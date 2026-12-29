@@ -4,8 +4,8 @@
 //! inside the flat-file `tables_blob`. Listing the manifest never decompresses any block.
 
 use crate::pack::error::{
-    AllocBudget, CursorReader, Limits, PackError, SharedStr, checked_vec_capacity,
-    encode_len_prefixed, encode_varint_u32, encode_varint_u64,
+    AllocBudget, CursorReader, Limits, PackError, SharedStr, check_vec_bounds,
+    checked_vec_capacity, encode_len_prefixed, encode_varint_u32, encode_varint_u64,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -140,43 +140,67 @@ pub(crate) fn decode_manifest_section(
     limits: &Limits,
     budget: &mut AllocBudget,
 ) -> Result<Vec<ManifestRow>, PackError> {
+    decode_manifest_section_inner::<false>(r, object_shas.len(), Some(object_shas), limits, budget)
+}
+
+/// Shared manifest decoder/validator: when `VALIDATE_ONLY == true`, runs the exact same
+/// bounds checks and `AllocBudget` charges as the reader without allocating row collections.
+pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
+    r: &mut CursorReader<'_>,
+    n_objs: usize,
+    object_shas: Option<&[[u8; 32]]>,
+    limits: &Limits,
+    budget: &mut AllocBudget,
+) -> Result<Vec<ManifestRow>, PackError> {
     let read_dict = |r: &mut CursorReader<'_>,
                      budget: &mut AllocBudget,
                      label: &'static str|
-     -> Result<Vec<SharedStr>, PackError> {
+     -> Result<(Vec<SharedStr>, usize), PackError> {
         let n = r.read_varint_u32()? as usize;
-        let mut dict = checked_vec_capacity(n, limits.max_objects, r.remaining(), 1, label)?;
+        let mut dict = if VALIDATE_ONLY {
+            check_vec_bounds(n, limits.max_objects, r.remaining(), 1, label)?;
+            Vec::new()
+        } else {
+            checked_vec_capacity(n, limits.max_objects, r.remaining(), 1, label)?
+        };
         for _ in 0..n {
-            dict.push(r.read_len_prefixed_shared_str(1024, label, budget)?);
+            if let Some(s) =
+                r.read_len_prefixed_shared_str_charged::<VALIDATE_ONLY>(1024, label, budget)?
+            {
+                dict.push(s);
+            }
         }
-        Ok(dict)
+        Ok((dict, n))
     };
-    let tasks = read_dict(r, budget, "manifest tasks")?;
-    let slugs = read_dict(r, budget, "manifest slugs")?;
-    let mimes = read_dict(r, budget, "manifest mimes")?;
+    let (tasks, n_tasks) = read_dict(r, budget, "manifest tasks")?;
+    let (slugs, n_slugs) = read_dict(r, budget, "manifest slugs")?;
+    let (mimes, n_mimes) = read_dict(r, budget, "manifest mimes")?;
 
     let n = r.read_varint_u32()? as usize;
     let max_aliases = limits.max_objects.saturating_mul(4);
     budget.charge_vec::<ManifestRow>(n, "manifest rows")?;
-    let mut rows = checked_vec_capacity(n, max_aliases, r.remaining(), 6, "manifest rows")?;
+    let mut rows = if VALIDATE_ONLY {
+        check_vec_bounds(n, max_aliases, r.remaining(), 6, "manifest rows")?;
+        Vec::new()
+    } else {
+        checked_vec_capacity(n, max_aliases, r.remaining(), 6, "manifest rows")?
+    };
     for _ in 0..n {
         let ti = r.read_varint_u32()? as usize;
         let si = r.read_varint_u32()? as usize;
-        let task = tasks
-            .get(ti)
-            .ok_or(PackError::OutOfRangeOrdinal("manifest task index"))?
-            .clone();
-        let slug = slugs
-            .get(si)
-            .ok_or(PackError::OutOfRangeOrdinal("manifest slug index"))?
-            .clone();
-        let version_uid = r.read_len_prefixed_str(512, "manifest version_uid")?;
-        budget.charge(version_uid.len(), "manifest version_uid")?;
+        if ti >= n_tasks {
+            return Err(PackError::OutOfRangeOrdinal("manifest task index"));
+        }
+        if si >= n_slugs {
+            return Err(PackError::OutOfRangeOrdinal("manifest slug index"));
+        }
+        let version_uid_s = r.read_len_prefixed_str_slice(512, "manifest version_uid")?;
+        budget.charge(version_uid_s.len(), "manifest version_uid")?;
         let has_parent = r.read_u8()?;
-        let parent_version_uid = match has_parent {
+        let parent_s = match has_parent {
             0 => None,
             1 => {
-                let p = r.read_len_prefixed_str(512, "manifest parent_version_uid")?;
+                let p = r.read_len_prefixed_str_slice(512, "manifest parent_version_uid")?;
                 budget.charge(p.len(), "manifest parent_version_uid")?;
                 Some(p)
             }
@@ -187,17 +211,21 @@ pub(crate) fn decode_manifest_section(
             }
         };
         let mi = r.read_varint_u32()? as usize;
-        let mime = mimes
-            .get(mi)
-            .ok_or(PackError::OutOfRangeOrdinal("manifest mime index"))?
-            .clone();
+        if mi >= n_mimes {
+            return Err(PackError::OutOfRangeOrdinal("manifest mime index"));
+        }
         let sha_mode = r.read_u8()?;
         let sha256 = match sha_mode {
             1 => {
                 let oid = r.read_varint_u32()? as usize;
-                *object_shas
-                    .get(oid)
-                    .ok_or(PackError::OutOfRangeOrdinal("manifest obj_id"))?
+                if oid >= n_objs {
+                    return Err(PackError::OutOfRangeOrdinal("manifest obj_id"));
+                }
+                if VALIDATE_ONLY {
+                    [0u8; 32]
+                } else {
+                    object_shas.expect("object_shas present when !VALIDATE_ONLY")[oid]
+                }
             }
             0 => r.read_array::<32>()?,
             _ => {
@@ -207,15 +235,17 @@ pub(crate) fn decode_manifest_section(
             }
         };
         let byte_size = r.read_varint_u64()?;
-        rows.push(ManifestRow {
-            task,
-            slug,
-            version_uid,
-            parent_version_uid,
-            mime,
-            sha256,
-            byte_size,
-        });
+        if !VALIDATE_ONLY {
+            rows.push(ManifestRow {
+                task: tasks[ti].clone(),
+                slug: slugs[si].clone(),
+                version_uid: version_uid_s.to_string(),
+                parent_version_uid: parent_s.map(str::to_string),
+                mime: mimes[mi].clone(),
+                sha256,
+                byte_size,
+            });
+        }
     }
     Ok(rows)
 }
@@ -245,30 +275,54 @@ pub(crate) fn decode_ref_graph_section(
     limits: &Limits,
     budget: &mut AllocBudget,
 ) -> Result<Vec<RefEdgeRow>, PackError> {
+    decode_ref_graph_section_inner::<false>(r, limits, budget)
+}
+
+/// Shared `ref_graph` decoder/validator with identical bounds and `AllocBudget` charges.
+pub(crate) fn decode_ref_graph_section_inner<const VALIDATE_ONLY: bool>(
+    r: &mut CursorReader<'_>,
+    limits: &Limits,
+    budget: &mut AllocBudget,
+) -> Result<Vec<RefEdgeRow>, PackError> {
     let nk = r.read_varint_u32()? as usize;
-    let mut kinds = checked_vec_capacity(nk, 4096, r.remaining(), 1, "ref_graph kinds")?;
+    let mut kinds = if VALIDATE_ONLY {
+        check_vec_bounds(nk, 4096, r.remaining(), 1, "ref_graph kinds")?;
+        Vec::new()
+    } else {
+        checked_vec_capacity(nk, 4096, r.remaining(), 1, "ref_graph kinds")?
+    };
     for _ in 0..nk {
-        kinds.push(r.read_len_prefixed_shared_str(256, "ref_graph kind", budget)?);
+        if let Some(k) =
+            r.read_len_prefixed_shared_str_charged::<VALIDATE_ONLY>(256, "ref_graph kind", budget)?
+        {
+            kinds.push(k);
+        }
     }
     let ne = r.read_varint_u32()? as usize;
     let max_edges = limits.max_chunks;
     budget.charge_vec::<RefEdgeRow>(ne, "ref_graph edges")?;
-    let mut edges = checked_vec_capacity(ne, max_edges, r.remaining(), 3, "ref_graph edges")?;
+    let mut edges = if VALIDATE_ONLY {
+        check_vec_bounds(ne, max_edges, r.remaining(), 3, "ref_graph edges")?;
+        Vec::new()
+    } else {
+        checked_vec_capacity(ne, max_edges, r.remaining(), 3, "ref_graph edges")?
+    };
     for _ in 0..ne {
-        let from_id = r.read_len_prefixed_str(512, "ref_graph from_id")?;
-        budget.charge(from_id.len(), "ref_graph from_id")?;
-        let to_id = r.read_len_prefixed_str(512, "ref_graph to_id")?;
-        budget.charge(to_id.len(), "ref_graph to_id")?;
+        let from_s = r.read_len_prefixed_str_slice(512, "ref_graph from_id")?;
+        budget.charge(from_s.len(), "ref_graph from_id")?;
+        let to_s = r.read_len_prefixed_str_slice(512, "ref_graph to_id")?;
+        budget.charge(to_s.len(), "ref_graph to_id")?;
         let ki = r.read_varint_u32()? as usize;
-        let kind = kinds
-            .get(ki)
-            .ok_or(PackError::OutOfRangeOrdinal("ref_graph kind index"))?
-            .clone();
-        edges.push(RefEdgeRow {
-            from_id,
-            to_id,
-            kind,
-        });
+        if ki >= nk {
+            return Err(PackError::OutOfRangeOrdinal("ref_graph kind index"));
+        }
+        if !VALIDATE_ONLY {
+            edges.push(RefEdgeRow {
+                from_id: from_s.to_string(),
+                to_id: to_s.to_string(),
+                kind: kinds[ki].clone(),
+            });
+        }
     }
     Ok(edges)
 }
@@ -296,13 +350,27 @@ pub(crate) fn decode_search_index_section(
     limits: &Limits,
     budget: &mut AllocBudget,
 ) -> Result<Vec<SearchIndexRow>, PackError> {
+    decode_search_index_section_inner::<false>(r, limits, budget)
+}
+
+/// Shared `search_index` decoder/validator with identical bounds and `AllocBudget` charges.
+pub(crate) fn decode_search_index_section_inner<const VALIDATE_ONLY: bool>(
+    r: &mut CursorReader<'_>,
+    limits: &Limits,
+    budget: &mut AllocBudget,
+) -> Result<Vec<SearchIndexRow>, PackError> {
     let n = r.read_varint_u32()? as usize;
     let max_rows = limits.max_blocks.saturating_mul(2);
     budget.charge_vec::<SearchIndexRow>(n, "search_index rows")?;
-    let mut rows = checked_vec_capacity(n, max_rows, r.remaining(), 8, "search_index rows")?;
+    let mut rows = if VALIDATE_ONLY {
+        check_vec_bounds(n, max_rows, r.remaining(), 8, "search_index rows")?;
+        Vec::new()
+    } else {
+        checked_vec_capacity(n, max_rows, r.remaining(), 8, "search_index rows")?
+    };
     for _ in 0..n {
-        let scope = r.read_len_prefixed_str(64, "search_index scope")?;
-        budget.charge(scope.len(), "search_index scope")?;
+        let scope_s = r.read_len_prefixed_str_slice(64, "search_index scope")?;
+        budget.charge(scope_s.len(), "search_index scope")?;
         let group_id = r.read_varint_u32()?;
         let tok_buckets = r.read_varint_u32()?;
         let bg_buckets = r.read_varint_u32()?;
@@ -312,25 +380,24 @@ pub(crate) fn decode_search_index_section(
         let tok_slice =
             r.read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?;
         budget.charge(tok_slice.len(), "search_index tok_plane")?;
-        let tok_plane = tok_slice.to_vec();
         let bg_slice = r.read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?;
         budget.charge(bg_slice.len(), "search_index bg_plane")?;
-        let bg_plane = bg_slice.to_vec();
         let q_slice = r.read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?;
         budget.charge(q_slice.len(), "search_index q_plane")?;
-        let q_plane = q_slice.to_vec();
-        rows.push(SearchIndexRow {
-            scope,
-            group_id,
-            tok_buckets,
-            bg_buckets,
-            q_buckets,
-            q,
-            win,
-            tok_plane,
-            bg_plane,
-            q_plane,
-        });
+        if !VALIDATE_ONLY {
+            rows.push(SearchIndexRow {
+                scope: scope_s.to_string(),
+                group_id,
+                tok_buckets,
+                bg_buckets,
+                q_buckets,
+                q,
+                win,
+                tok_plane: tok_slice.to_vec(),
+                bg_plane: bg_slice.to_vec(),
+                q_plane: q_slice.to_vec(),
+            });
+        }
     }
     Ok(rows)
 }
