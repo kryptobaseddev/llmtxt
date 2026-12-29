@@ -914,7 +914,7 @@ fn run_atlas_public_bench(
         .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
         .map_err(|e| e.to_string())?;
     let pack_bytes = flat.len();
-    let raw_bytes = stats.raw_bytes as usize;
+    let raw_bytes = stats.raw_bytes;
 
     // Supply synthetic host directory-sibling ref edges (host scanner responsibility, zero MD parsing!)
     let mut host_refs: Vec<RefEdgeRow> = Vec::new();
