@@ -11,6 +11,7 @@
     "command": "pnpm run build"
   },
   "directories": {
+    "tests": "tests",
     "docs": "docs"
   },
   "conventions": {
