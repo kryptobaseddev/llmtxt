@@ -14,7 +14,7 @@
  */
 import { describe, it, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { setupTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
+import { createSQLiteTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -85,7 +85,7 @@ describe('T165 — Delivery log and stable event ID', () => {
   let ctx: TestDbContext;
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
   });
 
   after(async () => {
@@ -142,7 +142,7 @@ describe('T165 — DLQ population after all retries exhausted', () => {
   let ctx: TestDbContext;
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
   });
 
   after(async () => {
@@ -226,7 +226,7 @@ describe('T165 — Replay protection via webhook_seen_ids', () => {
   let ctx: TestDbContext;
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
   });
 
   after(async () => {
