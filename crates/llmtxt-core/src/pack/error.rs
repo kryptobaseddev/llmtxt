@@ -4,7 +4,163 @@
 //! against both the input slice length and [`Limits`] before any allocation occurs.
 
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// Immutable, O(1)-clone interned UTF-8 string backed by `Arc<str>`.
+///
+/// Used for dictionary-coded pack metadata (`ManifestRow::{task, slug, mime}`,
+/// `ObjectRow::stages`, `BlockRow::method`, `RefEdgeRow::kind`, `ReferenceRow::kind`)
+/// so repeated references across rows share one allocation instead of cloning strings.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    /// View as `&str`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True if both handles share the exact same underlying interned string allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for SharedStr {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SharedStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    fn from(s: Arc<str>) -> Self {
+        Self(s)
+    }
+}
+
+impl PartialEq<str> for SharedStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for &str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for String {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+/// Cumulative working-memory allocation tracker charged against [`Limits::max_total_alloc`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AllocBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl AllocBudget {
+    pub fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    #[inline]
+    pub fn charge(&mut self, bytes: usize, what: &'static str) -> Result<(), PackError> {
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .ok_or(PackError::AllocationLimitExceeded(what))?;
+        if self.used > self.limit {
+            return Err(PackError::AllocationLimitExceeded(what));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    #[inline]
+    pub fn charge_vec<T>(&mut self, count: usize, what: &'static str) -> Result<(), PackError> {
+        let bytes = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(PackError::AllocationLimitExceeded(what))?;
+        self.charge(bytes, what)
+    }
+
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.used
+    }
+}
 
 /// Error returned by a host-provided external [`crate::pack::Source`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,11 +353,15 @@ pub struct Limits {
     pub max_unwrap_expanded: usize,
     /// Maximum distinct blocks a single read operation may decompress (default: 64).
     pub max_blocks_per_read: usize,
-    /// Cumulative allocation budget charged across open/read operations (default: 256 MiB).
+    /// Cumulative working-memory allocation budget charged across open/decode (default: 256 MiB).
+    ///
+    /// Bounds what a reader allocates at one time — NOT the total on-disk size of an archive.
     pub max_total_alloc: usize,
-    /// Maximum total object slices across all objects in a pack (default: 65,536).
-    pub max_total_object_slices: usize,
-    /// Maximum combined byte size of `PackReader` block and chunk caches (default: 64 MiB).
+    /// Maximum number of slices allowed on any single object (default: 4,096).
+    ///
+    /// Bounds per-object slice reconstruction rather than total objects across the archive.
+    pub max_slices_per_object: usize,
+    /// Maximum combined byte size of `PackReader` block, chunk, and object-page caches (default: 64 MiB).
     pub max_cache_bytes: usize,
     /// Maximum memory in bytes an `xz/1` stream decoder may allocate (default: 128 MiB).
     pub max_xz_decoder_mem: u64,
@@ -220,9 +380,30 @@ impl Default for Limits {
             max_unwrap_expanded: 32 * 1024 * 1024,
             max_blocks_per_read: 64,
             max_total_alloc: 256 * 1024 * 1024,
-            max_total_object_slices: 65_536,
+            max_slices_per_object: 4_096,
             max_cache_bytes: 64 * 1024 * 1024,
             max_xz_decoder_mem: 128 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// Return the element-wise stricter (minimum) of `self` and `other`.
+    pub fn min_with(&self, other: &Self) -> Self {
+        Self {
+            max_block_raw_len: self.max_block_raw_len.min(other.max_block_raw_len),
+            max_table_len: self.max_table_len.min(other.max_table_len),
+            max_object_len: self.max_object_len.min(other.max_object_len),
+            max_objects: self.max_objects.min(other.max_objects),
+            max_chunks: self.max_chunks.min(other.max_chunks),
+            max_blocks: self.max_blocks.min(other.max_blocks),
+            max_unwrap_depth: self.max_unwrap_depth.min(other.max_unwrap_depth),
+            max_unwrap_expanded: self.max_unwrap_expanded.min(other.max_unwrap_expanded),
+            max_blocks_per_read: self.max_blocks_per_read.min(other.max_blocks_per_read),
+            max_total_alloc: self.max_total_alloc.min(other.max_total_alloc),
+            max_slices_per_object: self.max_slices_per_object.min(other.max_slices_per_object),
+            max_cache_bytes: self.max_cache_bytes.min(other.max_cache_bytes),
+            max_xz_decoder_mem: self.max_xz_decoder_mem.min(other.max_xz_decoder_mem),
         }
     }
 }
@@ -237,6 +418,20 @@ pub(crate) struct CursorReader<'a> {
 impl<'a> CursorReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub fn set_pos(&mut self, pos: usize) -> Result<(), PackError> {
+        if pos > self.data.len() {
+            return Err(PackError::Truncated);
+        }
+        self.pos = pos;
+        Ok(())
     }
 
     pub fn remaining(&self) -> usize {
@@ -325,6 +520,21 @@ impl<'a> CursorReader<'a> {
         let bytes = self.read_len_prefixed_bytes(max_len, what)?;
         let s = std::str::from_utf8(bytes).map_err(|_| PackError::InvalidUtf8)?;
         Ok(s.to_string())
+    }
+
+    pub fn read_len_prefixed_shared_str(
+        &mut self,
+        max_len: usize,
+        what: &'static str,
+        budget: &mut AllocBudget,
+    ) -> Result<SharedStr, PackError> {
+        let bytes = self.read_len_prefixed_bytes(max_len, what)?;
+        let s = std::str::from_utf8(bytes).map_err(|_| PackError::InvalidUtf8)?;
+        budget.charge(
+            s.len().saturating_add(std::mem::size_of::<SharedStr>()),
+            what,
+        )?;
+        Ok(SharedStr::from(s))
     }
 }
 

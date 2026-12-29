@@ -236,11 +236,11 @@ pub fn parse_cleodoc1(bytes: &[u8], limits: &Limits) -> Result<CleoDocImport, Pa
         }
 
         manifest.push(ManifestRow {
-            task: dir.task.clone(),
-            slug: entry.slug.clone(),
+            task: dir.task.as_str().into(),
+            slug: entry.slug.as_str().into(),
             version_uid: entry.version.clone(),
             parent_version_uid: None,
-            mime: entry.mime.clone(),
+            mime: entry.mime.as_str().into(),
             sha256: actual_sha,
             byte_size: entry.size,
         });

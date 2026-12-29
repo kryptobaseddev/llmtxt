@@ -177,12 +177,7 @@ fn roundtrip_varied_objects_duplicates_and_multiblock() {
     assert_eq!(reader.get(&s_json, None).unwrap(), json_bytes);
 
     // Verify `objref/1` was recorded on doc_b!
-    let row_b = reader
-        .tables()
-        .objects
-        .iter()
-        .find(|o| o.sha256 == s_b)
-        .unwrap();
+    let row_b = reader.object_row(&s_b).unwrap();
     assert!(row_b.stages.iter().any(|s| s == STAGE_OBJREF_1));
 
     // Verify PackTables roundtrip equivalence
@@ -313,7 +308,7 @@ fn nested_b64_zip_deflate_unwrap_roundtrip() {
     // If pack-zlib or pack-preflate is enabled, verify unwrap stages actually engaged!
     #[cfg(any(feature = "pack-zlib", feature = "pack-preflate"))]
     {
-        let row = &reader.tables().objects[0];
+        let row = reader.object_row(&sha).unwrap();
         assert!(row.stages.iter().any(|s| s == STAGE_B64_1));
         assert!(row.stages.iter().any(|s| s == STAGE_ZIP_1));
         assert!(row.stages.iter().any(|s| s == STAGE_DEFLATE_1));
@@ -432,9 +427,7 @@ fn unknown_stage_unknown_codec_and_lying_ordinals_fail() {
 
     // 1. Unknown stage id -> UnknownStage on affected object, never guesses!
     let mut t_stage = tables.clone();
-    t_stage.objects[0]
-        .stages
-        .push("future-stage/99".to_string());
+    t_stage.objects[0].stages.push("future-stage/99".into());
     let mut r_stage = PackReader::from_tables(t_stage).unwrap();
     assert!(matches!(
         r_stage.get(&sha, None),
@@ -443,7 +436,7 @@ fn unknown_stage_unknown_codec_and_lying_ordinals_fail() {
 
     // 2. Unknown codec id -> UnknownCodec, never guesses!
     let mut t_codec = tables.clone();
-    t_codec.blocks[0].method = "quantum-zip/9".to_string();
+    t_codec.blocks[0].method = "quantum-zip/9".into();
     let mut r_codec = PackReader::from_tables(t_codec).unwrap();
     assert!(matches!(
         r_codec.get(&sha, None),

@@ -52,7 +52,7 @@ pub use codec::XzCodec;
 pub use codec::{
     BlockCodec, CODEC_RAW_1, CODEC_XZ_1, CODEC_ZSTD_1, CodecRegistry, RawCodec, ZstdCodec,
 };
-pub use error::{Limits, PackError, ReadOutcome, SourceError, sha256_bytes};
+pub use error::{Limits, PackError, ReadOutcome, SharedStr, SourceError, sha256_bytes};
 pub use history::{LooseObject, repack, repack_flat};
 pub use ids::IdentifierRow;
 pub use manifest::{ManifestAlias, ManifestRow, RefEdgeRow, SearchIndexRow};
@@ -64,5 +64,5 @@ pub use stage::{
 };
 pub use tables::{
     BlockRow, ChunkLoc, FLAT_FOOTER_LEN, FLAT_FOOTER_MAGIC, FLAT_HEADER_MAGIC, FORMAT_VERSION,
-    ObjectRow, PackTables, ReferenceRow,
+    ObjectRow, PackByteSource, PackTables, ReferenceRow,
 };

@@ -16,13 +16,12 @@ use std::collections::HashSet;
 impl PackReader {
     /// Return all logical manifest rows without decompressing any block.
     pub fn list_manifest(&self) -> &[ManifestRow] {
-        &self.tables.manifest
+        &self.manifest
     }
 
     /// Find all manifest aliases matching `(task, slug)` without decompressing any block.
     pub fn find_manifest(&self, task: &str, slug: &str) -> Vec<&ManifestRow> {
-        self.tables
-            .manifest
+        self.manifest
             .iter()
             .filter(|m| m.task == task && m.slug == slug)
             .collect()
@@ -30,21 +29,17 @@ impl PackReader {
 
     /// Look up a manifest alias by `version_uid` without decompressing any block.
     pub fn find_version(&self, version_uid: &str) -> Option<&ManifestRow> {
-        self.tables
-            .manifest
-            .iter()
-            .find(|m| m.version_uid == version_uid)
+        self.manifest.iter().find(|m| m.version_uid == version_uid)
     }
 
     /// Return all host-supplied reference graph rows.
     pub fn list_ref_graph(&self) -> &[RefEdgeRow] {
-        &self.tables.ref_graph
+        &self.ref_graph
     }
 
     /// Query outgoing reference edges from `from_id`.
     pub fn find_refs_from(&self, from_id: &str) -> Vec<&RefEdgeRow> {
-        self.tables
-            .ref_graph
+        self.ref_graph
             .iter()
             .filter(|e| e.from_id == from_id)
             .collect()
@@ -52,11 +47,7 @@ impl PackReader {
 
     /// Query incoming reference edges targeting `to_id`.
     pub fn find_refs_to(&self, to_id: &str) -> Vec<&RefEdgeRow> {
-        self.tables
-            .ref_graph
-            .iter()
-            .filter(|e| e.to_id == to_id)
-            .collect()
+        self.ref_graph.iter().filter(|e| e.to_id == to_id).collect()
     }
 
     /// Typed read of a full object enforcing explicit hard [`Limits`] on this call.
@@ -110,12 +101,7 @@ impl PackReader {
         source: Option<&dyn Source>,
         limits: &Limits,
     ) -> Result<Vec<u8>, PackError> {
-        let obj = self
-            .tables
-            .objects
-            .get(idx)
-            .ok_or(PackError::OutOfRangeOrdinal("object_id"))?
-            .clone();
+        let obj = self.load_object_row(idx, limits)?;
 
         self.stages.validate(&obj.stages)?;
 
@@ -139,7 +125,6 @@ impl PackReader {
         // Check whether decoded_len metadata is populated on all local chunks
         let can_skip = slice_refs.iter().all(|cr| match *cr {
             ChunkRef::Local(cid) => self
-                .tables
                 .chunks
                 .get(cid as usize)
                 .is_some_and(|loc| loc.decoded_len > 0),
@@ -155,7 +140,7 @@ impl PackReader {
         let mut needed_ext = Vec::new();
         for cr in slice_refs {
             let clen = match *cr {
-                ChunkRef::Local(cid) => self.tables.chunks[cid as usize].decoded_len as usize,
+                ChunkRef::Local(cid) => self.chunks[cid as usize].decoded_len as usize,
                 ChunkRef::BorrowedExternal { len, .. } => len as usize,
             };
             let cend = cursor
@@ -182,7 +167,7 @@ impl PackReader {
         cursor = 0;
         for cr in slice_refs {
             let clen = match *cr {
-                ChunkRef::Local(cid) => self.tables.chunks[cid as usize].decoded_len as usize,
+                ChunkRef::Local(cid) => self.chunks[cid as usize].decoded_len as usize,
                 ChunkRef::BorrowedExternal { len, .. } => len as usize,
             };
             let cend = cursor
@@ -200,7 +185,7 @@ impl PackReader {
             let hi = (end - cursor).min(clen);
             match *cr {
                 ChunkRef::Local(cid) => {
-                    let bid = self.tables.chunks[cid as usize].block_id;
+                    let bid = self.chunks[cid as usize].block_id;
                     touched_blocks.insert(bid);
                     if touched_blocks.len() > limits.max_blocks_per_read {
                         return Err(PackError::AllocationLimitExceeded("max_blocks_per_read"));
@@ -243,15 +228,13 @@ impl PackReader {
         source: Option<&dyn Source>,
         limits: &Limits,
     ) -> Result<Vec<u8>, PackError> {
-        let obj = self
-            .tables
-            .objects
-            .get(idx)
-            .ok_or(PackError::OutOfRangeOrdinal("object_id"))?
-            .clone();
+        let obj = self.load_object_row(idx, limits)?;
 
         if (obj.raw_len as usize) > limits.max_object_len {
             return Err(PackError::AllocationLimitExceeded("object raw_len"));
+        }
+        if obj.slice_chunks.len() > limits.max_slices_per_object {
+            return Err(PackError::AllocationLimitExceeded("slices per object"));
         }
         self.stages.validate(&obj.stages)?;
 
@@ -293,7 +276,6 @@ impl PackReader {
                 match *cr {
                     ChunkRef::Local(cid) => {
                         let bid = self
-                            .tables
                             .chunks
                             .get(cid as usize)
                             .ok_or(PackError::OutOfRangeOrdinal("chunk_id"))?
@@ -309,7 +291,7 @@ impl PackReader {
                         if total_slice_bytes > max_slices_total {
                             return Err(PackError::AllocationLimitExceeded("reconstructed slices"));
                         }
-                        buf.extend_from_slice(dec);
+                        buf.extend_from_slice(&dec);
                     }
                     ChunkRef::BorrowedExternal {
                         ext_obj_idx,
@@ -366,18 +348,19 @@ impl PackReader {
     ) -> Result<Vec<SearchIndexRow>, PackError> {
         let mut rows = Vec::new();
         let mut q_scratch = Vec::new();
-        let num_blocks = self.tables.blocks.len();
+        let num_blocks = self.blocks.len();
+        let lim = self.limits;
 
         if num_blocks > 0 && !pack_cfg.is_empty() {
             let mut sidx = VocabFreeHybridIndex::new(num_blocks as u32, pack_cfg);
-            let n_objs = self.tables.objects.len();
+            let n_objs = self.objects.len();
             for oi in 0..n_objs {
-                let obj_id = self.tables.objects[oi].id;
-                if self.obj_to_ref.contains_key(&obj_id) {
+                if self.obj_to_ref.contains_key(&(oi as u32)) {
                     continue;
                 }
-                let primary_block = self.tables.objects[oi].block as usize;
-                let sha = self.tables.objects[oi].sha256;
+                let obj = self.load_object_row(oi, &lim)?;
+                let primary_block = obj.block as usize;
+                let sha = obj.sha256;
                 let bytes = self.get(&sha, source)?;
                 sidx.add_doc(primary_block, &bytes, &mut q_scratch);
             }
@@ -387,11 +370,11 @@ impl PackReader {
         let num_ext_groups = self.ext_groups.len();
         if num_ext_groups > 0 && !ext_cfg.is_empty() {
             let mut esidx = VocabFreeHybridIndex::new(num_ext_groups as u32, ext_cfg);
-            let n_refs = self.tables.references.len();
+            let n_refs = self.references.len();
             let all_refs: Vec<usize> = (0..n_refs).collect();
             self.prefetch_externals(&all_refs, source)?;
             for ri in 0..n_refs {
-                let grp = self.tables.references[ri].group_id as usize;
+                let grp = self.references[ri].group_id as usize;
                 let bytes = self.ext_cache.get(&ri).unwrap();
                 esidx.add_doc(grp, bytes, &mut q_scratch);
             }
@@ -407,18 +390,18 @@ impl PackReader {
         source: Option<&dyn Source>,
     ) -> Result<Vec<IdentifierRow>, PackError> {
         let all_shas = self.list_objects();
-        let n_objs = self.tables.objects.len();
+        let n_objs = self.objects.len();
         let mut docs: Vec<Vec<u8>> = Vec::with_capacity(n_objs);
         let mut doc_masks: Vec<u64> = Vec::with_capacity(n_objs);
-        let num_blocks = self.tables.blocks.len();
+        let num_blocks = self.blocks.len();
+        let lim = self.limits;
 
         for oi in 0..n_objs {
-            let sha = self.tables.objects[oi].sha256;
+            let obj = self.load_object_row(oi, &lim)?;
+            let sha = obj.sha256;
             let bytes = self.get(&sha, source)?;
-            let mask = if !self.obj_to_ref.contains_key(&self.tables.objects[oi].id)
-                && self.tables.objects[oi].block < 64
-            {
-                1u64 << self.tables.objects[oi].block
+            let mask = if !self.obj_to_ref.contains_key(&obj.id) && obj.block < 64 {
+                1u64 << obj.block
             } else {
                 0
             };
@@ -445,10 +428,13 @@ impl PackReader {
     where
         F: FnMut([u8; 32], &[u8]) -> Vec<RefEdgeRow>,
     {
-        let n_objs = self.tables.objects.len();
+        let n_objs = self.objects.len();
         let mut edges = Vec::new();
         for oi in 0..n_objs {
-            let sha = self.tables.objects[oi].sha256;
+            let sha = self
+                .objects
+                .sha_at(oi)
+                .ok_or(PackError::OutOfRangeOrdinal("object_id"))?;
             let bytes = self.get(&sha, source)?;
             edges.extend(extractor(sha, &bytes));
         }
@@ -481,7 +467,7 @@ impl PackReader {
                             out.push(RefEdgeRow {
                                 from_id: from_hex.clone(),
                                 to_id: hex::encode(target),
-                                kind: "sha256".to_string(),
+                                kind: "sha256".into(),
                             });
                             i += 64;
                             continue;

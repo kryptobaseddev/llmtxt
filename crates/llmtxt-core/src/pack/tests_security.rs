@@ -315,7 +315,7 @@ fn hostile_overlapping_block_regions_rejected() {
     );
 }
 
-/// AC2(b): Object with excessive total slice count (on open) or multi-slice sum exceeding
+/// AC2(b): Object with excessive per-object slice count (on open) or multi-slice sum exceeding
 /// `max_object_len` (on read) MUST be rejected with AllocationLimitExceeded.
 #[test]
 fn hostile_excessive_object_slices_rejected() {
@@ -324,12 +324,12 @@ fn hostile_excessive_object_slices_rejected() {
     let sha = b.add_object(chunk_body);
     let (tables, _) = b.build_tables().unwrap();
 
-    // Case 1: Total slice count across objects exceeds Limits::max_total_object_slices on open!
+    // Case 1: Single object's slice count exceeds Limits::max_slices_per_object on open!
     let mut t_many = tables.clone();
     let single_ref = t_many.objects[0].slice_chunks[0].clone();
     t_many.objects[0].slice_chunks = vec![single_ref.clone(); 64];
     let tight_slice_limits = Limits {
-        max_total_object_slices: 32,
+        max_slices_per_object: 32,
         ..Default::default()
     };
     assert!(matches!(
@@ -595,4 +595,421 @@ fn history_1000_random_edits_measurement() {
         marginal,
     );
     assert_eq!(head_blks, 1);
+}
+
+/// Large-archive readability test 1: build a pack with MORE than 65,536 objects (70,000 objects)
+/// and read EVERY single object back under `Limits::default()`, verifying exact SHA-256 and bytes.
+#[test]
+fn large_pack_over_65536_objects_reads_every_object_under_default_limits() {
+    const N: usize = 70_000;
+    let mut opts = PackOptions::live();
+    opts.block_codec = CODEC_RAW_1.to_string();
+    opts.meta_codec = CODEC_ZSTD_1.to_string();
+    opts.enable_unwrap = false;
+    opts.enable_chunk = false;
+    opts.enable_objref = false;
+    opts.enable_ids = false;
+    opts.enable_wrt = false;
+    opts.pack_search = SearchIndexConfig::disabled();
+
+    let mut builder = PackBuilder::with_codecs(opts, CodecRegistry::with_defaults(1, 1, false));
+    let mut expected_shas = Vec::with_capacity(N);
+    for i in 0..N {
+        let mut payload = [0u8; 16];
+        payload[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        payload[8..16]
+            .copy_from_slice(&((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+        let sha = builder.add_object(payload.to_vec());
+        expected_shas.push(sha);
+    }
+
+    let (flat, stats) = builder.build_flat().expect("build 70,000-object flat pack");
+    assert_eq!(stats.total_objects, N);
+    assert!(stats.total_objects > 65_536);
+
+    // Open with DEFAULT Limits (streaming/paged object table!)
+    let mut reader =
+        PackReader::from_flat_owned(flat).expect("default reader must open >65,536-object pack");
+    assert_eq!(reader.object_count(), N);
+
+    let mut seen = 0usize;
+    reader
+        .for_each_object(None, |sha, bytes| {
+            assert_eq!(bytes.len(), 16);
+            assert_eq!(sha256_bytes(&bytes), sha);
+            let idx = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+            assert_eq!(expected_shas[idx], sha);
+            seen += 1;
+            Ok(())
+        })
+        .expect("read every object from >65,536-object pack under default limits");
+    assert_eq!(seen, N);
+    assert!(reader.cache_bytes() <= Limits::default().max_cache_bytes);
+}
+
+/// Large-archive readability test 2: build a flat pack LARGER than 256 MiB (`Limits::default().max_total_alloc`)
+/// and read EVERY object back under `Limits::default()`, verifying exact SHA-256 and bounded cache.
+#[test]
+fn large_flat_pack_over_256_mib_reads_every_object_under_default_limits() {
+    const OBJ_SIZE: usize = 4 * 1024 * 1024; // 4 MiB each
+    const N_OBJS: usize = 66; // 264 MiB > 256 MiB!
+
+    let mut opts = PackOptions::live();
+    opts.block_codec = CODEC_RAW_1.to_string();
+    opts.meta_codec = CODEC_ZSTD_1.to_string();
+    opts.block_target_bytes = OBJ_SIZE;
+    opts.enable_unwrap = false;
+    opts.enable_chunk = false;
+    opts.enable_objref = false;
+    opts.enable_ids = false;
+    opts.enable_wrt = false;
+    opts.pack_search = SearchIndexConfig::disabled();
+
+    let mut builder = PackBuilder::with_codecs(opts, CodecRegistry::with_defaults(1, 1, false));
+    let mut expected_shas: Vec<[u8; 32]> = Vec::with_capacity(N_OBJS);
+    for i in 0..N_OBJS {
+        let mut buf = vec![0u8; OBJ_SIZE];
+        // Fill with deterministic distinct pattern (first 16 bytes + stride stamps)
+        buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        buf[OBJ_SIZE - 8..OBJ_SIZE].copy_from_slice(&((i as u64) ^ 0xA5A5_5A5A).to_le_bytes());
+        for off in (0..OBJ_SIZE).step_by(4096) {
+            buf[off] = ((i.wrapping_mul(31) ^ (off >> 12)) & 0xFF) as u8;
+        }
+        expected_shas.push(builder.add_object(buf));
+    }
+
+    let (flat, stats) = builder.build_flat().expect("build >256 MiB flat pack");
+    drop(builder); // free builder buffers before opening reader
+    assert_eq!(stats.total_objects, N_OBJS);
+    assert!(
+        flat.len() > Limits::default().max_total_alloc,
+        "flat pack len {} must exceed default max_total_alloc {}",
+        flat.len(),
+        Limits::default().max_total_alloc
+    );
+
+    // Open with DEFAULT Limits (streaming block backend, zero upfront block copy!)
+    let mut reader =
+        PackReader::from_flat_owned(flat).expect("default reader must open >256 MiB flat pack");
+    assert_eq!(reader.object_count(), N_OBJS);
+
+    let mut seen = 0usize;
+    reader
+        .for_each_object(None, |sha, bytes| {
+            assert_eq!(bytes.len(), OBJ_SIZE);
+            assert_eq!(sha256_bytes(&bytes), sha);
+            let idx = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+            assert_eq!(expected_shas[idx], sha);
+            seen += 1;
+            Ok(())
+        })
+        .expect("read every object from >256 MiB flat pack under default limits");
+    assert_eq!(seen, N_OBJS);
+    assert!(
+        reader.cache_bytes() <= Limits::default().max_cache_bytes,
+        "cache_bytes {} exceeded default max_cache_bytes {}",
+        reader.cache_bytes(),
+        Limits::default().max_cache_bytes
+    );
+}
+
+/// Write-time builder enforcement: `PackBuilder` MUST refuse anything a default reader could not read
+/// (e.g., an object spanning > `max_blocks_per_read` blocks or exceeding `max_object_len`).
+#[test]
+fn builder_refuses_packs_unreadable_under_default_limits() {
+    // Case 1: Object spanning > 64 blocks (with 4 KiB blocks and ~360 KiB unique content)
+    let mut opts = PackOptions::live();
+    opts.block_target_bytes = 4096;
+    opts.block_codec = CODEC_RAW_1.to_string();
+    opts.enable_unwrap = false;
+    opts.enable_objref = false;
+    opts.enable_ids = false;
+    opts.enable_wrt = false;
+    opts.pack_search = SearchIndexConfig::disabled();
+
+    let mut b_blocks = PackBuilder::new(opts.clone());
+    let mut big_md = String::with_capacity(400_000);
+    for sec in 0..320u32 {
+        big_md.push_str(&format!(
+            "## Section {sec:04}\nUnique multi-block text payload {:016x} {:016x} {:016x}.\n{}\n\n",
+            (sec as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            (sec as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            (sec as u64).wrapping_mul(0x94D0_49BB_1331_11EB),
+            "x".repeat(1100)
+        ));
+    }
+    b_blocks.add_object(big_md.into_bytes());
+    let res = b_blocks.build_flat();
+    assert!(
+        matches!(
+            res,
+            Err(PackError::AllocationLimitExceeded("max_blocks_per_read"))
+        ),
+        "builder must refuse object spanning >64 blocks at write time, got {:?}",
+        res.err()
+    );
+
+    // Case 2: Object exceeding limits.max_object_len refused at write time
+    let mut opts_len = opts;
+    opts_len.limits.max_object_len = 4096;
+    let mut b_len = PackBuilder::new(opts_len);
+    b_len.add_object(vec![b'Z'; 8192]);
+    let res_len = b_len.build_flat();
+    assert!(
+        matches!(
+            res_len,
+            Err(PackError::AllocationLimitExceeded("object raw_len"))
+        ),
+        "builder must refuse object exceeding max_object_len at write time, got {:?}",
+        res_len.err()
+    );
+}
+
+/// Property test: across 48 seeded arbitrary builder configurations (including aggressive small
+/// block sizes and large multi-block payloads), EVERY `Ok` output produced by `PackBuilder` MUST
+/// be openable and readable bit-for-bit by a default `PackReader` under `Limits::default()`.
+#[test]
+fn property_builder_output_always_readable_by_default_reader() {
+    let mut ok_cases = 0usize;
+    let mut refused_cases = 0usize;
+
+    for case_idx in 0..48u64 {
+        let seed = 0xB01D_CAFE_0000_0001u64.wrapping_add(case_idx.wrapping_mul(0x9E37_79B9));
+        let mut rng = PropRng::new(seed);
+
+        let mut opts = PackOptions::live();
+        opts.block_target_bytes = match rng.range(4) {
+            0 => 4096,
+            1 => 8192,
+            2 => 32_768,
+            _ => 262_144,
+        };
+        opts.block_codec = if rng.gen_bool(50) {
+            CODEC_RAW_1.to_string()
+        } else {
+            CODEC_ZSTD_1.to_string()
+        };
+        opts.pack_search = SearchIndexConfig::disabled();
+        opts.external_search = SearchIndexConfig::disabled();
+        // Deliberately test that even if a caller passes looser options.limits, the builder
+        // STILL refuses packs that a default reader could not read!
+        if rng.gen_bool(25) {
+            opts.limits.max_blocks_per_read = 512;
+        }
+
+        let mut builder = PackBuilder::with_codecs(opts, CodecRegistry::with_defaults(1, 1, false));
+        let mut expected: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        let n_objs = 1 + rng.range(16);
+        for j in 0..n_objs {
+            let body: Vec<u8> = if case_idx.is_multiple_of(6) && j == 0 {
+                // Intentionally large multi-section doc that may span >64 small blocks
+                let mut s = String::with_capacity(320_000);
+                for sec in 0..280u32 {
+                    s.push_str(&format!(
+                        "## S{sec:03}\n{:016x} {}\n\n",
+                        rng.next_u64(),
+                        "p".repeat(1050)
+                    ));
+                }
+                s.into_bytes()
+            } else {
+                let len = rng.range(12_000);
+                (0..len).map(|_| rng.next_u64() as u8).collect()
+            };
+            let sha = builder.add_version(
+                format!("T{}", rng.range(4)),
+                format!("doc-{}", rng.range(4)),
+                format!("v{j:03}"),
+                None,
+                "application/octet-stream",
+                body.clone(),
+            );
+            expected.insert(sha, body);
+        }
+
+        match builder.build_flat() {
+            Err(PackError::AllocationLimitExceeded(_)) => {
+                refused_cases += 1;
+            }
+            Err(other) => {
+                panic!("unexpected builder error on seed=0x{seed:016x}: {other}");
+            }
+            Ok((flat, _)) => {
+                ok_cases += 1;
+                let mut reader = PackReader::from_flat_owned(flat).unwrap_or_else(|e| {
+                    panic!(
+                        "default reader failed to open builder output on seed=0x{seed:016x}: {e}"
+                    )
+                });
+                assert_eq!(reader.object_count(), expected.len());
+                for (sha, want) in &expected {
+                    let got = reader.get(sha, None).unwrap_or_else(|e| {
+                        panic!("default reader failed to get object on seed=0x{seed:016x}: {e}")
+                    });
+                    assert_eq!(&got, want, "byte mismatch on seed=0x{seed:016x}");
+                }
+            }
+        }
+    }
+    assert!(ok_cases > 0, "expected readable builder outputs");
+    assert!(refused_cases > 0, "expected write-time limit refusals");
+}
+
+/// AC2: Hostile pack with 1 KiB manifest dictionary entries (task, slug, mime) referenced by
+/// tens of thousands of rows MUST intern strings (no string cloning) AND charge every row to
+/// `Limits::max_total_alloc`, refusing at a small bound with `AllocationLimitExceeded`.
+#[test]
+fn hostile_manifest_string_clone_bomb_rejected_at_small_bound() {
+    let mut b = PackBuilder::new(PackOptions::live());
+    let sha = b.add_object(b"anchor payload".to_vec());
+    let (mut tables, _) = b.build_tables().unwrap();
+
+    // 20,000 manifest rows all referencing the same 1 KiB task, slug, and mime (~60 MiB if cloned!)
+    let big_task: SharedStr = "t".repeat(1000).into();
+    let big_slug: SharedStr = "s".repeat(1000).into();
+    let big_mime: SharedStr = "m".repeat(1000).into();
+    tables.manifest = (0..20_000u32)
+        .map(|i| ManifestRow {
+            task: big_task.clone(),
+            slug: big_slug.clone(),
+            version_uid: format!("v{i}"),
+            parent_version_uid: None,
+            mime: big_mime.clone(),
+            sha256: sha,
+            byte_size: 14,
+        })
+        .collect();
+
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let flat = tables.to_flat_bytes(CODEC_ZSTD_1, &codecs).unwrap();
+    // Compressed flat pack is tiny (well under 256 KiB)!
+    assert!(
+        flat.len() < 256 * 1024,
+        "hostile manifest flat pack should be tiny, got {} bytes",
+        flat.len()
+    );
+
+    // 1. Small working-memory bound (256 KiB) MUST refuse cleanly with AllocationLimitExceeded!
+    let small_limits = Limits {
+        max_total_alloc: 256 * 1024,
+        ..Default::default()
+    };
+    let res_reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        small_limits,
+    );
+    assert!(
+        matches!(res_reader, Err(PackError::AllocationLimitExceeded(_))),
+        "hostile manifest bomb must fail at 256 KiB bound, got {:?}",
+        res_reader.err()
+    );
+    let res_tables = PackTables::from_flat_bytes(&flat, &CodecRegistry::default(), &small_limits);
+    assert!(
+        matches!(res_tables, Err(PackError::AllocationLimitExceeded(_))),
+        "PackTables::from_flat_bytes must also reject hostile manifest bomb at 256 KiB bound"
+    );
+
+    // 2. When opened with a budget sufficient for interned row structs (8 MiB << 60 MiB cloned!),
+    //    verify all 20,000 rows share ONE interned allocation per dictionary string!
+    let intern_limits = Limits {
+        max_total_alloc: 8 * 1024 * 1024,
+        ..Default::default()
+    };
+    let reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        intern_limits,
+    )
+    .expect("interned manifest must fit easily in 8 MiB budget");
+    let rows = reader.list_manifest();
+    assert_eq!(rows.len(), 20_000);
+    for row in &rows[1..] {
+        assert!(rows[0].task.ptr_eq(&row.task));
+        assert!(rows[0].slug.ptr_eq(&row.slug));
+        assert!(rows[0].mime.ptr_eq(&row.mime));
+    }
+}
+
+/// AC2: Hostile pack whose `stage_dict` holds a 128-byte stage name repeated 64 times across
+/// thousands of objects MUST intern stage strings AND charge allocations to `Limits::max_total_alloc`,
+/// refusing cleanly at a small bound.
+#[test]
+fn hostile_object_stage_string_clone_bomb_rejected_at_small_bound() {
+    let b = PackBuilder::new(PackOptions::live());
+    let (mut tables, _) = b.build_tables().unwrap();
+
+    // Create 6,000 objects each declaring 64 references to a 120-byte stage string (~46 MiB if cloned!)
+    let big_stage: SharedStr = "s".repeat(120).into();
+    let stages_64 = vec![big_stage.clone(); 64];
+    tables.objects = (0..6_000u32)
+        .map(|i| {
+            let mut sha = [0u8; 32];
+            sha[0..4].copy_from_slice(&i.to_le_bytes());
+            ObjectRow {
+                id: i,
+                sha256: sha,
+                raw_len: 0,
+                block: 0,
+                start: 0,
+                len: 0,
+                stages: stages_64.clone(),
+                slice_chunks: Vec::new(),
+                unwrap_tree: None,
+            }
+        })
+        .collect();
+
+    let codecs = CodecRegistry::with_defaults(1, 1, false);
+    let flat = tables.to_flat_bytes(CODEC_ZSTD_1, &codecs).unwrap();
+    // Compressed flat pack is tiny!
+    assert!(
+        flat.len() < 256 * 1024,
+        "hostile stage-bomb flat pack should be tiny, got {} bytes",
+        flat.len()
+    );
+
+    // 1. Small bound (256 KiB) MUST reject BOTH PackReader::from_flat_with AND PackTables::from_flat_bytes!
+    let small_limits = Limits {
+        max_total_alloc: 256 * 1024,
+        ..Default::default()
+    };
+    let res_reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        small_limits,
+    );
+    assert!(
+        matches!(res_reader, Err(PackError::AllocationLimitExceeded(_))),
+        "hostile stage bomb must fail PackReader at 256 KiB bound, got {:?}",
+        res_reader.err()
+    );
+    let res_tables = PackTables::from_flat_bytes(&flat, &CodecRegistry::default(), &small_limits);
+    assert!(
+        matches!(res_tables, Err(PackError::AllocationLimitExceeded(_))),
+        "hostile stage bomb must fail PackTables at 256 KiB bound, got {:?}",
+        res_tables.err()
+    );
+
+    // 2. When opened under a modest budget (4 MiB << 46 MiB cloned), verify paged stage strings are interned!
+    let modest_limits = Limits {
+        max_total_alloc: 4 * 1024 * 1024,
+        ..Default::default()
+    };
+    let mut reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        modest_limits,
+    )
+    .expect("paged/interned stage bomb must fit in 4 MiB without cloning 46 MiB");
+    let shas = reader.list_objects();
+    let r0 = reader.object_row(&shas[0]).unwrap();
+    let r1 = reader.object_row(&shas[1]).unwrap();
+    assert_eq!(r0.stages.len(), 64);
+    assert!(r0.stages[0].ptr_eq(&r0.stages[63]));
+    assert!(r0.stages[0].ptr_eq(&r1.stages[0]));
 }

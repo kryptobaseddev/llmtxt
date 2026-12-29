@@ -10,7 +10,7 @@ use crate::pack::chunk::{
     split_structural,
 };
 use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
-use crate::pack::error::{Limits, PackError, sha256_bytes};
+use crate::pack::error::{Limits, PackError, SharedStr, sha256_bytes};
 use crate::pack::history::plan_history_layout;
 use crate::pack::ids::{IdentDict, escape_high_bytes};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
@@ -190,11 +190,11 @@ impl PackBuilder {
         let byte_size = bytes.len() as u64;
         let sha256 = self.add_object(bytes);
         self.manifest.push(ManifestRow {
-            task: task.into(),
-            slug: slug.into(),
+            task: task.into().into(),
+            slug: slug.into().into(),
             version_uid: version_uid.into(),
             parent_version_uid,
-            mime: mime.into(),
+            mime: mime.into().into(),
             sha256,
             byte_size,
         });
@@ -216,7 +216,7 @@ impl PackBuilder {
         self.ref_graph.push(RefEdgeRow {
             from_id: from_id.into(),
             to_id: to_id.into(),
-            kind: kind.into(),
+            kind: kind.into().into(),
         });
     }
 
@@ -251,12 +251,22 @@ impl PackBuilder {
     }
 
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
+    ///
+    /// Enforces both `self.options.limits` and [`Limits::default()`] at write time so the
+    /// builder never emits a pack that a default reader could not open and read completely.
     pub fn build_tables(&self) -> Result<(PackTables, PackStats), PackError> {
+        let effective_limits = self.options.limits.min_with(&Limits::default());
+        if self.objects.len() > effective_limits.max_objects {
+            return Err(PackError::AllocationLimitExceeded("objects"));
+        }
         let mut ext_objs: Vec<&PendingObject> = Vec::new();
         let mut raw_pack_objs: Vec<&PendingObject> = Vec::new();
         let mut raw_bytes = 0usize;
 
         for obj in self.objects.values() {
+            if obj.bytes.len() > effective_limits.max_object_len {
+                return Err(PackError::AllocationLimitExceeded("object raw_len"));
+            }
             raw_bytes += obj.bytes.len();
             if obj.external.is_some() {
                 ext_objs.push(obj);
@@ -553,15 +563,19 @@ impl PackBuilder {
 
         // Compress blocks via CodecRegistry
         let bcodec = self.codecs.get(&self.options.block_codec)?;
+        let block_method = SharedStr::from(self.options.block_codec.as_str());
         let mut blocks: Vec<BlockRow> = Vec::with_capacity(blocks_raw.len());
         let mut text_blocks_bytes = 0usize;
         for (bid, raw_blk) in blocks_raw.iter().enumerate() {
+            if raw_blk.len() > effective_limits.max_block_raw_len {
+                return Err(PackError::AllocationLimitExceeded("block len"));
+            }
             let bsha = sha256_bytes(raw_blk);
             let comp = bcodec.compress(raw_blk)?;
             text_blocks_bytes += comp.len();
             blocks.push(BlockRow {
                 id: bid as u32,
-                method: self.options.block_codec.clone(),
+                method: block_method.clone(),
                 raw_len: raw_blk.len() as u32,
                 sha256: bsha,
                 data: comp,
@@ -582,6 +596,15 @@ impl PackBuilder {
             None
         };
         let mut q_scratch = Vec::new();
+
+        let st_b64 = SharedStr::from(STAGE_B64_1);
+        let st_zip = SharedStr::from(STAGE_ZIP_1);
+        let st_def = SharedStr::from(STAGE_DEFLATE_1);
+        let st_chunk = SharedStr::from(STAGE_CHUNK_1);
+        let st_objref = SharedStr::from(STAGE_OBJREF_1);
+        let st_ids = SharedStr::from(STAGE_IDS_1);
+        let st_wrt = SharedStr::from(STAGE_WRT_1);
+        let st_derive = SharedStr::from(STAGE_DERIVE_1);
 
         for (pi, obj) in pack_objs.iter().enumerate() {
             let slices = std::mem::take(&mut per_pack_slices[pi]);
@@ -630,25 +653,25 @@ impl PackBuilder {
 
             let mut stages = Vec::new();
             if u_b64 {
-                stages.push(STAGE_B64_1.to_string());
+                stages.push(st_b64.clone());
             }
             if u_zip {
-                stages.push(STAGE_ZIP_1.to_string());
+                stages.push(st_zip.clone());
             }
             if u_def {
-                stages.push(STAGE_DEFLATE_1.to_string());
+                stages.push(st_def.clone());
             }
             if self.options.enable_chunk {
-                stages.push(STAGE_CHUNK_1.to_string());
+                stages.push(st_chunk.clone());
             }
             if any_objref {
-                stages.push(STAGE_OBJREF_1.to_string());
+                stages.push(st_objref.clone());
             }
             if any_ids {
-                stages.push(STAGE_IDS_1.to_string());
+                stages.push(st_ids.clone());
             }
             if wrt_dict_opt.is_some() && any_local {
-                stages.push(STAGE_WRT_1.to_string());
+                stages.push(st_wrt.clone());
             }
 
             // Record contiguous (block, start, len) when object is a single local chunk with no unwrap!
@@ -701,13 +724,13 @@ impl PackBuilder {
                 block: 0,
                 start: 0,
                 len: 0,
-                stages: vec![STAGE_DERIVE_1.to_string()],
+                stages: vec![st_derive.clone()],
                 slice_chunks: Vec::new(),
                 unwrap_tree: None,
             });
             references.push(ReferenceRow {
                 obj_id: oid,
-                kind: kind.clone(),
+                kind: SharedStr::from(kind.as_str()),
                 locator: locator.clone(),
                 group_id: grp,
             });
@@ -771,13 +794,21 @@ impl PackBuilder {
             references,
             meta,
         };
+        tables.validate_readable_under(&effective_limits)?;
         Ok((tables, stats))
     }
 
     /// Build a self-verifying flat-file LTXP v2 pack byte vector.
+    ///
+    /// Refuses at write time if the output could not be opened and read under default reader limits.
     pub fn build_flat(&self) -> Result<(Vec<u8>, PackStats), PackError> {
         let (tables, stats) = self.build_tables()?;
-        let flat = tables.to_flat_bytes(&self.options.meta_codec, &self.codecs)?;
+        let effective_limits = self.options.limits.min_with(&Limits::default());
+        let flat = tables.to_flat_bytes_checked(
+            &self.options.meta_codec,
+            &self.codecs,
+            &effective_limits,
+        )?;
         Ok((flat, stats))
     }
 }
