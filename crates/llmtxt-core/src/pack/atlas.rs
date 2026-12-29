@@ -450,6 +450,7 @@ pub struct EntryPointLine {
 /// Result of [`entry`]: budgeted high-level map of the pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryMapResult {
+    pub error: Option<String>,
     pub pack_digest: [u8; 32],
     pub index_complete: bool,
     pub total_documents: u32,
@@ -480,12 +481,30 @@ fn filtered_link_counts(
 }
 
 /// Build the budgeted entry map: kinds & counts, top linked entry points, and recent changes.
+/// A foreign index returns [`StopReason::Error`] before reading any rows.
 pub fn entry(
     web: &IndexWeb,
+    reader: &PackReader,
     budget_tokens: usize,
     include_cold: bool,
     allowed_ids: Option<&HashSet<String>>,
 ) -> EntryMapResult {
+    if let Some(error) = web.pack_mismatch(reader) {
+        return EntryMapResult {
+            error: Some(error),
+            index_complete: web.complete,
+            pack_digest: reader.pack_digest(),
+            total_documents: 0,
+            total_versions: 0,
+            kind_counts: Vec::new(),
+            entry_points: Vec::new(),
+            recent: Vec::new(),
+            next_cursor: None,
+            tokens_used: 0,
+            budget_tokens,
+            stop_reason: StopReason::Error,
+        };
+    }
     let (in_c, out_c) = filtered_link_counts(web, allowed_ids);
     let visible_docs: Vec<&DocumentIndexRow> = web
         .documents
@@ -581,6 +600,7 @@ pub fn entry(
     };
 
     EntryMapResult {
+        error: None,
         pack_digest: web.pack_digest,
         index_complete: web.complete,
         total_documents: visible_docs.len() as u32,
@@ -624,6 +644,7 @@ pub struct ListLine {
 /// Paginated, budgeted result of [`list`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListResult {
+    pub error: Option<String>,
     pub index_complete: bool,
     pub items: Vec<ListLine>,
     pub total_matching: usize,
@@ -634,13 +655,27 @@ pub struct ListResult {
 }
 
 /// List matching documents or versions with explicit status, cold/superseded handling, cursor, and token budget.
+/// A foreign index returns [`StopReason::Error`] before reading any rows.
 pub fn list(
     web: &IndexWeb,
+    reader: &PackReader,
     filter: &ListFilter,
     cursor: Option<&str>,
     budget_tokens: usize,
     allowed_ids: Option<&HashSet<String>>,
 ) -> ListResult {
+    if let Some(error) = web.pack_mismatch(reader) {
+        return ListResult {
+            error: Some(error),
+            index_complete: web.complete,
+            items: Vec::new(),
+            total_matching: 0,
+            next_cursor: None,
+            tokens_used: 0,
+            budget_tokens,
+            stop_reason: StopReason::Error,
+        };
+    }
     let (in_c, out_c) = filtered_link_counts(web, allowed_ids);
     let mut matching: Vec<&VersionIndexRow> = web
         .versions
@@ -706,6 +741,7 @@ pub fn list(
     };
 
     ListResult {
+        error: None,
         index_complete: web.complete,
         items,
         total_matching,
@@ -1013,6 +1049,7 @@ pub struct CorpusMapDocLine {
 /// Budgeted whole-corpus map that degrades cleanly by level: `Sections -> Documents -> Summary` (T876 AC1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorpusMapResult {
+    pub error: Option<String>,
     pub pack_digest: [u8; 32],
     pub index_complete: bool,
     pub level: MapLevel,
@@ -1029,12 +1066,30 @@ pub struct CorpusMapResult {
 /// Build a budgeted map of the entire visible corpus that fits `budget_tokens` and degrades
 /// cleanly by level: all documents + sections (`MapLevel::Sections`), then documents only
 /// (`MapLevel::Documents`), then kind summary + top ranked documents (`MapLevel::Summary`).
+/// A foreign index returns [`StopReason::Error`] before reading any rows.
 pub fn corpus_map(
     web: &IndexWeb,
+    reader: &PackReader,
     budget_tokens: usize,
     include_cold: bool,
     allowed_ids: Option<&HashSet<String>>,
 ) -> CorpusMapResult {
+    if let Some(error) = web.pack_mismatch(reader) {
+        return CorpusMapResult {
+            error: Some(error),
+            index_complete: web.complete,
+            pack_digest: reader.pack_digest(),
+            level: MapLevel::Summary,
+            degraded: true,
+            total_documents: 0,
+            total_sections: 0,
+            kind_counts: Vec::new(),
+            documents: Vec::new(),
+            tokens_used: 0,
+            budget_tokens,
+            stop_reason: StopReason::Error,
+        };
+    }
     let (in_c, out_c) = filtered_link_counts(web, allowed_ids);
     let mut visible_docs: Vec<&DocumentIndexRow> = web
         .documents
@@ -1133,6 +1188,7 @@ pub fn corpus_map(
             });
         }
         return CorpusMapResult {
+            error: None,
             pack_digest: web.pack_digest,
             index_complete: web.complete,
             level: MapLevel::Sections,
@@ -1166,6 +1222,7 @@ pub fn corpus_map(
             });
         }
         return CorpusMapResult {
+            error: None,
             pack_digest: web.pack_digest,
             index_complete: web.complete,
             level: MapLevel::Documents,
@@ -1219,6 +1276,7 @@ pub fn corpus_map(
     };
 
     CorpusMapResult {
+        error: None,
         pack_digest: web.pack_digest,
         index_complete: web.complete,
         level: MapLevel::Summary,
