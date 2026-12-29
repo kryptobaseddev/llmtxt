@@ -34,6 +34,7 @@ impl Resolver for Records {
             "B@3" => (RECORD_B, Current),
             "large@3" => {
                 return Some(CitationTarget {
+                    address: r.address.into(),
                     revision: "3".into(),
                     text: format!("{RECORD_B}{}", "x".repeat(2048)),
                     state: Current,
@@ -49,6 +50,7 @@ impl Resolver for Records {
             ),
             "wrong@3" => {
                 return Some(CitationTarget {
+                    address: r.address.into(),
                     revision: "4".into(),
                     text: RECORD_B.into(),
                     state: Changed,
@@ -58,6 +60,7 @@ impl Resolver for Records {
             _ => return None,
         };
         Some(CitationTarget {
+            address: r.address.into(),
             revision: r.revision?.to_owned(),
             text: text.into(),
             state,
@@ -85,7 +88,7 @@ fn record_a_does_not_contain_record_bs_rule() {
     assert_eq!(checks[1].text.as_deref(), Some(RULE));
     let embed = format!("!{wrong}");
     let result = expand(&embed, &resolver, ExpandOptions::default());
-    assert_eq!(result.text, embed);
+    assert_eq!(result.text, "…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::PassageNotFound);
     assert!(result.sources.is_empty());
     assert_eq!(resolver.ordinary.get(), 0);
@@ -108,7 +111,7 @@ fn moved_passage_is_verified_only_in_the_pinned_revision() {
     let result = expand(&format!("!{old}"), &resolver, ExpandOptions::default());
     assert_eq!(result.text, RULE);
     assert_eq!(result.sources[0].address, "project:demo/old@3");
-    assert_eq!(result.sources[0].hash, hash_content(RECORD_B));
+    assert_eq!(result.sources[0].hash, hash_content(RULE));
     assert_eq!(resolver.ordinary.get(), 0);
 }
 
@@ -142,7 +145,7 @@ fn supersession_missing_denial_and_wrong_revision_are_distinct_from_drift() {
 }
 
 #[test]
-fn every_expansion_checks_permissions_and_digest_including_html_cache_hits() {
+fn every_expansion_checks_permissions_and_digest_before_delivery() {
     let resolver = Records::default();
     let link = rule("B@3");
     let embed = format!("!{link}");
@@ -157,13 +160,13 @@ fn every_expansion_checks_permissions_and_digest_including_html_cache_hits() {
     assert!(rendered.html.contains(RULE));
     assert!(!rendered.html.contains("latest, never quote this"));
     assert!(!rendered.html.contains("hx-get"));
-    assert!(rendered.html.contains("data-passage="));
+    assert!(!rendered.html.contains("data-passage="));
     assert_eq!(
         rendered.diagnostics[0].code,
         DiagnosticCode::PassageNotFound
     );
-    assert_eq!(resolver.checked.get(), 1);
-    assert_eq!(resolver.ordinary.get(), 1);
+    assert_eq!(resolver.checked.get(), 3);
+    assert_eq!(resolver.ordinary.get(), 2);
     assert_eq!(
         expand(&embed, &resolver, ExpandOptions::default()).text,
         RULE
@@ -171,13 +174,13 @@ fn every_expansion_checks_permissions_and_digest_including_html_cache_hits() {
     resolver.denied.set(true);
     assert_eq!(
         expand(&embed, &resolver, ExpandOptions::default()).text,
-        embed
+        "…"
     );
     let denied = render_html(&embed, options());
     assert_eq!(denied.diagnostics[0].code, DiagnosticCode::Missing);
     assert!(!denied.html.contains(RULE));
     assert!(!denied.html.contains("hx-get"));
-    assert_eq!(resolver.checked.get(), 4);
+    assert_eq!(resolver.checked.get(), 7);
 }
 
 #[test]
@@ -371,7 +374,7 @@ fn non_pin_suffixes_preserve_the_legacy_wikilink_grammar() {
 }
 
 #[test]
-fn checks_bound_distinct_lookups_and_share_passages_only_within_one_call() {
+fn checks_bound_every_lookup_and_never_reuse_quotes() {
     let resolver = Records::default();
     let link = rule("B@3");
     let mut input = link.repeat(10);
@@ -384,10 +387,8 @@ fn checks_bound_distinct_lookups_and_share_passages_only_within_one_call() {
     assert_eq!(results.len(), 1035);
     assert_eq!(results[10].status, CitationStatus::Missing);
     assert_eq!(results[1033].status, CitationStatus::ResolutionLimit);
-    assert!(std::sync::Arc::ptr_eq(
-        results[0].text.as_ref().unwrap(),
-        results[1034].text.as_ref().unwrap()
-    ));
+    assert_eq!(results[1034].status, CitationStatus::ResolutionLimit);
+    assert!(results[1034].text.is_none());
     resolver.denied.set(true);
     assert_eq!(
         check_citations(&link, &resolver).next().unwrap().status,
@@ -397,7 +398,7 @@ fn checks_bound_distinct_lookups_and_share_passages_only_within_one_call() {
 }
 
 #[test]
-fn checked_links_charge_a_repeated_target_once_per_render() {
+fn checked_links_charge_the_passage_each_time() {
     let resolver = Records::default();
     let source = rule("large@3").repeat(10);
     let rendered = render_html(
@@ -413,7 +414,7 @@ fn checked_links_charge_a_repeated_target_once_per_render() {
         "{:?}",
         rendered.diagnostics
     );
-    assert_eq!(resolver.checked.get(), 1);
+    assert_eq!(resolver.checked.get(), 20);
     assert_eq!(rendered.html.matches("data-passage=").count(), 10);
 }
 
@@ -423,6 +424,7 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
     impl Resolver for Echo {
         fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: "wrong body".into(),
                 state: RevisionState::Current,
@@ -449,7 +451,7 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
         CitationStatus::DigestMismatch
     );
     let expanded = expand(&input, &Echo, ExpandOptions::default());
-    assert_eq!(expanded.text, input);
+    assert_eq!(expanded.text, "…");
     assert_eq!(expanded.diagnostics[0].code, DiagnosticCode::DigestMismatch);
     let rendered = render_html(
         &input,
@@ -467,6 +469,7 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
 #[test]
 fn subject_lookup_reports_only_in_force_records_or_a_scoped_conflict() {
     let target = |state, text: &str| CitationTarget {
+        address: "receipt".into(),
         state,
         text: text.into(),
         revision: "3".into(),
@@ -532,6 +535,7 @@ fn whole_digest_uses_checked_state_instead_of_assuming_current() {
                 _ => return None,
             };
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: RULE.into(),
                 state,
@@ -559,7 +563,7 @@ fn whole_digest_uses_checked_state_instead_of_assuming_current() {
 }
 
 #[test]
-fn checked_budget_charges_distinct_passages_not_full_targets() {
+fn checked_budget_charges_each_passage_not_full_targets() {
     struct Books(Cell<usize>);
     impl Resolver for Books {
         fn resolve(&self, _: &Reference<'_>) -> Resolution {
@@ -568,6 +572,7 @@ fn checked_budget_charges_distinct_passages_not_full_targets() {
         fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
             self.0.set(self.0.get() + 1);
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: "x".repeat(3 * 1024 * 1024),
                 state: RevisionState::Current,
@@ -585,7 +590,7 @@ fn checked_budget_charges_distinct_passages_not_full_targets() {
             .collect::<Vec<_>>(),
         ["x", "xx", "x", "x"].map(Into::into)
     );
-    assert_eq!(books.0.get(), 2);
+    assert_eq!(books.0.get(), 4);
     let render = render_html(
         &input,
         RenderOptions {
@@ -595,7 +600,7 @@ fn checked_budget_charges_distinct_passages_not_full_targets() {
         },
     );
     assert!(render.diagnostics.is_empty());
-    assert_eq!(books.0.get(), 4);
+    assert_eq!(books.0.get(), 12);
     let body = "x".repeat(1024);
     let input = format!(
         "{} {}",

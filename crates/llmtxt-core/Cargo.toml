@@ -56,6 +56,11 @@ diffy = "0.4.2"
 # Loro CRDT — replaces yrs (T388). Pin to 1.x; incompatible with Yrs binary format.
 loro = { version = "1.0", optional = true }
 
+# libtest cannot mark a test as skipped at runtime.
+[[test]]
+name = "akb_pullins"
+harness = false
+
 [[bench]]
 name = "compression"
 harness = false

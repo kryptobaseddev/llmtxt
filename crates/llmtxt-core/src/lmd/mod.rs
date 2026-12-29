@@ -24,10 +24,10 @@ use std::sync::Arc;
 pub use agent::{AgentViewOptions, agent_view, from_agent_view};
 pub use blocks::{Block, BlockKind, Fence};
 pub use citations::{
-    AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, Passage, RevisionState,
-    SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
+    AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, DigestTarget, Passage,
+    RevisionState, SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
 };
-pub use corpus::{Edge, LinkGraph, graph, map, read};
+pub use corpus::{Edge, LinkGraph, graph, map, read, reader_graph, reader_map};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
     component_manifest, edit_block, edit_block_at, edit_section, rewrite_references,

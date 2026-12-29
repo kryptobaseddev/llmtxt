@@ -51,6 +51,26 @@ pub(super) fn markdown_input(source: &str) -> Cow<'_, str> {
 
 /// Scan the original Markdown in UTF-8 byte offsets.
 pub fn scan(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::Prose)
+}
+
+#[derive(PartialEq)]
+enum References {
+    Prose,
+    Reader,
+    None,
+}
+
+pub(super) fn reader(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::Reader)
+}
+
+// Redaction can change word boundaries. Only parse the Markdown structure again.
+pub(super) fn structure(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::None)
+}
+
+fn scan_with(source: &str, mode: References) -> LmdDoc<'_> {
     let start = source
         .strip_prefix('\u{feff}')
         .map_or(0, |_| '\u{feff}'.len_utf8());
@@ -69,9 +89,20 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
     let mut offset = 0;
     for (index, raw) in lines(source).enumerate() {
         let line = index + 1;
+        let line_start = offset;
         let from = offset.max(body);
         offset += raw.len();
         if from >= offset {
+            if mode == References::Reader && doc.frontmatter.is_some() {
+                let end = line_start + raw.trim_end_matches(['\r', '\n']).len();
+                references(
+                    source,
+                    line_start..end,
+                    line_start,
+                    line,
+                    &mut doc.references,
+                );
+            }
             continue;
         }
         let text = source[from..offset].trim_end_matches(['\r', '\n']);
@@ -99,22 +130,34 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
 
         let skip = markdown.opaque.partition_point(|s| s.end <= from);
         let opaque = &markdown.opaque[skip..];
-        if !opaque.first().is_some_and(|s| s.start <= from)
-            && component(text, from, offset, line, &mut doc.components, &mut stack)
+        let fence = !opaque.first().is_some_and(|s| s.start <= from)
+            && component(text, from, offset, line, &mut doc.components, &mut stack);
+        let end = from + text.len();
+        if mode == References::Reader
+            && (fence
+                || doc
+                    .components
+                    .last()
+                    .is_some_and(|c| c.name == "CleoQuery" && c.line == line))
+            && let Some(start) = text.find('=')
         {
+            references(source, from + start..end, from, line, &mut doc.references);
+        }
+        if fence {
             fences.push(from..offset);
             continue;
         }
-        let end = from + text.len();
         let mut cursor = from;
         for span in opaque.iter().take_while(|s| s.start < end) {
-            if cursor < span.start {
+            if mode != References::None && cursor < span.start {
                 references(source, cursor..span.start, from, line, &mut doc.references);
             }
             cursor = span.end;
         }
         if cursor < end {
-            references(source, cursor..end, from, line, &mut doc.references);
+            if mode != References::None {
+                references(source, cursor..end, from, line, &mut doc.references);
+            }
             if let Some(block) = block_id(source, from..end, cursor, line) {
                 doc.block_ids.push(block);
             }
