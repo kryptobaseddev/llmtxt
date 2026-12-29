@@ -335,14 +335,14 @@ fn depth_default_three_and_zero_are_enforced() {
         ("d", "d"),
     ]);
     let result = expand("![[a]]", &docs, ExpandOptions::default());
-    assert_eq!(result.text, "abc…");
+    assert_eq!(result.text, "abc⟨incomplete⟩");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
     let disabled = ExpandOptions {
         max_depth: 0,
         ..Default::default()
     };
     let result = expand("![[a]]", &docs, disabled);
-    assert_eq!(result.text, "…");
+    assert_eq!(result.text, "⟨incomplete⟩");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
 }
 
@@ -355,17 +355,17 @@ fn byte_budget_counts_utf8_and_cumulative_nested_work() {
     };
     assert_eq!(expand("![[a]]", &docs, options).text, "🍎🍎");
     let result = expand("x![[a]]", &docs, options);
-    assert_eq!(result.text, "x…");
+    assert_eq!(result.text, "x⟨incomplete⟩");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
     let result = expand("![[b]]", &docs, options);
-    assert_eq!(result.text, "…");
+    assert_eq!(result.text, "⟨incomplete⟩");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
     let options = ExpandOptions {
         max_bytes: 14,
         ..options
     };
     let result = expand("![[a]]![[a]]", &docs, options);
-    assert_eq!(result.text, "🍎🍎…");
+    assert_eq!(result.text, "🍎🍎⟨incomplete⟩");
     assert_eq!(result.diagnostics.len(), 1);
 }
 
@@ -498,7 +498,7 @@ fn highest_configured_depth_still_stops_a_chain() {
         ..Default::default()
     };
     let result = expand("![[0]]", &Chain, options);
-    assert_eq!(result.text, "…");
+    assert_eq!(result.text, "⟨incomplete⟩");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
 }
 

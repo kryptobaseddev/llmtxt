@@ -87,7 +87,9 @@ fn missing_resolutions_have_a_shared_limit() {
             .count(),
         1
     );
-    assert_eq!(result.html.matches('…').count(), 1202);
+    assert_eq!(result.html.matches('…').count(), 1024);
+    assert_eq!(result.html.matches("⟨incomplete⟩").count(), 178);
+    assert_eq!(result.incomplete, Some(DiagnosticCode::ResolutionLimit));
     assert!(!result.html.contains("data-"));
     assert!(!result.html.contains("cached"));
 }

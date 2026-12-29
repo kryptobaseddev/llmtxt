@@ -315,3 +315,58 @@ fn changed_parent_drops_children_and_their_diagnostics_before_delivery() {
         assert_eq!(diagnostics[0].span, 0..authored.len());
     }
 }
+
+#[test]
+fn delivery_revokes_all_aliases_of_the_same_source() {
+    struct Aliases(Cell<usize>);
+    impl Resolver for Aliases {
+        fn resolve(&self, _: &Reference<'_>) -> Resolution {
+            let n = self.0.get() + 1;
+            self.0.set(n);
+            if n == 4 {
+                return Resolution::Missing;
+            }
+            Resolution::Found {
+                address: "canonical".into(),
+                text: "private".into(),
+                hash: hash_content("private"),
+            }
+        }
+    }
+    for pair in ["![[one]] ![[two]]", "[[one]] [[two]]"] {
+        let host = Aliases(Cell::new(0));
+        let text = expand(pair, &host, Default::default());
+        assert_eq!(host.0.get(), 4);
+        assert_eq!(text.text, "… …");
+        assert!(text.sources.is_empty());
+        host.0.set(0);
+        assert_eq!(render(pair, &host).html, "<p>… …</p>\n");
+        host.0.set(0);
+        assert!(reader_graph(&[("root", pair)], &host).edges.is_empty());
+        assert_eq!(host.0.get(), 4);
+    }
+}
+
+#[test]
+fn reader_limits_are_explicit_and_distinct_from_denial() {
+    let host = Access(Cell::new(0), usize::MAX);
+    let source = "@user #tag ".repeat(256) + &"[[allowed]] ".repeat(488);
+    let text = expand(&source, &host, Default::default());
+    let page = render(&source, &host);
+    let graph = reader_graph(&[("root", &source)], &host);
+    assert_eq!(host.0.get(), 3 * 1024);
+    assert_eq!(graph.edges.len(), 512);
+    assert_eq!(serde_json::json!(graph)["truncated"], true);
+    for result in [serde_json::json!(text), serde_json::json!(page)] {
+        assert_eq!(result["incomplete"], "resolutionLimit");
+        assert!(result.get("diagnostics").is_none());
+    }
+    for output in [&text.text, &page.html] {
+        assert!(!output.contains('…'));
+        assert!(!output.contains("allowed"));
+        assert!(output.contains("incomplete"));
+    }
+    let exact = "[[ok]] ".repeat(512);
+    let exact = reader_graph(&[("root", &exact)], &host);
+    assert_eq!(serde_json::json!(exact)["truncated"], false);
+}

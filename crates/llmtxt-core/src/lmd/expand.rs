@@ -78,6 +78,9 @@ pub struct Expanded {
     /// Editor-only. Source offsets, addresses and failures never go to readers.
     #[serde(skip)]
     pub diagnostics: Vec<Diagnostic>,
+    /// A reader-safe limit code, without source positions or identifiers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<DiagnosticCode>,
     /// Unique delivered sources in order of first use.
     pub sources: Vec<Source>,
 }
@@ -88,10 +91,31 @@ pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> 
     let plan = state.checked(source);
     let mut result = Expanded::default();
     plan.write(source, &state.revoked, &mut HashSet::new(), &mut result);
+    result.incomplete = incomplete(&result.diagnostics);
     result
 }
 
-const WITHHELD: &str = "…";
+impl DiagnosticCode {
+    fn is_limit(self) -> bool {
+        matches!(
+            self,
+            Self::ResolutionLimit | Self::DepthLimit | Self::ByteLimit | Self::EmbedLimit
+        )
+    }
+
+    fn marker(self) -> &'static str {
+        if self.is_limit() {
+            "⟨incomplete⟩"
+        } else {
+            "…"
+        }
+    }
+}
+
+pub(super) fn incomplete(issues: &[Diagnostic]) -> Option<DiagnosticCode> {
+    issues.iter().map(|d| d.code).find(|code| code.is_limit())
+}
+
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
 
@@ -114,6 +138,7 @@ pub(super) struct Expansion<'a> {
     calls_left: usize,
     passage_remaining: usize,
     target_remaining: usize,
+    denied_requests: HashSet<String>,
     pub revoked: HashSet<String>,
 }
 
@@ -126,7 +151,6 @@ struct Occurrence {
 }
 
 struct Inclusion {
-    address: String,
     source: Source,
     status: CitationStatus,
     body_hash: String,
@@ -142,7 +166,7 @@ struct Embed {
 impl Occurrence {
     fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
         let item = self.result.as_deref().map_err(|code| *code)?;
-        if revoked.contains(&item.address) {
+        if revoked.contains(&item.source.address) {
             return Err(DiagnosticCode::Missing);
         }
         Ok(item)
@@ -150,6 +174,13 @@ impl Occurrence {
 }
 
 impl Plan {
+    pub(super) fn truncated(&self) -> bool {
+        self.0.iter().any(|item| match &item.result {
+            Err(code) => code.is_limit(),
+            Ok(inclusion) => inclusion.embed.as_ref().is_some_and(|e| e.plan.truncated()),
+        })
+    }
+
     pub(super) fn reader_spans(
         &self,
         revoked: &HashSet<String>,
@@ -159,8 +190,8 @@ impl Plan {
         self.0.iter().map(move |item| {
             projected += item.span.start - cursor;
             cursor = item.span.end;
-            if item.visible(revoked).is_err() {
-                projected += WITHHELD.len();
+            if let Err(code) = item.visible(revoked) {
+                projected += code.marker().len();
                 return None;
             }
             let start = projected;
@@ -197,7 +228,7 @@ impl Plan {
                     }
                 }
                 Err(code) => {
-                    out.text.push_str(WITHHELD);
+                    out.text.push_str(code.marker());
                     out.diagnostics.push(Diagnostic {
                         code,
                         address: None,
@@ -242,7 +273,7 @@ impl Plan {
                 }
                 Err(code) => {
                     clean.push_str(&text[cursor..item.span.start]);
-                    clean.push_str(WITHHELD);
+                    clean.push_str(code.marker());
                     cursor = item.span.end;
                     offsets.push((clean.len(), cursor));
                     if code != DiagnosticCode::ResolutionLimit || !limit_reported {
@@ -289,6 +320,7 @@ impl<'a> Expansion<'a> {
             calls_left: MAX_RESOLUTIONS,
             passage_remaining: options.max_bytes,
             target_remaining: options.max_bytes,
+            denied_requests: HashSet::new(),
             revoked: HashSet::new(),
         }
     }
@@ -344,7 +376,6 @@ impl<'a> Expansion<'a> {
             None
         };
         Ok(Inclusion {
-            address: r.address.into(),
             source: found.source,
             status: found.status,
             body_hash: found.body_hash,
@@ -368,7 +399,8 @@ impl<'a> Expansion<'a> {
             let fresh = self.resolve_target(r);
             let failure = match fresh {
                 Ok(f)
-                    if f.source == inclusion.source
+                    if !self.denied_requests.contains(r.address)
+                        && f.source == inclusion.source
                         && f.status == inclusion.status
                         && f.body_hash == inclusion.body_hash =>
                 {
@@ -378,7 +410,7 @@ impl<'a> Expansion<'a> {
                 Err(code) => Some(code),
             };
             if let Some(code) = failure {
-                self.revoked.insert(r.address.to_owned());
+                self.revoked.insert(inclusion.source.address.clone());
                 item.result = Err(code);
             } else if let Some(embed) = &mut inclusion.embed
                 && !embed.plan.0.is_empty()
@@ -395,7 +427,7 @@ impl<'a> Expansion<'a> {
             .ok_or(DiagnosticCode::ResolutionLimit)?;
         let result = self.resolve_target(r);
         if matches!(result, Err(DiagnosticCode::Missing)) {
-            self.revoked.insert(r.address.into());
+            self.denied_requests.insert(r.address.into());
         }
         result
     }

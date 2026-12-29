@@ -599,7 +599,7 @@ fn audit_small_views() {
             10
         };
         let expanded = expand(&syntax.repeat(count), &resolver, ExpandOptions::default());
-        assert!(expanded.text.ends_with('…'));
+        assert!(expanded.text.ends_with("⟨incomplete⟩"));
         assert_eq!(expanded.diagnostics[0].code, DiagnosticCode::ByteLimit);
         assert_eq!(expanded.diagnostics.len(), count - 5);
     }
@@ -621,7 +621,7 @@ fn audit_embed_count() {
             .iter()
             .all(|d| d.code == DiagnosticCode::EmbedLimit)
     );
-    assert_eq!(result.text, "…".repeat(44));
+    assert_eq!(result.text, "⟨incomplete⟩".repeat(44));
 }
 
 #[test]

@@ -20,6 +20,8 @@ pub struct LinkGraph<'a> {
     pub edges: Vec<Edge<'a>>,
     pub backlinks: BTreeMap<&'a str, BTreeSet<&'a str>>,
     pub dangling: Vec<String>,
+    /// Some references could not be checked within the operation limits.
+    pub truncated: bool,
 }
 
 struct Document<'a> {
@@ -69,7 +71,10 @@ fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>)
             state.recheck(&corpus[from].doc.references, plan);
         }
     }
-    let mut graph = LinkGraph::default();
+    let mut graph = LinkGraph {
+        truncated: plans.values().any(|plan| plan.truncated()),
+        ..Default::default()
+    };
     let mut dangling = BTreeSet::new();
     for (&from, input) in &corpus {
         let mut visible = state.as_ref().map(|s| plans[from].reader_spans(&s.revoked));

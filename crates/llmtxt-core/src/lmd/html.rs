@@ -1,5 +1,5 @@
 //! Safe HTML rendering. Only renderer-owned markup may become an HTML event.
-use super::expand::{Child, Expansion, Plan};
+use super::expand::{Child, Expansion, Plan, incomplete};
 use super::scan::{markdown_options, slug};
 use super::{
     Component, Diagnostic, DiagnosticCode, ExpandOptions, LmdDoc, Reference, ReferenceKind,
@@ -49,6 +49,9 @@ pub struct Rendered {
     /// Editor-only, including source offsets and the reason for each refusal.
     #[serde(skip)]
     pub diagnostics: Vec<Diagnostic>,
+    /// A reader-safe limit code. Detailed diagnostics remain editor-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<DiagnosticCode>,
     pub frontmatter: Option<Span>,
     pub title: Option<String>,
     pub summary: Option<String>,
@@ -59,6 +62,7 @@ pub struct Rendered {
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered {
     if source.len() > options.max_source_bytes {
         return Rendered {
+            incomplete: Some(DiagnosticCode::ByteLimit),
             diagnostics: vec![issue(DiagnosticCode::ByteLimit, 0..source.len(), 1)],
             ..Default::default()
         };
@@ -96,6 +100,7 @@ fn document(
         html: String::new(),
         toc: Vec::new(),
         diagnostics,
+        incomplete: None,
         frontmatter: original.frontmatter.clone(),
         title: original
             .field(source, "title")
@@ -134,6 +139,7 @@ fn document(
             d.span = original_offset(d.span.start)..original_offset(d.span.end);
         }
     }
+    result.incomplete = incomplete(&result.diagnostics);
     result
 }
 
