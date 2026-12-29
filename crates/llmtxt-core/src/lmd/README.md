@@ -250,8 +250,8 @@ The table gives byte counts for `llmtxt_core_bg.wasm` alone, first raw and then 
 
 | Target and features | With scanner ICU, raw / gzip | Without scanner ICU, raw / gzip | Change from using ICU |
 | --- | ---: | ---: | ---: |
-| Node (`nodejs`, `crdt,pack`) | 3,879,276 / 1,447,005 | 3,879,251 / 1,446,903 | +25 / +102 |
-| Browser (`web`, `pack`) | 2,397,741 / 869,849 | 2,399,545 / 870,330 | −1,804 / −481 |
+| Node (`nodejs`, `crdt,pack`) | 3,881,184 / 1,447,876 | 3,881,176 / 1,448,668 | +8 / −792 |
+| Browser (`web`, `pack`) | 2,399,842 / 871,492 | 2,401,214 / 871,320 | −1,372 / +172 |
 
 ## Leaves and views
 
