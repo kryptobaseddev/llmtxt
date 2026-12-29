@@ -14,8 +14,8 @@
 use crate::pack::chunk::ChunkRef;
 use crate::pack::codec::CodecRegistry;
 use crate::pack::error::{
-    CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed, encode_varint_u32,
-    encode_varint_u64, sha256_bytes,
+    AllocBudget, CursorReader, Limits, PackError, checked_vec_capacity, encode_len_prefixed,
+    encode_varint_u32, encode_varint_u64, sha256_bytes,
 };
 use crate::pack::ids::IdentifierRow;
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
@@ -1185,6 +1185,11 @@ impl IndexWeb {
             return Err(PackError::AllocationLimitExceeded("compact index raw_len"));
         }
 
+        // Charge EVERY allocation in `decode_compact` (decompressed payload, row Vecs, cloned
+        // dictionary strings, byte planes, and chunk-delta Vecs) against `limits.max_total_alloc`.
+        let mut budget = AllocBudget::new(limits.max_total_alloc);
+        budget.charge(raw_len, "compact index payload")?;
+
         let decoder = zstd::stream::read::Decoder::new(Cursor::new(&data[46..]))
             .map_err(|e| PackError::CodecFailed(format!("index_web zstd init: {e}")))?;
         let mut payload = Vec::with_capacity(raw_len.min(1 << 20));
@@ -1199,16 +1204,72 @@ impl IndexWeb {
             )));
         }
 
+        fn read_str_charged(
+            r: &mut CursorReader<'_>,
+            max_len: usize,
+            what: &'static str,
+            budget: &mut AllocBudget,
+        ) -> Result<String, PackError> {
+            let s = r.read_len_prefixed_str_slice(max_len, what)?;
+            budget.charge(s.len(), what)?;
+            Ok(s.to_owned())
+        }
+
+        fn read_bytes_charged(
+            r: &mut CursorReader<'_>,
+            max_len: usize,
+            what: &'static str,
+            budget: &mut AllocBudget,
+        ) -> Result<Vec<u8>, PackError> {
+            let b = r.read_len_prefixed_bytes(max_len, what)?;
+            budget.charge(b.len(), what)?;
+            Ok(b.to_vec())
+        }
+
+        fn get_str_charged(
+            str_dict: &[String],
+            idx: u32,
+            what: &'static str,
+            budget: &mut AllocBudget,
+        ) -> Result<String, PackError> {
+            let s = str_dict
+                .get(idx as usize)
+                .ok_or(PackError::OutOfRangeOrdinal("compact index str_idx"))?;
+            budget.charge(s.len(), what)?;
+            Ok(s.clone())
+        }
+
+        fn get_doc_charged(
+            documents: &[DocumentIndexRow],
+            extra_docs: &[String],
+            idx: u32,
+            what: &'static str,
+            budget: &mut AllocBudget,
+        ) -> Result<String, PackError> {
+            let i = idx as usize;
+            let s = if i < documents.len() {
+                documents[i].doc_id.as_str()
+            } else {
+                extra_docs
+                    .get(i - documents.len())
+                    .map(String::as_str)
+                    .ok_or(PackError::OutOfRangeOrdinal("compact index doc_idx"))?
+            };
+            budget.charge(s.len(), what)?;
+            Ok(s.to_owned())
+        }
+
         let base_shas: &[[u8; 32]] = pack_object_shas.unwrap_or(&[]);
         let mut r = CursorReader::new(&payload);
 
         // 0. Skipped
         let n_skip = r.read_varint_u32()? as usize;
+        budget.charge_vec::<SkippedObject>(n_skip, "compact index skipped")?;
         let mut skipped =
             checked_vec_capacity(n_skip, limits.max_objects, r.remaining(), 33, "skipped")?;
         for _ in 0..n_skip {
             let object_sha256 = r.read_array::<32>()?;
-            let reason = r.read_len_prefixed_str(1024, "skipped reason")?;
+            let reason = read_str_charged(&mut r, 1024, "skipped reason", &mut budget)?;
             skipped.push(SkippedObject {
                 object_sha256,
                 reason,
@@ -1217,6 +1278,7 @@ impl IndexWeb {
 
         // 1. Extra SHAs + string dictionary
         let n_extra_shas = r.read_varint_u32()? as usize;
+        budget.charge_vec::<[u8; 32]>(n_extra_shas, "compact index extra_shas")?;
         let mut extra_shas = checked_vec_capacity(
             n_extra_shas,
             limits.max_objects.saturating_add(limits.max_blocks),
@@ -1240,38 +1302,40 @@ impl IndexWeb {
         };
 
         let n_strs = r.read_varint_u32()? as usize;
+        budget.charge_vec::<String>(n_strs, "compact index str_dict")?;
         let mut str_dict =
             checked_vec_capacity(n_strs, limits.max_objects, r.remaining(), 1, "str_dict")?;
         for _ in 0..n_strs {
-            str_dict.push(r.read_len_prefixed_str(1024, "str_dict entry")?);
+            str_dict.push(read_str_charged(
+                &mut r,
+                1024,
+                "str_dict entry",
+                &mut budget,
+            )?);
         }
-        let get_str = |idx: u32| -> Result<String, PackError> {
-            str_dict
-                .get(idx as usize)
-                .cloned()
-                .ok_or(PackError::OutOfRangeOrdinal("compact index str_idx"))
-        };
 
         // 2. Documents
         let n_docs = r.read_varint_u32()? as usize;
+        budget.charge_vec::<DocumentIndexRow>(n_docs, "compact index documents")?;
         let mut documents =
             checked_vec_capacity(n_docs, limits.max_objects, r.remaining(), 8, "documents")?;
         for _ in 0..n_docs {
-            let doc_id = r.read_len_prefixed_str(4096, "doc_id")?;
-            let task = get_str(r.read_varint_u32()?)?;
+            let doc_id = read_str_charged(&mut r, 4096, "doc_id", &mut budget)?;
+            let task = get_str_charged(&str_dict, r.read_varint_u32()?, "doc task", &mut budget)?;
             let slug = match r.read_u8()? {
-                0 => doc_id
-                    .get(task.len() + 1..)
-                    .ok_or_else(|| {
+                0 => {
+                    let s = doc_id.get(task.len() + 1..).ok_or_else(|| {
                         PackError::CorruptData("canonical doc_id shorter than task".into())
-                    })?
-                    .to_string(),
-                1 => r.read_len_prefixed_str(4096, "slug")?,
+                    })?;
+                    budget.charge(s.len(), "doc slug")?;
+                    s.to_string()
+                }
+                1 => read_str_charged(&mut r, 4096, "slug", &mut budget)?,
                 _ => return Err(PackError::CorruptData("invalid doc slug flag".into())),
             };
-            let kind = get_str(r.read_varint_u32()?)?;
-            let mime = get_str(r.read_varint_u32()?)?;
-            let head_version_uid = r.read_len_prefixed_str(512, "head_version_uid")?;
+            let kind = get_str_charged(&str_dict, r.read_varint_u32()?, "doc kind", &mut budget)?;
+            let mime = get_str_charged(&str_dict, r.read_varint_u32()?, "doc mime", &mut budget)?;
+            let head_version_uid = read_str_charged(&mut r, 512, "head_version_uid", &mut budget)?;
             let head_sha256 = get_sha(r.read_varint_u32()?)?;
             let head_size = r.read_varint_u64()?;
             let version_count = r.read_varint_u32()?;
@@ -1302,6 +1366,7 @@ impl IndexWeb {
         }
 
         let n_extra_docs = r.read_varint_u32()? as usize;
+        budget.charge_vec::<String>(n_extra_docs, "compact index extra_docs")?;
         let mut extra_docs = checked_vec_capacity(
             n_extra_docs,
             limits.max_objects,
@@ -1310,23 +1375,13 @@ impl IndexWeb {
             "extra_docs",
         )?;
         for _ in 0..n_extra_docs {
-            extra_docs.push(r.read_len_prefixed_str(4096, "extra_doc_id")?);
+            extra_docs.push(read_str_charged(&mut r, 4096, "extra_doc_id", &mut budget)?);
         }
-        let get_doc = |idx: u32| -> Result<String, PackError> {
-            let i = idx as usize;
-            if i < documents.len() {
-                Ok(documents[i].doc_id.clone())
-            } else {
-                extra_docs
-                    .get(i - documents.len())
-                    .cloned()
-                    .ok_or(PackError::OutOfRangeOrdinal("compact index doc_idx"))
-            }
-        };
 
         // 3. Versions
         let n_vers = r.read_varint_u32()? as usize;
         let max_vers = limits.max_objects.saturating_mul(4);
+        budget.charge_vec::<VersionIndexRow>(n_vers, "compact index versions")?;
         let mut versions = checked_vec_capacity(n_vers, max_vers, r.remaining(), 6, "versions")?;
         let mut prev_vdoc = 0i64;
         for _ in 0..n_vers {
@@ -1337,11 +1392,17 @@ impl IndexWeb {
                 .ok_or(PackError::OutOfRangeOrdinal("version doc_idx delta"))?;
             let didx = u32::try_from(prev_vdoc)
                 .map_err(|_| PackError::OutOfRangeOrdinal("version doc_idx"))?;
-            let doc_id = get_doc(didx)?;
-            let version_uid = r.read_len_prefixed_str(512, "version_uid")?;
+            let doc_id =
+                get_doc_charged(&documents, &extra_docs, didx, "version doc_id", &mut budget)?;
+            let version_uid = read_str_charged(&mut r, 512, "version_uid", &mut budget)?;
             let parent_version_uid = match r.read_u8()? {
                 0 => None,
-                1 => Some(r.read_len_prefixed_str(512, "parent_version_uid")?),
+                1 => Some(read_str_charged(
+                    &mut r,
+                    512,
+                    "parent_version_uid",
+                    &mut budget,
+                )?),
                 _ => return Err(PackError::CorruptData("invalid version parent flag".into())),
             };
             let sha256 = get_sha(r.read_varint_u32()?)?;
@@ -1349,7 +1410,8 @@ impl IndexWeb {
             let flags = r.read_u8()?;
             let superseded = (flags & 2) != 0;
             let cold = (flags & 1) != 0;
-            let mime = get_str(r.read_varint_u32()?)?;
+            let mime =
+                get_str_charged(&str_dict, r.read_varint_u32()?, "version mime", &mut budget)?;
             let seq_rank = r.read_varint_u32()?;
             versions.push(VersionIndexRow {
                 pack_digest: digest,
@@ -1367,6 +1429,7 @@ impl IndexWeb {
 
         // 4. Composition
         let n_comp = r.read_varint_u32()? as usize;
+        budget.charge_vec::<CompositionRow>(n_comp, "compact index composition")?;
         let mut composition =
             checked_vec_capacity(n_comp, limits.max_chunks, r.remaining(), 9, "composition")?;
         let mut prev_oidx = 0i64;
@@ -1425,17 +1488,30 @@ impl IndexWeb {
 
         // 5. Version changes
         let n_vc = r.read_varint_u32()? as usize;
+        budget.charge_vec::<VersionChangeRow>(n_vc, "compact index version_changes")?;
         let mut version_changes =
             checked_vec_capacity(n_vc, max_vers, r.remaining(), 4, "version_changes")?;
         for _ in 0..n_vc {
-            let doc_id = get_doc(r.read_varint_u32()?)?;
-            let version_uid = r.read_len_prefixed_str(512, "vc version_uid")?;
+            let doc_id = get_doc_charged(
+                &documents,
+                &extra_docs,
+                r.read_varint_u32()?,
+                "vc doc_id",
+                &mut budget,
+            )?;
+            let version_uid = read_str_charged(&mut r, 512, "vc version_uid", &mut budget)?;
             let parent_version_uid = match r.read_u8()? {
                 0 => None,
-                1 => Some(r.read_len_prefixed_str(512, "vc parent_version_uid")?),
+                1 => Some(read_str_charged(
+                    &mut r,
+                    512,
+                    "vc parent_version_uid",
+                    &mut budget,
+                )?),
                 _ => return Err(PackError::CorruptData("invalid vc parent flag".into())),
             };
             let na = r.read_varint_u32()? as usize;
+            budget.charge_vec::<u32>(na, "compact index vc added")?;
             let mut added_chunk_ids =
                 checked_vec_capacity(na, limits.max_chunks, r.remaining(), 1, "vc added")?;
             let mut prev = 0u32;
@@ -1446,6 +1522,7 @@ impl IndexWeb {
                 added_chunk_ids.push(prev);
             }
             let nr = r.read_varint_u32()? as usize;
+            budget.charge_vec::<u32>(nr, "compact index vc removed")?;
             let mut removed_chunk_ids =
                 checked_vec_capacity(nr, limits.max_chunks, r.remaining(), 1, "vc removed")?;
             prev = 0;
@@ -1467,11 +1544,13 @@ impl IndexWeb {
 
         // 6. Blocks
         let n_blk = r.read_varint_u32()? as usize;
+        budget.charge_vec::<BlockIndexRow>(n_blk, "compact index blocks")?;
         let mut blocks =
             checked_vec_capacity(n_blk, limits.max_blocks, r.remaining(), 6, "blocks")?;
         for _ in 0..n_blk {
             let block_id = r.read_varint_u32()?;
-            let method = get_str(r.read_varint_u32()?)?;
+            let method =
+                get_str_charged(&str_dict, r.read_varint_u32()?, "block method", &mut budget)?;
             let raw_len = r.read_varint_u32()?;
             let comp_len = r.read_varint_u32()?;
             let sha256 = get_sha(r.read_varint_u32()?)?;
@@ -1489,6 +1568,7 @@ impl IndexWeb {
 
         // 7. Refs
         let n_refs = r.read_varint_u32()? as usize;
+        budget.charge_vec::<StampedRefRow>(n_refs, "compact index refs")?;
         let mut refs = checked_vec_capacity(n_refs, limits.max_chunks, r.remaining(), 3, "refs")?;
         let mut prev_from = 0i64;
         for _ in 0..n_refs {
@@ -1499,9 +1579,15 @@ impl IndexWeb {
                 .ok_or(PackError::OutOfRangeOrdinal("ref from_idx delta"))?;
             let fi = u32::try_from(prev_from)
                 .map_err(|_| PackError::OutOfRangeOrdinal("ref from_idx"))?;
-            let from_id = get_doc(fi)?;
-            let to_id = get_doc(r.read_varint_u32()?)?;
-            let kind = get_str(r.read_varint_u32()?)?;
+            let from_id = get_doc_charged(&documents, &extra_docs, fi, "ref from_id", &mut budget)?;
+            let to_id = get_doc_charged(
+                &documents,
+                &extra_docs,
+                r.read_varint_u32()?,
+                "ref to_id",
+                &mut budget,
+            )?;
+            let kind = get_str_charged(&str_dict, r.read_varint_u32()?, "ref kind", &mut budget)?;
             refs.push(StampedRefRow {
                 pack_digest: digest,
                 from_id,
@@ -1512,17 +1598,24 @@ impl IndexWeb {
 
         // 8. Identifiers
         let n_ids = r.read_varint_u32()? as usize;
+        budget.charge_vec::<IdentifierRow>(n_ids, "compact index identifiers")?;
         let mut identifiers = checked_vec_capacity(n_ids, 64, r.remaining(), 4, "identifiers")?;
         for _ in 0..n_ids {
-            let kind = r.read_len_prefixed_str(64, "identifier kind")?;
+            let kind = read_str_charged(&mut r, 64, "identifier kind", &mut budget)?;
             let width = r.read_u8()?;
-            let entries = r
-                .read_len_prefixed_bytes(limits.max_table_len, "identifier entries")?
-                .to_vec();
+            let entries = read_bytes_charged(
+                &mut r,
+                limits.max_table_len,
+                "identifier entries",
+                &mut budget,
+            )?;
             let mask_width = r.read_u8()?;
-            let block_masks = r
-                .read_len_prefixed_bytes(limits.max_table_len, "identifier block_masks")?
-                .to_vec();
+            let block_masks = read_bytes_charged(
+                &mut r,
+                limits.max_table_len,
+                "identifier block_masks",
+                &mut budget,
+            )?;
             identifiers.push(IdentifierRow {
                 kind,
                 width,
@@ -1534,14 +1627,26 @@ impl IndexWeb {
 
         // 9. Ident refs
         let n_ir = r.read_varint_u32()? as usize;
+        budget.charge_vec::<IdentOccurrenceRow>(n_ir, "compact index ident_refs")?;
         let mut ident_refs =
             checked_vec_capacity(n_ir, limits.max_chunks, r.remaining(), 5, "ident_refs")?;
         for _ in 0..n_ir {
-            let kind = get_str(r.read_varint_u32()?)?;
-            let value_hex = r.read_len_prefixed_str(128, "ident_ref value_hex")?;
+            let kind = get_str_charged(
+                &str_dict,
+                r.read_varint_u32()?,
+                "ident_ref kind",
+                &mut budget,
+            )?;
+            let value_hex = read_str_charged(&mut r, 128, "ident_ref value_hex", &mut budget)?;
             let object_sha256 = get_sha(r.read_varint_u32()?)?;
-            let doc_id = get_doc(r.read_varint_u32()?)?;
-            let version_uid = r.read_len_prefixed_str(512, "ident_ref version_uid")?;
+            let doc_id = get_doc_charged(
+                &documents,
+                &extra_docs,
+                r.read_varint_u32()?,
+                "ident_ref doc_id",
+                &mut budget,
+            )?;
+            let version_uid = read_str_charged(&mut r, 512, "ident_ref version_uid", &mut budget)?;
             ident_refs.push(IdentOccurrenceRow {
                 pack_digest: digest,
                 kind,
@@ -1554,6 +1659,7 @@ impl IndexWeb {
 
         // 10. Search index
         let n_si = r.read_varint_u32()? as usize;
+        budget.charge_vec::<SearchIndexRow>(n_si, "compact index search_index")?;
         let mut search_index = checked_vec_capacity(
             n_si,
             limits.max_blocks.saturating_mul(2),
@@ -1562,22 +1668,31 @@ impl IndexWeb {
             "search_index",
         )?;
         for _ in 0..n_si {
-            let scope = r.read_len_prefixed_str(64, "search_index scope")?;
+            let scope = read_str_charged(&mut r, 64, "search_index scope", &mut budget)?;
             let group_id = r.read_varint_u32()?;
             let tok_buckets = r.read_varint_u32()?;
             let bg_buckets = r.read_varint_u32()?;
             let q_buckets = r.read_varint_u32()?;
             let q = r.read_u8()?;
             let win = r.read_u8()?;
-            let tok_plane = r
-                .read_len_prefixed_bytes(limits.max_table_len, "search_index tok_plane")?
-                .to_vec();
-            let bg_plane = r
-                .read_len_prefixed_bytes(limits.max_table_len, "search_index bg_plane")?
-                .to_vec();
-            let q_plane = r
-                .read_len_prefixed_bytes(limits.max_table_len, "search_index q_plane")?
-                .to_vec();
+            let tok_plane = read_bytes_charged(
+                &mut r,
+                limits.max_table_len,
+                "search_index tok_plane",
+                &mut budget,
+            )?;
+            let bg_plane = read_bytes_charged(
+                &mut r,
+                limits.max_table_len,
+                "search_index bg_plane",
+                &mut budget,
+            )?;
+            let q_plane = read_bytes_charged(
+                &mut r,
+                limits.max_table_len,
+                "search_index q_plane",
+                &mut budget,
+            )?;
             search_index.push(SearchIndexRow {
                 scope,
                 group_id,
