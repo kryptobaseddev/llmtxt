@@ -117,7 +117,6 @@ apps/frontend/              SvelteKit web UI (www.llmtxt.my)
 apps/docs/                  Fumadocs documentation site (docs.llmtxt.my)
 docs/
   specs/                    Architecture specs (T384, T426-T429, P1-P3)
-  LLMTXT-REFERENCE.md      Canonical system reference
   VISION.md                 Design philosophy
   ARCHITECTURE.md           System architecture
 ```
@@ -213,7 +212,6 @@ pnpm run typecheck
 
 - [docs.llmtxt.my](https://docs.llmtxt.my) — Fumadocs full reference
 - [docs/specs/](docs/specs/) — Architecture specs (Loro, AgentSession, export, blobs, topology, mesh)
-- [docs/LLMTXT-REFERENCE.md](docs/LLMTXT-REFERENCE.md) — complete system reference
 - [docs/VISION.md](docs/VISION.md) — design philosophy
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture
 - [packages/llmtxt/PORTABLE_CORE_CONTRACT.md](packages/llmtxt/PORTABLE_CORE_CONTRACT.md) — cross-platform guarantees

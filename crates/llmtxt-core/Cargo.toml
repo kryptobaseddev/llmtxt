@@ -73,6 +73,11 @@ memchr = { version = "2", optional = true }
 xz2 = { version = "0.1.7", optional = true }
 preflate-rs = { version = "0.7.6", optional = true }
 
+# libtest cannot mark a test as skipped at runtime.
+[[test]]
+name = "akb_pullins"
+harness = false
+
 [[bench]]
 name = "compression"
 harness = false
