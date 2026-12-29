@@ -778,11 +778,15 @@ fn property_builder_output_always_readable_by_default_reader() {
         let mut rng = PropRng::new(seed);
 
         let mut opts = PackOptions::live();
-        opts.block_target_bytes = match rng.range(4) {
-            0 => 4096,
-            1 => 8192,
-            2 => 32_768,
-            _ => 262_144,
+        opts.block_target_bytes = if case_idx.is_multiple_of(6) {
+            4096
+        } else {
+            match rng.range(4) {
+                0 => 4096,
+                1 => 8192,
+                2 => 32_768,
+                _ => 262_144,
+            }
         };
         opts.block_codec = if rng.gen_bool(50) {
             CODEC_RAW_1.to_string()

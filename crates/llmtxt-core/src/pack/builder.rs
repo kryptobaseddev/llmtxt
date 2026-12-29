@@ -506,8 +506,9 @@ impl PackBuilder {
                 pre_wrt_chunks.push(escape_high_bytes(raw_c));
             }
         } else {
-            pre_wrt_chunks = dedup.chunks.clone();
+            pre_wrt_chunks = std::mem::take(&mut dedup.chunks);
         }
+        drop(dedup);
 
         let (wrt_dict_opt, encoded_chunks): (Option<WrtDict>, Vec<Vec<u8>>) =
             if self.options.enable_wrt && !pre_wrt_chunks.is_empty() {

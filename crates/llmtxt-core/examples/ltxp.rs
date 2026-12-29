@@ -131,7 +131,7 @@ fn write_sqlite_store(
                 ins_b
                     .execute(params![
                         b.id as i64,
-                        &b.method,
+                        b.method.as_str(),
                         b.raw_len as i64,
                         &b.sha256[..],
                         &b.data
