@@ -72,6 +72,14 @@
     "./blob": {
       "types": "./dist/blob/index.d.ts",
       "import": "./dist/blob/index.js"
+    },
+    "./leases": {
+      "types": "./dist/leases.d.ts",
+      "import": "./dist/leases.js"
+    },
+    "./lmd": {
+      "types": "./dist/lmd/index.d.ts",
+      "import": "./dist/lmd/index.js"
     }
   },
   "files": [

@@ -7,6 +7,8 @@ mod expand;
 mod html;
 mod reference;
 mod scan;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -50,7 +52,7 @@ pub struct Heading<'a> {
     pub line: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReferenceKind {
     Link,

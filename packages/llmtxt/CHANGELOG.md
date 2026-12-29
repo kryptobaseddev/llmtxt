@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `llmtxt/lmd` (experimental): `scan`, `lint`, `expand`, `renderHtml`, `map` and `graph` for Linked Markdown. (T857)
+- `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
+
 ## [2026.5.15] - 2026-05-29
 
 ### Changed

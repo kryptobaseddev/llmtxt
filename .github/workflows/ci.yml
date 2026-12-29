@@ -72,6 +72,10 @@ jobs:
         working-directory: packages/llmtxt
         run: pnpm run build:all
 
+      - name: Report WASM size
+        working-directory: packages/llmtxt
+        run: echo "llmtxt_core_bg.wasm $(wc -c < wasm/llmtxt_core_bg.wasm) bytes"
+
       - name: Typecheck
         working-directory: packages/llmtxt
         run: pnpm run typecheck

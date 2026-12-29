@@ -383,6 +383,38 @@ API stabilisation target: 2026.6.
 
 ---
 
+### `llmtxt/leases`
+
+**Tier**: experimental
+
+Client for advisory section leases.
+
+| Export | Kind |
+|---|---|
+| (see `src/leases.ts`) | class + error + types |
+
+---
+
+### `llmtxt/lmd`
+
+**Tier**: experimental
+
+Linked Markdown v1 over the Rust/WASM core: scanning with UTF-8 or UTF-16
+spans, linting, embed expansion, safe HTML rendering, corpus maps and link
+graphs.
+
+| Export | Kind |
+|---|---|
+| `scan` | function |
+| `lint` | function |
+| `expand` | function |
+| `renderHtml` | function |
+| `map` | function |
+| `graph` | function |
+| (see `src/lmd/index.ts`) | types |
+
+---
+
 ### `llmtxt/export-backend`
 
 **Tier**: experimental
