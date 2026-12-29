@@ -301,43 +301,39 @@ impl IdentDict {
                 && (i == 0 || !is_lower_hex(data[i - 1]))
             {
                 if let Some(s64) = parse_hex_at::<32>(data, i) {
-                    if enable_objref {
-                        if let Some(&oid) = self.obj_sha_map.get(&s64) {
-                            out.push(TAG_OBJREF);
-                            encode_varint_u32(oid, &mut out);
-                            used_objref = true;
-                            i += 64;
-                            continue;
-                        }
+                    if enable_objref && let Some(&oid) = self.obj_sha_map.get(&s64) {
+                        out.push(TAG_OBJREF);
+                        encode_varint_u32(oid, &mut out);
+                        used_objref = true;
+                        i += 64;
+                        continue;
                     }
-                    if enable_ids {
-                        if let Some(&id) = self.extra_sha_map.get(&s64) {
-                            out.push(TAG_SHA256);
-                            encode_varint_u32(id, &mut out);
-                            used_ids = true;
-                            i += 64;
-                            continue;
-                        }
+                    if enable_ids && let Some(&id) = self.extra_sha_map.get(&s64) {
+                        out.push(TAG_SHA256);
+                        encode_varint_u32(id, &mut out);
+                        used_ids = true;
+                        i += 64;
+                        continue;
                     }
                 }
                 if enable_ids {
-                    if let Some(s40) = parse_hex_at::<20>(data, i) {
-                        if let Some(&id) = self.sha1_map.get(&s40) {
-                            out.push(TAG_SHA1);
-                            encode_varint_u32(id, &mut out);
-                            used_ids = true;
-                            i += 40;
-                            continue;
-                        }
+                    if let Some(s40) = parse_hex_at::<20>(data, i)
+                        && let Some(&id) = self.sha1_map.get(&s40)
+                    {
+                        out.push(TAG_SHA1);
+                        encode_varint_u32(id, &mut out);
+                        used_ids = true;
+                        i += 40;
+                        continue;
                     }
-                    if let Some(u) = parse_uuid_at(data, i) {
-                        if let Some(&id) = self.uuid_map.get(&u) {
-                            out.push(TAG_UUID);
-                            encode_varint_u32(id, &mut out);
-                            used_ids = true;
-                            i += 36;
-                            continue;
-                        }
+                    if let Some(u) = parse_uuid_at(data, i)
+                        && let Some(&id) = self.uuid_map.get(&u)
+                    {
+                        out.push(TAG_UUID);
+                        encode_varint_u32(id, &mut out);
+                        used_ids = true;
+                        i += 36;
+                        continue;
                     }
                 }
             }
@@ -365,31 +361,31 @@ impl IdentDict {
                         let _ = r.read_u8();
                     }
                     TAG_OBJREF => {
-                        if let Ok(id) = r.read_varint_u32() {
-                            if let Some(slot) = self.obj_sha_blocks.get_mut(id as usize) {
-                                *slot |= gmask;
-                            }
+                        if let Ok(id) = r.read_varint_u32()
+                            && let Some(slot) = self.obj_sha_blocks.get_mut(id as usize)
+                        {
+                            *slot |= gmask;
                         }
                     }
                     TAG_SHA256 => {
-                        if let Ok(id) = r.read_varint_u32() {
-                            if let Some(slot) = self.extra_sha_blocks.get_mut(id as usize) {
-                                *slot |= gmask;
-                            }
+                        if let Ok(id) = r.read_varint_u32()
+                            && let Some(slot) = self.extra_sha_blocks.get_mut(id as usize)
+                        {
+                            *slot |= gmask;
                         }
                     }
                     TAG_SHA1 => {
-                        if let Ok(id) = r.read_varint_u32() {
-                            if let Some(slot) = self.sha1_blocks.get_mut(id as usize) {
-                                *slot |= gmask;
-                            }
+                        if let Ok(id) = r.read_varint_u32()
+                            && let Some(slot) = self.sha1_blocks.get_mut(id as usize)
+                        {
+                            *slot |= gmask;
                         }
                     }
                     TAG_UUID => {
-                        if let Ok(id) = r.read_varint_u32() {
-                            if let Some(slot) = self.uuid_blocks.get_mut(id as usize) {
-                                *slot |= gmask;
-                            }
+                        if let Ok(id) = r.read_varint_u32()
+                            && let Some(slot) = self.uuid_blocks.get_mut(id as usize)
+                        {
+                            *slot |= gmask;
                         }
                     }
                     0xD0..=0xF9 => {
@@ -507,7 +503,7 @@ impl IdentDict {
         let mw = if num_blocks == 0 || num_blocks > 64 {
             0u8
         } else {
-            ((num_blocks + 7) / 8) as u8
+            num_blocks.div_ceil(8) as u8
         };
         let pack_masks = |masks: &[u64]| -> Vec<u8> {
             if mw == 0 {
@@ -624,9 +620,7 @@ impl IdentDict {
                     }
                     let count = row.entries.len() / 32;
                     dict.extra_sha256.reserve(count);
-                    for (i, c) in row.entries.chunks_exact(32).enumerate() {
-                        let mut s = [0u8; 32];
-                        s.copy_from_slice(c);
+                    for (i, &s) in row.entries.as_chunks::<32>().0.iter().enumerate() {
                         dict.extra_sha_map.insert(s, i as u32);
                         dict.extra_sha256.push(s);
                     }
@@ -640,9 +634,7 @@ impl IdentDict {
                     }
                     let count = row.entries.len() / 20;
                     dict.sha1.reserve(count);
-                    for (i, c) in row.entries.chunks_exact(20).enumerate() {
-                        let mut s = [0u8; 20];
-                        s.copy_from_slice(c);
+                    for (i, &s) in row.entries.as_chunks::<20>().0.iter().enumerate() {
                         dict.sha1_map.insert(s, i as u32);
                         dict.sha1.push(s);
                     }
@@ -656,9 +648,7 @@ impl IdentDict {
                     }
                     let count = row.entries.len() / 16;
                     dict.uuids.reserve(count);
-                    for (i, c) in row.entries.chunks_exact(16).enumerate() {
-                        let mut u = [0u8; 16];
-                        u.copy_from_slice(c);
+                    for (i, &u) in row.entries.as_chunks::<16>().0.iter().enumerate() {
                         dict.uuid_map.insert(u, i as u32);
                         dict.uuids.push(u);
                     }

@@ -464,10 +464,10 @@ impl PackTables {
         for o in &objects {
             for sl in &o.slice_chunks {
                 for cr in sl {
-                    if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr {
-                        if (ext_obj_idx as usize) >= references.len() {
-                            return Err(PackError::OutOfRangeOrdinal("borrowed external ordinal"));
-                        }
+                    if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr
+                        && (ext_obj_idx as usize) >= references.len()
+                    {
+                        return Err(PackError::OutOfRangeOrdinal("borrowed external ordinal"));
                     }
                 }
             }

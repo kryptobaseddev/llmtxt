@@ -358,23 +358,23 @@ fn unwrap_at_depth(data: &[u8], limits: &Limits, depth: usize, budget: &mut usiz
     }
 
     // Case 1: Raw binary ZIP object starting directly with PK\x03\x04
-    if data.starts_with(b"PK\x03\x04") {
-        if let Some((zip_skel, members, payloads)) = unwrap_zip_bytes(data, limits, budget) {
-            let children = payloads
-                .iter()
-                .map(|p| unwrap_at_depth(p, limits, depth + 1, budget))
-                .collect();
-            return UnwrapLayer {
-                skeleton: Vec::new(),
-                nodes: vec![ZipUnwrapNode {
-                    parent_offset: 0,
-                    is_base64: false,
-                    zip_skeleton: zip_skel,
-                    members,
-                }],
-                children,
-            };
-        }
+    if data.starts_with(b"PK\x03\x04")
+        && let Some((zip_skel, members, payloads)) = unwrap_zip_bytes(data, limits, budget)
+    {
+        let children = payloads
+            .iter()
+            .map(|p| unwrap_at_depth(p, limits, depth + 1, budget))
+            .collect();
+        return UnwrapLayer {
+            skeleton: Vec::new(),
+            nodes: vec![ZipUnwrapNode {
+                parent_offset: 0,
+                is_base64: false,
+                zip_skeleton: zip_skel,
+                members,
+            }],
+            children,
+        };
     }
 
     // Case 2: Embedded canonical Base64-ZIP spans (`UEsDB...`)
@@ -399,32 +399,30 @@ fn unwrap_at_depth(data: &[u8], limits: &Limits, depth: usize, budget: &mut usiz
             end += 1;
         }
         let span = &data[start..end];
-        if span.len() >= 128 && span.len() % 4 == 0 {
-            if let Ok(zip_bytes) = B64.decode(span) {
-                if B64.encode(&zip_bytes).as_bytes() == span {
-                    if let Some((zip_skel, mut members, payloads)) =
-                        unwrap_zip_bytes(&zip_bytes, limits, budget)
-                    {
-                        let base_child_idx = children.len() as u32;
-                        for m in &mut members {
-                            m.payload_idx += base_child_idx;
-                        }
-                        for p in payloads {
-                            children.push(unwrap_at_depth(&p, limits, depth + 1, budget));
-                        }
-                        skeleton.extend_from_slice(&data[cursor..start]);
-                        let parent_offset = skeleton.len() as u32;
-                        nodes.push(ZipUnwrapNode {
-                            parent_offset,
-                            is_base64: true,
-                            zip_skeleton: zip_skel,
-                            members,
-                        });
-                        cursor = end;
-                        continue;
-                    }
-                }
+        if span.len() >= 128
+            && span.len() % 4 == 0
+            && let Ok(zip_bytes) = B64.decode(span)
+            && B64.encode(&zip_bytes).as_bytes() == span
+            && let Some((zip_skel, mut members, payloads)) =
+                unwrap_zip_bytes(&zip_bytes, limits, budget)
+        {
+            let base_child_idx = children.len() as u32;
+            for m in &mut members {
+                m.payload_idx += base_child_idx;
             }
+            for p in payloads {
+                children.push(unwrap_at_depth(&p, limits, depth + 1, budget));
+            }
+            skeleton.extend_from_slice(&data[cursor..start]);
+            let parent_offset = skeleton.len() as u32;
+            nodes.push(ZipUnwrapNode {
+                parent_offset,
+                is_base64: true,
+                zip_skeleton: zip_skel,
+                members,
+            });
+            cursor = end;
+            continue;
         }
         skeleton.extend_from_slice(&data[cursor..start + 5]);
         cursor = start + 5;
@@ -438,12 +436,10 @@ fn unwrap_at_depth(data: &[u8], limits: &Limits, depth: usize, budget: &mut usiz
     }
 }
 
+type ZipUnwrapParts = (Vec<u8>, Vec<ZipMemberRecipe>, Vec<Vec<u8>>);
+
 /// Parse ZIP Central Directory and extract all reproducible DEFLATE members.
-fn unwrap_zip_bytes(
-    zip: &[u8],
-    limits: &Limits,
-    budget: &mut usize,
-) -> Option<(Vec<u8>, Vec<ZipMemberRecipe>, Vec<Vec<u8>>)> {
+fn unwrap_zip_bytes(zip: &[u8], limits: &Limits, budget: &mut usize) -> Option<ZipUnwrapParts> {
     let spans = find_zip_deflate_spans(zip)?;
     let mut zip_skel = Vec::with_capacity(zip.len());
     let mut members = Vec::new();
@@ -617,10 +613,10 @@ fn try_extract_deflate(
     #[cfg(feature = "pack-zlib")]
     {
         for &lvl in &[6u8, 5, 1, 4, 8, 3, 7, 9, 2] {
-            if let Ok(cand) = deflate_raw_zlib(&plain, lvl) {
-                if cand == orig_comp {
-                    return Some((plain, DeflateRecipe::Zlib { level: lvl }));
-                }
+            if let Ok(cand) = deflate_raw_zlib(&plain, lvl)
+                && cand == orig_comp
+            {
+                return Some((plain, DeflateRecipe::Zlib { level: lvl }));
             }
         }
     }
@@ -637,13 +633,11 @@ fn try_extract_deflate(
             let plain_bytes = ptext.text().to_vec();
             let corr = res.corrections;
             // Accept only if correction overhead is smaller than storing compressed bytes directly
-            if corr.len() < orig_comp.len() / 2 {
-                if let Ok(rebuilt) = preflate_rs::recreate_whole_deflate_stream(&plain_bytes, &corr)
-                {
-                    if rebuilt == orig_comp {
-                        return Some((plain_bytes, DeflateRecipe::Preflate { corrections: corr }));
-                    }
-                }
+            if corr.len() < orig_comp.len() / 2
+                && let Ok(rebuilt) = preflate_rs::recreate_whole_deflate_stream(&plain_bytes, &corr)
+                && rebuilt == orig_comp
+            {
+                return Some((plain_bytes, DeflateRecipe::Preflate { corrections: corr }));
             }
         }
     }

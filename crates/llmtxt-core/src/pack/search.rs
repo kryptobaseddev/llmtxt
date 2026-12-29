@@ -82,11 +82,11 @@ pub fn extract_winnowed_qgrams(data: &[u8], q: usize, win: usize, out: &mut Vec<
                     break;
                 }
             }
-            if let Some(&(min_i, min_h)) = deque.front() {
-                if min_i != last_emitted {
-                    out.push(min_h);
-                    last_emitted = min_i;
-                }
+            if let Some(&(min_i, min_h)) = deque.front()
+                && min_i != last_emitted
+            {
+                out.push(min_h);
+                last_emitted = min_i;
             }
         }
     }
@@ -231,11 +231,11 @@ impl VocabFreeHybridIndex {
                             let b = (hash_bytes(&cur_tok) & tok_mask) as usize;
                             tp[b >> 3] |= 1u8 << (b & 7);
                         }
-                        if self.bg_buckets > 0 {
-                            if let Some(ref pt) = prev_tok {
-                                let b = (hash_bigram(pt, &cur_tok) & bg_mask) as usize;
-                                bp[b >> 3] |= 1u8 << (b & 7);
-                            }
+                        if self.bg_buckets > 0
+                            && let Some(ref pt) = prev_tok
+                        {
+                            let b = (hash_bigram(pt, &cur_tok) & bg_mask) as usize;
+                            bp[b >> 3] |= 1u8 << (b & 7);
                         }
                         prev_tok = Some(cur_tok.clone());
                     } else {
@@ -397,7 +397,7 @@ impl VocabFreeHybridIndex {
             return Err(PackError::AllocationLimitExceeded("search index groups"));
         }
         for &b in &[tok_buckets, bg_buckets, q_buckets] {
-            if b != 0 && (!b.is_power_of_two() || b < 8 || b > (1 << 24)) {
+            if b != 0 && (!b.is_power_of_two() || !(8..=(1 << 24)).contains(&b)) {
                 return Err(PackError::CorruptData(format!(
                     "invalid search index bucket count: {b}"
                 )));

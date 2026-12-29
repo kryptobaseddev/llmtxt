@@ -17,6 +17,9 @@ use crate::pack::wrt::WrtDict;
 use memchr::memmem::Finder;
 use std::collections::HashMap;
 
+/// A SHA-256-verified `(digest, raw_bytes)` object entry returned by batch reads.
+pub type VerifiedObject = ([u8; 32], Vec<u8>);
+
 /// Verified reader for LTXP v2 packs (pure bytes-in, bytes-out; zero I/O).
 pub struct PackReader {
     tables: PackTables,
@@ -256,7 +259,7 @@ impl PackReader {
         &mut self,
         shas: &[[u8; 32]],
         source: Option<&dyn Source>,
-    ) -> Result<Vec<([u8; 32], Vec<u8>)>, PackError> {
+    ) -> Result<Vec<VerifiedObject>, PackError> {
         let mut obj_idxs = Vec::with_capacity(shas.len());
         let mut needed_ext: Vec<usize> = Vec::new();
         for sha in shas {
@@ -271,7 +274,7 @@ impl PackReader {
             self.prefetch_externals(&needed_ext, source)?;
         }
         let mut out = Vec::with_capacity(shas.len());
-        for (sha, idx) in shas.iter().zip(obj_idxs.into_iter()) {
+        for (sha, idx) in shas.iter().zip(obj_idxs) {
             let bytes = self.reconstruct_object(idx, source)?;
             out.push((*sha, bytes));
         }
@@ -282,7 +285,7 @@ impl PackReader {
     pub fn unpack_all(
         &mut self,
         source: Option<&dyn Source>,
-    ) -> Result<Vec<([u8; 32], Vec<u8>)>, PackError> {
+    ) -> Result<Vec<VerifiedObject>, PackError> {
         let n_refs = self.tables.references.len();
         if n_refs > 0 {
             let all_ext: Vec<usize> = (0..n_refs).collect();
@@ -511,7 +514,7 @@ impl PackReader {
             ));
         }
 
-        for (ri, blob) in missing.into_iter().zip(blobs.into_iter()) {
+        for (ri, blob) in missing.into_iter().zip(blobs) {
             let oid = self.tables.references[ri].obj_id as usize;
             let expected = self.tables.objects[oid].sha256;
             let actual = sha256_bytes(&blob);
@@ -664,10 +667,8 @@ impl PackReader {
         let restored = if let Some(ref tree) = obj.unwrap_tree {
             let mut budget = self.limits.max_unwrap_expanded.saturating_mul(2);
             tree.reconstruct(&slices, &self.limits, 0, &mut budget)?
-        } else if let Some(first) = slices.into_iter().next() {
-            first
         } else {
-            Vec::new()
+            slices.into_iter().next().unwrap_or_default()
         };
 
         // Always verify SHA-256 of restored bytes!

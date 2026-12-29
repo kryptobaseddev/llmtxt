@@ -156,14 +156,12 @@ fn git_ls_tree_blobs(repo: &Path, commit: &[u8; 20]) -> Result<Vec<[u8; 20]>, So
         let _mode = parts.next();
         let kind = parts.next();
         let oid = parts.next();
-        if kind == Some(b"blob") {
-            if let Some(oid_b) = oid {
-                if let Ok(s) = std::str::from_utf8(oid_b) {
-                    if s.len() == 40 {
-                        oids.push(parse_oid20(s)?);
-                    }
-                }
-            }
+        if kind == Some(b"blob")
+            && let Some(oid_b) = oid
+            && let Ok(s) = std::str::from_utf8(oid_b)
+            && s.len() == 40
+        {
+            oids.push(parse_oid20(s)?);
         }
     }
     oids.sort_unstable();
@@ -469,10 +467,10 @@ fn build_options_from_env() -> PackOptions {
         };
         opts.meta_codec = opts.block_codec.clone();
     }
-    if let Ok(kb) = std::env::var("LTXP_BLOCK_KB") {
-        if let Ok(v) = kb.parse::<usize>() {
-            opts.block_target_bytes = v * 1024;
-        }
+    if let Ok(kb) = std::env::var("LTXP_BLOCK_KB")
+        && let Ok(v) = kb.parse::<usize>()
+    {
+        opts.block_target_bytes = v * 1024;
     }
     if let Ok(m) = std::env::var("LTXP_EXT_SEARCH") {
         opts.external_search = match m.as_str() {
@@ -528,7 +526,7 @@ fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
             }
         }
         let git_blobs = git_cat_file_batch(&repo, &git_oids).map_err(|e| e.to_string())?;
-        for (oid, blob) in git_oids.into_iter().zip(git_blobs.into_iter()) {
+        for (oid, blob) in git_oids.into_iter().zip(git_blobs) {
             let mut loc = Vec::with_capacity(21);
             if let Ok(ti) = base_tree.binary_search(&oid) {
                 loc.push(GIT_LOC_TREE_IDX);
@@ -582,13 +580,14 @@ fn load_git_map_tsv(path: &Path) -> Result<HashMap<String, [u8; 20]>, String> {
     let mut map = HashMap::with_capacity(5000);
     for line in text.lines() {
         let mut it = line.split('\t');
-        if let (Some(sha), Some(oid)) = (it.next(), it.next()) {
-            if sha.len() == 64 && oid.len() == 40 {
-                map.insert(
-                    sha.to_string(),
-                    parse_oid20(oid).map_err(|e| e.to_string())?,
-                );
-            }
+        if let (Some(sha), Some(oid)) = (it.next(), it.next())
+            && sha.len() == 64
+            && oid.len() == 40
+        {
+            map.insert(
+                sha.to_string(),
+                parse_oid20(oid).map_err(|e| e.to_string())?,
+            );
         }
     }
     Ok(map)

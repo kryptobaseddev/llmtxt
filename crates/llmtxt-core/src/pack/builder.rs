@@ -333,23 +333,23 @@ impl PackBuilder {
                                     .map(|r| pos + r + 1)
                                     .unwrap_or(sub.len());
                                 let line = &sub[pos..nl];
-                                if line.len() >= 64 {
-                                    if let Some((ei, off, len)) = bidx.find(line) {
-                                        any_hit = true;
-                                        if pos > lit_start {
-                                            line_refs.push(ChunkRef::Local(
-                                                dedup.intern(&sub[lit_start..pos]),
-                                            ));
-                                        }
-                                        line_refs.push(ChunkRef::BorrowedExternal {
-                                            ext_obj_idx: ei,
-                                            offset: off,
-                                            len,
-                                        });
-                                        borrowed_chunks += 1;
-                                        borrowed_bytes += line.len();
-                                        lit_start = nl;
+                                if line.len() >= 64
+                                    && let Some((ei, off, len)) = bidx.find(line)
+                                {
+                                    any_hit = true;
+                                    if pos > lit_start {
+                                        line_refs.push(ChunkRef::Local(
+                                            dedup.intern(&sub[lit_start..pos]),
+                                        ));
                                     }
+                                    line_refs.push(ChunkRef::BorrowedExternal {
+                                        ext_obj_idx: ei,
+                                        offset: off,
+                                        len,
+                                    });
+                                    borrowed_chunks += 1;
+                                    borrowed_bytes += line.len();
+                                    lit_start = nl;
                                 }
                                 pos = nl;
                             }

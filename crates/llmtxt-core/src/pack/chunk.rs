@@ -313,8 +313,8 @@ pub fn order_by_similarity(
 ) -> Vec<usize> {
     let n = kinds.len();
     let mut by_kind: BTreeMap<DocKind, Vec<usize>> = BTreeMap::new();
-    for i in 0..n {
-        by_kind.entry(kinds[i]).or_default().push(i);
+    for (i, &kind) in kinds.iter().enumerate() {
+        by_kind.entry(kind).or_default().push(i);
     }
 
     let mut order = Vec::with_capacity(n);

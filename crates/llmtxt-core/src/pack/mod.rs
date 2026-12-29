@@ -43,7 +43,7 @@ pub use codec::{
 };
 pub use error::{Limits, PackError, SourceError, sha256_bytes};
 pub use ids::{IdentDict, IdentifierRow};
-pub use reader::PackReader;
+pub use reader::{PackReader, VerifiedObject};
 pub use search::{SearchIndexConfig, VocabFreeHybridIndex};
 pub use stage::{
     STAGE_B64_1, STAGE_CHUNK_1, STAGE_DEFLATE_1, STAGE_DERIVE_1, STAGE_IDS_1, STAGE_OBJREF_1,
