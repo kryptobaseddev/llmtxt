@@ -15,8 +15,10 @@ mod leaf;
 mod offsets;
 mod reference;
 mod scan;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -82,7 +84,7 @@ pub struct Heading<'a> {
     pub line: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReferenceKind {
     Link,
