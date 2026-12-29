@@ -275,6 +275,7 @@ fn repack_from_reader(
                 | "wrt_dict"
                 | "pack_search_index"
                 | "ext_search_index"
+                | crate::pack::index_web::INDEX_WEB_META_KEY
         ) {
             builder.add_meta(k.clone(), v.clone());
         }
@@ -293,6 +294,7 @@ fn repack_from_reader(
                 mime: alias.mime.as_str().into(),
                 sha256: sha,
                 byte_size,
+                cold: alias.cold,
             });
         }
     }

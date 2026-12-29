@@ -243,6 +243,7 @@ pub fn parse_cleodoc1(bytes: &[u8], limits: &Limits) -> Result<CleoDocImport, Pa
             mime: entry.mime.as_str().into(),
             sha256: actual_sha,
             byte_size: entry.size,
+            cold: false,
         });
     }
 

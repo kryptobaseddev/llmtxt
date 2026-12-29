@@ -89,6 +89,11 @@ name = "ltxp"
 path = "examples/ltxp.rs"
 required-features = ["pack"]
 
+[[example]]
+name = "pack_bench"
+path = "examples/pack_bench.rs"
+required-features = ["pack"]
+
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
 ferrous-forge = { version = "1.9", default-features = false }
