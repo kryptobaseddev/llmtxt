@@ -88,6 +88,7 @@ pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> 
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
 
+type Quote = Result<(String, Arc<str>), DiagnosticCode>;
 type Cached = Result<(Rc<Resolution>, CitationStatus), DiagnosticCode>;
 
 pub(super) struct Lookup {
@@ -106,7 +107,9 @@ pub(super) struct Expansion<'a> {
     pub(super) active: Vec<Arc<str>>,
     cache_plain: bool,
     cache: HashMap<(bool, String), Cached>,
-    passages: HashMap<(String, super::Span), (String, Arc<str>)>,
+    planned: HashMap<String, Vec<super::Span>>,
+    passages: HashMap<(String, super::Span), Quote>,
+    lookups: usize,
     passage_remaining: usize,
     cache_remaining: usize,
     pub(super) resolution_limit_reported: bool,
@@ -136,7 +139,9 @@ impl<'a> Expansion<'a> {
             active: Vec::new(),
             cache_plain: cache,
             cache: HashMap::new(),
+            planned: HashMap::new(),
             passages: HashMap::new(),
+            lookups: 0,
             passage_remaining: options.max_bytes,
             cache_remaining: options.max_bytes,
             resolution_limit_reported: false,
@@ -145,7 +150,9 @@ impl<'a> Expansion<'a> {
 
     fn render(&mut self, text: &str, used: &mut HashSet<Source>, result: &mut Expanded) {
         let mut cursor = 0;
-        for r in &scan(text).references {
+        let doc = scan(text);
+        self.plan(&doc.references);
+        for r in &doc.references {
             if r.kind != ReferenceKind::Embed {
                 continue;
             }
@@ -178,27 +185,54 @@ impl<'a> Expansion<'a> {
         result.text.push_str(&text[cursor..]);
     }
 
-    // One cached target can serve many independently verified passages.
+    // Collect ranges before resolving so a large pinned document can be
+    // dropped immediately after extracting its requested passages.
+    pub(super) fn plan(&mut self, refs: &[Reference<'_>]) {
+        for r in refs {
+            if let Some(p) = &r.passage
+                && (self.cache_plain || r.kind == ReferenceKind::Embed)
+                && !self
+                    .passages
+                    .contains_key(&(r.address.into(), p.bytes.clone()))
+            {
+                self.planned
+                    .entry(r.address.into())
+                    .or_default()
+                    .push(p.bytes.clone());
+            }
+        }
+    }
+
+    fn extract(&mut self, address: &str, body: &str) {
+        let Some(spans) = self.planned.remove(address) else {
+            return;
+        };
+        for span in spans {
+            self.passages
+                .entry((address.into(), span.clone()))
+                .or_insert_with(|| {
+                    let bytes = body.get(span).ok_or(DiagnosticCode::PassageNotFound)?;
+                    self.passage_remaining = self
+                        .passage_remaining
+                        .checked_sub(bytes.len())
+                        .ok_or(DiagnosticCode::ByteLimit)?;
+                    Ok((crate::hash_content(bytes), Arc::from(bytes)))
+                });
+        }
+    }
+
     pub(super) fn lookup(&mut self, r: &Reference<'_>) -> Result<Lookup, DiagnosticCode> {
         let (resolved, status) = self.fetch(r)?;
         let mut text = None;
-        if let Resolution::Found { text: body, .. } = resolved.as_ref()
+        if matches!(resolved.as_ref(), Resolution::Found { .. })
             && let Some(p) = &r.passage
         {
-            let key = (r.address.to_string(), p.bytes.clone());
-            let bytes = body
-                .get(p.bytes.clone())
-                .ok_or(DiagnosticCode::PassageNotFound)?;
-            if !self.passages.contains_key(&key) {
-                self.passage_remaining = self
-                    .passage_remaining
-                    .checked_sub(bytes.len())
-                    .ok_or(DiagnosticCode::ByteLimit)?;
-            }
             let (hash, quoted) = self
                 .passages
-                .entry(key)
-                .or_insert_with(|| (crate::hash_content(bytes), Arc::from(bytes)));
+                .get(&(r.address.into(), p.bytes.clone()))
+                .ok_or(DiagnosticCode::PassageNotFound)?
+                .as_ref()
+                .map_err(|code| *code)?;
             if hash != p.sha256 {
                 return Err(DiagnosticCode::PassageNotFound);
             }
@@ -221,14 +255,21 @@ impl<'a> Expansion<'a> {
         // A normal link must never satisfy a checked lookup of the same pin.
         let key = (r.passage.is_some(), r.address.to_owned());
         if let Some(found) = self.cache.get(&key) {
-            return found.clone();
+            // A nested document may request a range unseen in its parent.
+            if !key.0
+                || !self.planned.contains_key(r.address)
+                || !matches!(found, Ok((value, _)) if matches!(value.as_ref(), Resolution::Found { .. }))
+            {
+                return found.clone();
+            }
         }
-        if self.cache.len() >= MAX_RESOLUTIONS {
+        if self.lookups >= MAX_RESOLUTIONS {
             return Err(DiagnosticCode::ResolutionLimit);
         }
-        if self.cache_remaining == 0 {
+        if self.cache_remaining == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
+        self.lookups += 1;
         let result = self.resolve_target(r);
         self.cache.insert(key, result.clone());
         result
@@ -236,7 +277,8 @@ impl<'a> Expansion<'a> {
 
     fn resolve_target(&mut self, r: &Reference<'_>) -> Cached {
         let missing = || Ok((Rc::new(Resolution::Missing), CitationStatus::Missing));
-        let (text, address, mut hash, status) = if r.passage.is_some() {
+        let digest = matches!(r.akb_pin(), Some(AkbPin::Digest(_)));
+        let (mut text, address, mut hash, status) = if r.passage.is_some() || digest {
             let Some(doc) = self.resolver.resolve_citation(r) else {
                 return missing();
             };
@@ -267,7 +309,11 @@ impl<'a> Expansion<'a> {
             _ if r.passage.is_some() => 0,
             _ => address.len().saturating_add(hash.len()),
         };
-        let cost = text.len().saturating_add(metadata);
+        let cost = if r.passage.is_some() {
+            metadata
+        } else {
+            text.len().saturating_add(metadata)
+        };
         if cost > self.cache_remaining {
             self.cache_remaining = 0;
             return Err(DiagnosticCode::ByteLimit);
@@ -280,6 +326,10 @@ impl<'a> Expansion<'a> {
             }
         } else if r.passage.is_some() {
             hash = crate::hash_content(&text);
+        }
+        if r.passage.is_some() {
+            self.extract(r.address, &text);
+            text = String::new();
         }
         Ok((
             Rc::new(Resolution::Found {

@@ -421,6 +421,13 @@ fn checked_links_charge_a_repeated_target_once_per_render() {
 fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
     struct Echo;
     impl Resolver for Echo {
+        fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+            Some(CitationTarget {
+                revision: r.revision?.into(),
+                text: "wrong body".into(),
+                state: RevisionState::Current,
+            })
+        }
         fn resolve(&self, r: &Reference<'_>) -> Resolution {
             Resolution::Found {
                 text: "wrong body".into(),
@@ -506,4 +513,102 @@ fn subject_lookup_reports_only_in_force_records_or_a_scoped_conflict() {
             addresses: vec!["B@3", "C@3"],
         }
     );
+}
+
+#[test]
+fn whole_digest_uses_checked_state_instead_of_assuming_current() {
+    struct History;
+    impl Resolver for History {
+        fn resolve(&self, _: &Reference<'_>) -> Resolution {
+            panic!("unchecked")
+        }
+        fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+            let state = match r.target {
+                "old" => RevisionState::Replaced {
+                    successor: "new@2".into(),
+                },
+                "edited" => RevisionState::Changed,
+                "new" => RevisionState::Current,
+                _ => return None,
+            };
+            Some(CitationTarget {
+                revision: r.revision?.into(),
+                text: RULE.into(),
+                state,
+            })
+        }
+    }
+    let hash = hash_content(RULE);
+    let input = format!(
+        "[[ref:old@{hash}]] [[ref:edited@{hash}]] [[ref:new@{hash}]] [[ref:missing@{hash}]]"
+    );
+    let statuses = check_citations(&input, &History)
+        .map(|r| r.status)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        [
+            CitationStatus::Replaced {
+                successor: "new@2".into()
+            },
+            CitationStatus::Changed,
+            CitationStatus::Current,
+            CitationStatus::Missing
+        ]
+    );
+}
+
+#[test]
+fn checked_budget_charges_distinct_passages_not_full_targets() {
+    struct Books(Cell<usize>);
+    impl Resolver for Books {
+        fn resolve(&self, _: &Reference<'_>) -> Resolution {
+            panic!("unchecked")
+        }
+        fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+            self.0.set(self.0.get() + 1);
+            Some(CitationTarget {
+                revision: r.revision?.into(),
+                text: "x".repeat(3 * 1024 * 1024),
+                state: RevisionState::Current,
+            })
+        }
+    }
+    let books = Books(Cell::new(0));
+    let first = cite("one@3", "xxx", 0..1).unwrap();
+    let second = cite("two@3", "xxx", 0..2).unwrap();
+    let third = cite("one@3", "xxx", 2..3).unwrap();
+    let input = format!("{first} {second} {third} {first}");
+    assert_eq!(
+        check_citations(&input, &books)
+            .map(|r| r.text.unwrap())
+            .collect::<Vec<_>>(),
+        ["x", "xx", "x", "x"].map(Into::into)
+    );
+    assert_eq!(books.0.get(), 2);
+    let render = render_html(
+        &input,
+        RenderOptions {
+            resolver: Some(&books),
+            max_source_bytes: 1024,
+            ..Default::default()
+        },
+    );
+    assert!(render.diagnostics.is_empty());
+    assert_eq!(books.0.get(), 4);
+    let body = "x".repeat(1024);
+    let input = format!(
+        "{} {}",
+        cite("a@1", &body, 0..600).unwrap(),
+        cite("b@1", &body, 0..600).unwrap()
+    );
+    let render = render_html(
+        &input,
+        RenderOptions {
+            resolver: Some(&books),
+            max_source_bytes: 1024,
+            ..Default::default()
+        },
+    );
+    assert_eq!(render.diagnostics[0].code, DiagnosticCode::ByteLimit);
 }

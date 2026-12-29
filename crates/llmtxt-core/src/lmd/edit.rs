@@ -143,7 +143,8 @@ pub struct Rewrite {
 
 /// Bare links only. Reject an invalid substitution before returning any edit.
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
-    source: &str, mapping: &BTreeMap<K, V>,
+    source: &str,
+    mapping: &BTreeMap<K, V>,
 ) -> Result<Rewrite, EditConflict> {
     rewrite_references_in(source, ReferenceKind::Link, None, mapping)
 }

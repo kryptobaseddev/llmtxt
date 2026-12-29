@@ -181,7 +181,9 @@ pub fn check_citations<'a>(
     resolver: &'a dyn Resolver,
 ) -> impl Iterator<Item = CheckedCitation<'a>> {
     let mut state = Expansion::new(resolver, ExpandOptions::default(), source.len(), true);
-    scan(source).references.into_iter().filter_map(move |r| {
+    let refs = scan(source).references;
+    state.plan(&refs);
+    refs.into_iter().filter_map(move |r| {
         if r.passage.is_none() && !matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
             return None;
         }

@@ -156,9 +156,9 @@ Implement `Resolver::resolve_citation` to check access and return a `CitationTar
 
 For a subject query, supply the authorized snapshot as `SubjectRecord` entries with an exact subject and scope, a revision-specific address and a borrowed `CitationTarget`. The host supplies the revision states. `lookup_subject` filters both keys and returns only the single `Current` record's address, revision and text. Changed and replaced versions cannot answer a subject query, even if their successors are absent. No current match returns `Missing`. Multiple matches return `Conflict` with sorted addresses and no bodies. An explicit checked citation can still quote a historical version.
 
-`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. For a digest without a passage the ordinary resolver supplies the document. In both cases the engine hashes the actual returned bytes and checks the pin independently of any host hash.
+`check_citations` yields each fingerprinted occurrence and each whole-document `ref:` digest pin in source order. Both routes call `Resolver::resolve_citation` to obtain the status of the pinned revision, even for a whole document. The engine checks a digest against the returned bytes independently of any host hash. A host without a checked resolver gets `Missing`.
 
-One call allows 1,024 distinct lookups, including misses, with separate 5 MiB limits on fetched targets and hashed passage bytes. Checked and ordinary lookups have separate cache keys. Repeated references reuse the same target and passage bytes within a call. Each occurrence gets one status.
+One call allows 1,024 resolver calls including misses. The default passage budget is 5 MiB of distinct cited UTF-8 ranges. Each document is fetched in full, the requested ranges are copied, and the body is released. A passage from a larger document only spends its own length. Repeated ranges reuse their hash and bytes. A newly encountered range in a nested document may require another lookup. Whole-document bodies and resolver metadata have a separate 5 MiB cache budget. Rendering and expansion use their configured byte limit for each budget. Each occurrence gets one status.
 
 | Status | Meaning |
 | --- | --- |
