@@ -195,7 +195,8 @@ fn never_cache_a_failed_load_or_a_failed_pin() {
     };
     let out = expand("![[chart]] ![[chart]]", &host, Default::default());
     assert_eq!(out.text, "… …");
-    assert_eq!((host.checks.get(), host.loads.get()), (3, 2));
+    // The failed load withdraws the record, so nothing loads it again.
+    assert_eq!((host.checks.get(), host.loads.get()), (2, 1));
     for token in [
         cite("chart@7", "red", 0..3).unwrap(),
         format!("[[ref:chart@{}]]", hash_content("red")),
@@ -206,7 +207,8 @@ fn never_cache_a_failed_load_or_a_failed_pin() {
         };
         let out = expand(&format!("{token} {token}"), &host, Default::default());
         assert_eq!(out.text, "… …");
-        assert_eq!((host.checks.get(), host.loads.get()), (2, 2));
+        // The delivery check needs access only, so it loads nothing.
+        assert_eq!((host.checks.get(), host.loads.get()), (4, 2));
     }
 }
 
@@ -228,7 +230,7 @@ fn distinct_ranges_load_separately_and_cached_bytes_still_spend_budget() {
     let out = expand("[[a]][[a]]", &host, options);
     assert_eq!(out.text, "[[a]]⟨incomplete⟩");
     assert_eq!(out.incomplete, Some(DiagnosticCode::ByteLimit));
-    assert_eq!((host.checks.get(), host.loads.get()), (3, 1));
+    assert_eq!((host.checks.get(), host.loads.get()), (4, 1));
 }
 
 #[test]
@@ -278,7 +280,7 @@ fn repeated_nested_checks_fill_the_budget_even_when_the_bytes_are_shared() {
         let missing = render(output, &source, &atlas(false, Some(0)));
         let granted = render(output, &source, &atlas(false, None));
         assert_ne!(granted, missing);
-        for (deny, checks) in [(None, 1020), (Some(2), 1019), (Some(512), 1020)] {
+        for (deny, checks) in [(None, 1020), (Some(2), 511), (Some(512), 1020)] {
             for split in [false, true] {
                 let host = atlas(split, deny);
                 let actual = render(output, &source, &host);

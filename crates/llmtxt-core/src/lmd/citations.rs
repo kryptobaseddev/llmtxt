@@ -181,6 +181,13 @@ fn section_digest(id: &str, text: &str, title: Option<&str>) -> String {
 }
 
 impl DigestTarget {
+    pub(super) fn address(&self) -> &str {
+        match self {
+            Self::Document(doc) => &doc.address,
+            Self::Section { address, .. } => address,
+        }
+    }
+
     pub(super) fn verify(
         self,
         r: &Reference<'_>,

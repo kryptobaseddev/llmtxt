@@ -591,7 +591,8 @@ fn audit_small_views() {
         let resolver = Counting {
             text: &big,
             calls: Default::default(),
-            limit: 11,
+            // Five shown and one over the limit, each checked twice.
+            limit: 12,
         };
         let count = if syntax == "![[big|card]]" {
             10_000
@@ -735,7 +736,8 @@ fn embedded_scopes_recheck_and_stop_cycles() {
     let resolver = Counting {
         text: "## Notes\n\nHello ^config\n\n[block](#^config)\n\n![[ext]]",
         calls: Default::default(),
-        limit: 8,
+        // Three roots and two cycles, each checked twice.
+        limit: 10,
     };
     let result = render_html(
         "## Notes\n\n[[ext]] ![[ext]] tail ![[ext]]",
