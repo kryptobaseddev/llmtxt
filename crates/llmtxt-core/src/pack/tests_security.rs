@@ -1059,10 +1059,18 @@ fn property_builder_output_always_readable_by_default_reader() {
 /// Shared exact-boundary harness verifying that `PackBuilder`, `PackReader`,
 /// `PackTables::from_flat_bytes`, and `repack_flat` agree to the exact single byte
 /// (`limit - 1`, `limit`, `limit + 1`) and exact version-row count (`N_max - 1`, `N_max`,
-/// `N_max + 1`) on 100% distinct small versions (`N_objs == N_manifest`).
+/// `N_max + 1`).
+///
+/// When `unique_obj_cap == 0`, every version has its own distinct 16-byte object
+/// (`N_objs == N_manifest`). When `unique_obj_cap > 0`, the first `unique_obj_cap` versions
+/// create distinct 16-byte objects (spanning multiple `PagedObjectTable` pages) and subsequent
+/// versions reference them in round-robin order so the 256 MiB default-limit boundary stays fast.
+#[allow(clippy::too_many_arguments)]
 fn run_exact_boundary_suite(
     test_limits: Limits,
     meta_codec: &str,
+    unique_obj_cap: usize,
+    version_uid_pad: &'static str,
     probe_1: usize,
     probe_2: usize,
     repack_all_ok: bool,
@@ -1093,40 +1101,79 @@ fn run_exact_boundary_suite(
     let mut builder =
         PackBuilder::with_codecs(make_opts(), CodecRegistry::with_defaults(1, 1, false));
     let mut count = 0usize;
+    let mut unique_shas: Vec<[u8; 32]> = Vec::with_capacity(unique_obj_cap);
     let mut first_sample: Option<([u8; 32], Vec<u8>)> = None;
     let mut mid_sample: Option<([u8; 32], Vec<u8>)> = None;
     let mut last_sample: Option<([u8; 32], Vec<u8>)> = None;
-    let mid_idx = probe_2;
+    let mid_idx = if unique_obj_cap > 0 {
+        unique_obj_cap / 2
+    } else {
+        probe_2
+    };
+    let task_s: SharedStr = "T853".into();
+    let slug_s: SharedStr = "boundary".into();
+    let mime_s: SharedStr = "text/plain".into();
 
     let add_small_versions = |b: &mut PackBuilder,
                               cur: &mut usize,
                               target: usize,
+                              shas: &mut Vec<[u8; 32]>,
                               first: &mut Option<([u8; 32], Vec<u8>)>,
                               mid: &mut Option<([u8; 32], Vec<u8>)>,
                               last: &mut Option<([u8; 32], Vec<u8>)>| {
         while *cur < target {
             let i = *cur;
-            let mut body = [0u8; 16];
-            body[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-            body[8..16]
-                .copy_from_slice(&((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
-            let body_vec = body.to_vec();
-            let sha = b.add_version(
-                "T853",
-                "boundary",
-                format!("v{i:07}"),
-                None,
-                "text/plain",
-                body_vec.clone(),
-            );
-            if i == 0 {
-                *first = Some((sha, body_vec));
-            } else if i == mid_idx {
-                *mid = Some((sha, body_vec));
+            let ver_uid = if version_uid_pad.is_empty() {
+                format!("v{i:07}")
             } else {
-                *last = Some((sha, body_vec));
+                format!("v{i:07}{version_uid_pad}")
+            };
+            if unique_obj_cap == 0 || i < unique_obj_cap {
+                let mut body = [0u8; 16];
+                body[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                body[8..16].copy_from_slice(
+                    &((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes(),
+                );
+                let body_vec = body.to_vec();
+                let sha = b.add_version(
+                    "T853",
+                    "boundary",
+                    ver_uid,
+                    None,
+                    "text/plain",
+                    body_vec.clone(),
+                );
+                if unique_obj_cap > 0 {
+                    shas.push(sha);
+                }
+                if i == 0 {
+                    *first = Some((sha, body_vec));
+                } else if i == mid_idx {
+                    *mid = Some((sha, body_vec));
+                } else {
+                    *last = Some((sha, body_vec));
+                }
+            } else {
+                let sha = shas[i % unique_obj_cap];
+                b.add_manifest_row(ManifestRow {
+                    task: task_s.clone(),
+                    slug: slug_s.clone(),
+                    version_uid: ver_uid,
+                    parent_version_uid: None,
+                    mime: mime_s.clone(),
+                    sha256: sha,
+                    byte_size: 16,
+                });
             }
             *cur += 1;
+        }
+    };
+
+    let expected_objects = |n_versions: usize| -> usize {
+        if unique_obj_cap == 0 {
+            n_versions
+        } else {
+            n_versions.min(unique_obj_cap)
         }
     };
 
@@ -1142,6 +1189,7 @@ fn run_exact_boundary_suite(
         &mut builder,
         &mut count,
         probe_1,
+        &mut unique_shas,
         &mut first_sample,
         &mut mid_sample,
         &mut last_sample,
@@ -1156,6 +1204,7 @@ fn run_exact_boundary_suite(
         &mut builder,
         &mut count,
         probe_2,
+        &mut unique_shas,
         &mut first_sample,
         &mut mid_sample,
         &mut last_sample,
@@ -1169,18 +1218,24 @@ fn run_exact_boundary_suite(
     let delta_rows = probe_2 - probe_1;
     let delta_peak = peak_2 - peak_1;
     let slope_ceil = delta_peak.div_ceil(delta_rows).max(1);
-    let jump_1 = count + ((limit - peak_2) / (slope_ceil + 1)).saturating_sub(12);
+    let row_step = if unique_obj_cap > 0 {
+        slope_ceil
+    } else {
+        slope_ceil + 1
+    };
+    let jump_1 = count + ((limit - peak_2) / row_step).saturating_sub(12);
     add_small_versions(
         &mut builder,
         &mut count,
         jump_1,
+        &mut unique_shas,
         &mut first_sample,
         &mut mid_sample,
         &mut last_sample,
     );
     let mut base_peak = measure_peak(&builder);
     while limit.saturating_sub(base_peak) > 20_000 {
-        let hop = (limit - base_peak - 3_500) / (slope_ceil + 1);
+        let hop = (limit - base_peak - 3_500) / row_step;
         if hop == 0 {
             break;
         }
@@ -1189,6 +1244,7 @@ fn run_exact_boundary_suite(
             &mut builder,
             &mut count,
             target,
+            &mut unique_shas,
             &mut first_sample,
             &mut mid_sample,
             &mut last_sample,
@@ -1227,11 +1283,12 @@ fn run_exact_boundary_suite(
                                s_mid: &([u8; 32], Vec<u8>),
                                s_last: &([u8; 32], Vec<u8>),
                                check_repack: bool| {
+        let want_objs = expected_objects(want_versions);
         // 1. Eager decoder (PackTables::from_flat_bytes) MUST accept under the same limits.
         let tables = PackTables::from_flat_bytes(&flat, &codecs, &test_limits)
             .expect("PackTables::from_flat_bytes must decode pack accepted by builder");
         assert_eq!(tables.manifest.len(), want_versions);
-        assert_eq!(tables.objects.len(), want_versions);
+        assert_eq!(tables.objects.len(), want_objs);
         if let Some(expected_peak) = want_peak {
             assert_eq!(
                 tables
@@ -1263,7 +1320,7 @@ fn run_exact_boundary_suite(
             )
             .expect("reader must open repacked pack under same limits");
             assert_eq!(repacked_reader.list_manifest().len(), want_versions);
-            assert_eq!(repacked_reader.object_count(), want_versions);
+            assert_eq!(repacked_reader.object_count(), want_objs);
             for (sha, want) in [s_first, s_mid, s_last] {
                 assert_eq!(
                     repacked_reader.read(sha, None, &test_limits),
@@ -1281,7 +1338,7 @@ fn run_exact_boundary_suite(
         )
         .expect("reader must open pack accepted by builder");
         assert_eq!(reader.list_manifest().len(), want_versions);
-        assert_eq!(reader.object_count(), want_versions);
+        assert_eq!(reader.object_count(), want_objs);
         for (sha, want) in [s_first, s_mid, s_last] {
             assert_eq!(
                 reader.read(sha, None, &test_limits),
@@ -1336,13 +1393,14 @@ fn run_exact_boundary_suite(
     //    until the first write-time refusal (N_max + 1), keeping N_max - 1 and N_max directly.
     builder.remove_meta("pad1");
     builder.remove_meta("pad2");
-    let approx_to_nmax = (limit - base_peak) / (slope_ceil + 1);
+    let approx_to_nmax = (limit - base_peak) / row_step;
     if approx_to_nmax > 2 {
         let target = count + approx_to_nmax - 2;
         add_small_versions(
             &mut builder,
             &mut count,
             target,
+            &mut unique_shas,
             &mut first_sample,
             &mut mid_sample,
             &mut last_sample,
@@ -1361,6 +1419,7 @@ fn run_exact_boundary_suite(
                     &mut builder,
                     &mut count,
                     next_n,
+                    &mut unique_shas,
                     &mut first_sample,
                     &mut mid_sample,
                     &mut last_sample,
@@ -1397,24 +1456,34 @@ fn run_exact_boundary_suite(
 /// Fast exact boundary test (4 MiB, `zstd/1`, runs under every feature set):
 /// Verifies byte-exact (`limit - 1`, `limit`, `limit + 1`) and row-exact (`N_max - 1`, `N_max`,
 /// `N_max + 1`) parity across `PackBuilder`, `PackReader`, `PackTables::from_flat_bytes`, and
-/// `repack_flat` on 100% distinct small versions.
+/// `repack_flat` on 100% distinct small versions (`N_objs == N_manifest`).
 #[test]
 fn builder_and_decoders_exact_boundary_under_at_over() {
     let tight_limits = Limits {
         max_total_alloc: 4 * 1024 * 1024,
         ..Limits::default()
     };
-    run_exact_boundary_suite(tight_limits, CODEC_ZSTD_1, 512, 1_024, true);
+    run_exact_boundary_suite(tight_limits, CODEC_ZSTD_1, 0, "", 512, 1_024, true);
 }
 
-/// Full default-limits (`Limits::default()`, 256 MiB) exact boundary test (~900,000 distinct
-/// small versions, runs once in the `pack-full` / `pack-xz` CI pass):
-/// Verifies `limit - 1`, `limit`, `limit + 1`, `N_max - 1`, `N_max`, `N_max + 1` across
-/// `PackBuilder`, `PackReader`, `PackTables::from_flat_bytes`, and `repack_flat`.
+/// Full default-limits (`Limits::default()`, 256 MiB) exact boundary test (runs once in the
+/// `pack-full` / `pack-xz` CI pass):
+/// Cycles 16,384 distinct objects (64 `PagedObjectTable` pages) across ~1.26M manifest versions
+/// so the exact `limit - 1`, `limit`, `limit + 1`, `N_max - 1`, `N_max`, `N_max + 1` assertions
+/// run across `PackBuilder`, `PackReader`, `PackTables::from_flat_bytes`, and `repack_flat`
+/// in ~1 minute instead of repeating 900k-object dedup/layout passes.
 #[cfg(feature = "pack-xz")]
 #[test]
 fn builder_default_limits_exact_boundary_under_at_over() {
-    run_exact_boundary_suite(Limits::default(), CODEC_RAW_1, 20_000, 24_000, false);
+    run_exact_boundary_suite(
+        Limits::default(),
+        CODEC_RAW_1,
+        16_384,
+        "-0123456789abcdef0123456",
+        16_384,
+        32_768,
+        false,
+    );
 }
 
 /// AC2: Hostile pack with 1 KiB manifest dictionary entries (task, slug, mime) referenced by
