@@ -171,7 +171,9 @@ impl BlockCodec for XzCodec {
         if expected_raw_len > limits.max_block_raw_len {
             return Err(PackError::AllocationLimitExceeded("xz/1 raw_len"));
         }
-        let dec = xz2::read::XzDecoder::new(Cursor::new(compressed));
+        let stream = xz2::stream::Stream::new_stream_decoder(limits.max_xz_decoder_mem, 0)
+            .map_err(|e| PackError::CodecFailed(format!("xz/1 decoder init: {e}")))?;
+        let dec = xz2::read::XzDecoder::new_stream(Cursor::new(compressed), stream);
         let cap = limits
             .max_block_raw_len
             .min(expected_raw_len.saturating_add(1));

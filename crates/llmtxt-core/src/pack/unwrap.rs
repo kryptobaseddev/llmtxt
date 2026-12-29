@@ -234,28 +234,48 @@ impl StoredUnwrapTree {
         let skel = slices
             .get(self.skeleton_slice_idx as usize)
             .ok_or(PackError::OutOfRangeOrdinal("unwrap skeleton slice"))?;
+        let charge = |budget: &mut usize, n: usize| -> Result<(), PackError> {
+            *budget = budget
+                .checked_sub(n)
+                .ok_or(PackError::AllocationLimitExceeded("unwrap reconstruct"))?;
+            Ok(())
+        };
         if self.nodes.is_empty() {
+            charge(budget, skel.len())?;
+            if skel.len() > limits.max_object_len {
+                return Err(PackError::AllocationLimitExceeded("unwrap output"));
+            }
             return Ok(skel.clone());
         }
 
-        let mut out = Vec::with_capacity(skel.len());
+        let mut out = Vec::with_capacity(skel.len().min(limits.max_object_len));
         let mut cur = 0usize;
         for node in &self.nodes {
             let off = node.parent_offset as usize;
             if off < cur || off > skel.len() {
                 return Err(PackError::OutOfRangeOrdinal("unwrap parent_offset"));
             }
+            let prefix_len = off - cur;
+            charge(budget, prefix_len)?;
+            if out.len().saturating_add(prefix_len) > limits.max_object_len {
+                return Err(PackError::AllocationLimitExceeded("unwrap output"));
+            }
             out.extend_from_slice(&skel[cur..off]);
 
             let zskel = slices
                 .get(node.zip_skeleton_slice_idx as usize)
                 .ok_or(PackError::OutOfRangeOrdinal("unwrap zip skeleton slice"))?;
-            let mut zip_buf = Vec::with_capacity(zskel.len());
+            let mut zip_buf = Vec::with_capacity(zskel.len().min(limits.max_object_len));
             let mut zc = 0usize;
             for m in &node.members {
                 let so = m.skeleton_offset as usize;
                 if so < zc || so > zskel.len() {
                     return Err(PackError::OutOfRangeOrdinal("unwrap zip skeleton_offset"));
+                }
+                let zpart_len = so - zc;
+                charge(budget, zpart_len)?;
+                if zip_buf.len().saturating_add(zpart_len) > limits.max_object_len {
+                    return Err(PackError::AllocationLimitExceeded("unwrap zip_buf"));
                 }
                 zip_buf.extend_from_slice(&zskel[zc..so]);
                 let child = self
@@ -271,21 +291,41 @@ impl StoredUnwrapTree {
                         m.comp_len
                     )));
                 }
-                *budget = budget
-                    .checked_sub(comp.len())
-                    .ok_or(PackError::AllocationLimitExceeded("unwrap reconstruct"))?;
+                charge(budget, comp.len())?;
+                if zip_buf.len().saturating_add(comp.len()) > limits.max_object_len {
+                    return Err(PackError::AllocationLimitExceeded("unwrap zip_buf"));
+                }
                 zip_buf.extend_from_slice(&comp);
                 zc = so;
+            }
+            let ztail_len = zskel.len() - zc;
+            charge(budget, ztail_len)?;
+            if zip_buf.len().saturating_add(ztail_len) > limits.max_object_len {
+                return Err(PackError::AllocationLimitExceeded("unwrap zip_buf"));
             }
             zip_buf.extend_from_slice(&zskel[zc..]);
 
             if node.is_base64 {
+                let enc_len = zip_buf.len().div_ceil(3).saturating_mul(4);
+                charge(budget, enc_len)?;
+                if out.len().saturating_add(enc_len) > limits.max_object_len {
+                    return Err(PackError::AllocationLimitExceeded("unwrap output"));
+                }
                 let encoded = B64.encode(&zip_buf);
                 out.extend_from_slice(encoded.as_bytes());
             } else {
+                charge(budget, zip_buf.len())?;
+                if out.len().saturating_add(zip_buf.len()) > limits.max_object_len {
+                    return Err(PackError::AllocationLimitExceeded("unwrap output"));
+                }
                 out.extend_from_slice(&zip_buf);
             }
             cur = off;
+        }
+        let tail_len = skel.len() - cur;
+        charge(budget, tail_len)?;
+        if out.len().saturating_add(tail_len) > limits.max_object_len {
+            return Err(PackError::AllocationLimitExceeded("unwrap output"));
         }
         out.extend_from_slice(&skel[cur..]);
         Ok(out)

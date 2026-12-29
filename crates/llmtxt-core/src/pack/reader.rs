@@ -15,7 +15,7 @@ use crate::pack::stage::{STAGE_DERIVE_1, Source, StageRegistry};
 use crate::pack::tables::{PackTables, ReferenceRow};
 use crate::pack::wrt::WrtDict;
 use memchr::memmem::Finder;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// A SHA-256-verified `(digest, raw_bytes)` object entry returned by batch reads.
 pub type VerifiedObject = ([u8; 32], Vec<u8>);
@@ -37,7 +37,11 @@ pub struct PackReader {
     pub(crate) pack_search: Option<VocabFreeHybridIndex>,
     pub(crate) ext_search: Option<VocabFreeHybridIndex>,
     pub(crate) block_cache: HashMap<u32, Vec<u8>>,
+    pub(crate) block_cache_order: VecDeque<u32>,
+    pub(crate) block_cache_bytes: usize,
     pub(crate) chunk_cache: HashMap<u32, Vec<u8>>,
+    pub(crate) chunk_cache_order: VecDeque<u32>,
+    pub(crate) chunk_cache_bytes: usize,
     pub(crate) ext_cache: HashMap<usize, Vec<u8>>,
     pub(crate) blocks_decoded: usize,
 }
@@ -109,8 +113,15 @@ impl PackReader {
         let mut sha_to_obj = HashMap::with_capacity(tables.objects.len());
         let mut all_shas = Vec::with_capacity(tables.objects.len());
         let mut pack_groups: Vec<Vec<usize>> = vec![Vec::new(); tables.blocks.len().max(1)];
+        let mut total_slices = 0usize;
 
         for (i, o) in tables.objects.iter().enumerate() {
+            total_slices = total_slices
+                .checked_add(o.slice_chunks.len())
+                .ok_or(PackError::AllocationLimitExceeded("total object slices"))?;
+            if total_slices > limits.max_total_object_slices {
+                return Err(PackError::AllocationLimitExceeded("total object slices"));
+            }
             sha_to_obj.insert(o.sha256, i);
             all_shas.push(o.sha256);
             if !o.stages.iter().any(|s| s == STAGE_DERIVE_1) {
@@ -230,7 +241,11 @@ impl PackReader {
             pack_search,
             ext_search,
             block_cache: HashMap::new(),
+            block_cache_order: VecDeque::new(),
+            block_cache_bytes: 0,
             chunk_cache: HashMap::new(),
+            chunk_cache_order: VecDeque::new(),
+            chunk_cache_bytes: 0,
             ext_cache: HashMap::new(),
             blocks_decoded: 0,
         })
@@ -251,10 +266,19 @@ impl PackReader {
         self.blocks_decoded
     }
 
+    /// Total bytes currently held in the bounded block and chunk decode caches.
+    pub fn cache_bytes(&self) -> usize {
+        self.block_cache_bytes + self.chunk_cache_bytes
+    }
+
     /// Reset the block decompression counter and clear block/chunk decode caches (for measuring cold reads).
     pub fn reset_decode_cache(&mut self) {
         self.block_cache.clear();
+        self.block_cache_order.clear();
+        self.block_cache_bytes = 0;
         self.chunk_cache.clear();
+        self.chunk_cache_order.clear();
+        self.chunk_cache_bytes = 0;
         self.blocks_decoded = 0;
     }
 
@@ -548,6 +572,22 @@ impl PackReader {
         Ok(())
     }
 
+    fn evict_caches_for(&mut self, incoming: usize, max_bytes: usize) {
+        while self.block_cache_bytes + self.chunk_cache_bytes + incoming > max_bytes {
+            if let Some(old_cid) = self.chunk_cache_order.pop_front() {
+                if let Some(v) = self.chunk_cache.remove(&old_cid) {
+                    self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(v.len());
+                }
+            } else if let Some(old_bid) = self.block_cache_order.pop_front() {
+                if let Some(v) = self.block_cache.remove(&old_bid) {
+                    self.block_cache_bytes = self.block_cache_bytes.saturating_sub(v.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn get_block_bounded(
         &mut self,
         block_id: u32,
@@ -565,6 +605,10 @@ impl PackReader {
                 return Err(PackError::BlockDigestMismatch { block_id });
             }
             self.blocks_decoded += 1;
+            let len = dec.len();
+            self.evict_caches_for(len, limits.max_cache_bytes);
+            self.block_cache_bytes += len;
+            self.block_cache_order.push_back(block_id);
             self.block_cache.insert(block_id, dec);
         }
         Ok(self.block_cache.get(&block_id).unwrap().as_slice())
@@ -612,6 +656,10 @@ impl PackReader {
             } else {
                 after_wrt
             };
+            let len = decoded.len();
+            self.evict_caches_for(len, limits.max_cache_bytes);
+            self.chunk_cache_bytes += len;
+            self.chunk_cache_order.push_back(cid);
             self.chunk_cache.insert(cid, decoded);
         }
         Ok(self.chunk_cache.get(&cid).unwrap().as_slice())
@@ -627,95 +675,8 @@ impl PackReader {
         idx: usize,
         source: Option<&dyn Source>,
     ) -> Result<Vec<u8>, PackError> {
-        let obj = self
-            .tables
-            .objects
-            .get(idx)
-            .ok_or(PackError::OutOfRangeOrdinal("object_id"))?
-            .clone();
-
-        // Fail immediately if ANY declared stage id is unknown — never guess!
-        self.stages.validate(&obj.stages)?;
-
-        // External-source object (`derive/1`)
-        if let Some(&ri) = self.obj_to_ref.get(&obj.id) {
-            self.prefetch_externals(&[ri], source)?;
-            let bytes = self.ext_cache.get(&ri).unwrap().clone();
-            let actual = sha256_bytes(&bytes);
-            if actual != obj.sha256 {
-                return Err(PackError::ObjectDigestMismatch {
-                    expected: obj.sha256,
-                    actual,
-                });
-            }
-            return Ok(bytes);
-        }
-
-        // Prefetch any borrowed external objects referenced by `chunk/1`
-        let mut needed_ext = Vec::new();
-        for sl in &obj.slice_chunks {
-            for cr in sl {
-                if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr {
-                    needed_ext.push(ext_obj_idx as usize);
-                }
-            }
-        }
-        if !needed_ext.is_empty() {
-            self.prefetch_externals(&needed_ext, source)?;
-        }
-
-        // Reconstruct each slice
-        let mut slices: Vec<Vec<u8>> = Vec::with_capacity(obj.slice_chunks.len());
-        for sl in &obj.slice_chunks {
-            let mut buf = Vec::new();
-            for cr in sl {
-                match *cr {
-                    ChunkRef::Local(cid) => {
-                        let dec = self.get_decoded_chunk(cid)?;
-                        buf.extend_from_slice(dec);
-                    }
-                    ChunkRef::BorrowedExternal {
-                        ext_obj_idx,
-                        offset,
-                        len,
-                    } => {
-                        let gblob = self
-                            .ext_cache
-                            .get(&(ext_obj_idx as usize))
-                            .ok_or(PackError::OutOfRangeOrdinal("borrowed external cache"))?;
-                        let s = offset as usize;
-                        let e = s
-                            .checked_add(len as usize)
-                            .ok_or(PackError::OutOfRangeOrdinal("borrowed slice overflow"))?;
-                        let part = gblob
-                            .get(s..e)
-                            .ok_or(PackError::OutOfRangeOrdinal("borrowed slice out of bounds"))?;
-                        buf.extend_from_slice(part);
-                    }
-                }
-                if buf.len() > self.limits.max_object_len {
-                    return Err(PackError::AllocationLimitExceeded("reconstructed slice"));
-                }
-            }
-            slices.push(buf);
-        }
-
-        let restored = if let Some(ref tree) = obj.unwrap_tree {
-            let mut budget = self.limits.max_unwrap_expanded.saturating_mul(2);
-            tree.reconstruct(&slices, &self.limits, 0, &mut budget)?
-        } else {
-            slices.into_iter().next().unwrap_or_default()
-        };
-
-        // Always verify SHA-256 of restored bytes!
-        let actual = sha256_bytes(&restored);
-        if actual != obj.sha256 {
-            return Err(PackError::ObjectDigestMismatch {
-                expected: obj.sha256,
-                actual,
-            });
-        }
-        Ok(restored)
+        let lim = self.limits;
+        self.reconstruct_object_bounded(idx, source, &lim)
     }
 }
 
