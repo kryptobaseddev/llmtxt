@@ -86,6 +86,15 @@
       "import": "./dist/lmd/web.js"
     },
     "./lmd/web.wasm": "./wasm-web/llmtxt_core_bg.wasm",
+    "./pack": {
+      "types": "./dist/pack/index.d.ts",
+      "import": "./dist/pack/index.js"
+    },
+    "./pack/web": {
+      "types": "./dist/pack/web.d.ts",
+      "import": "./dist/pack/web.js"
+    },
+    "./pack/web.wasm": "./wasm-web/llmtxt_core_bg.wasm",
     "./fixtures/*": "./fixtures/*"
   },
   "files": [
