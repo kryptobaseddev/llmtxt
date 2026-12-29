@@ -107,6 +107,100 @@ fn fragment_fixture(text: &str) -> (IndexWeb, PackReader) {
 }
 
 #[test]
+fn t903_documented_heading_escapes_preserve_structural_addresses() {
+    let text = "# Top\n## First\nA\n## c0\nB\n## s1\nC\n## b0\nD\n";
+    let (web, mut reader) = fragment_fixture(text);
+    let mut read = |fragment: &str| {
+        let addr = format!("T875/alpha#{fragment}");
+        let res = read_address(
+            &web,
+            &mut reader,
+            &addr,
+            4096,
+            None,
+            None,
+            &Limits::default(),
+        );
+        assert_eq!(res.stop_reason, StopReason::Complete, "{addr}");
+        res.bytes
+    };
+    for (id, structural, heading) in [
+        ("c0", text, "## c0\nB\n"),
+        ("s1", "## First\nA\n", "## s1\nC\n"),
+        ("b0", "# Top\n", "## b0\nD\n"),
+    ] {
+        assert_eq!(read(id), structural.as_bytes());
+        assert_eq!(read(&format!("h-{id}")), heading.as_bytes());
+        assert!(
+            include_str!("INDEX_SCHEMA.md")
+                .lines()
+                .any(|line| line.contains(&format!("`#{id}`"))
+                    && line.contains(&format!("`#h-{id}`"))),
+            "missing documented escape for #{id}"
+        );
+    }
+}
+
+#[test]
+fn t903_heading_escape_skips_section_ids_and_reports_missing_headings() {
+    let read = |text: &str, fragment: &str| {
+        let (web, mut reader) = fragment_fixture(text);
+        let addr = format!("T875/alpha#{fragment}");
+        let limits = Limits::default();
+        let res = read_address(&web, &mut reader, &addr, 4096, None, None, &limits);
+        (res.stop_reason, String::from_utf8(res.bytes).unwrap())
+    };
+    let found = |text: &str| (StopReason::Complete, text.to_string());
+
+    for heading in ["# s0\nB\n", "### s0\nB\n"] {
+        let text = format!("Intro\n{heading}## Next\nC\n");
+        let end = if heading.starts_with("# ") {
+            "## Next\nC\n"
+        } else {
+            ""
+        };
+        assert_eq!(read(&text, "h-s0"), found(&format!("{heading}{end}")));
+        assert_eq!(read(&text, "s0"), found(&format!("Intro\n{heading}")));
+    }
+    let text = "Intro\n## a\nA\n# h-a\nB\n";
+    assert_eq!(read(text, "h-h-a"), found("# h-a\nB\n"));
+
+    // No such heading: never the opening text instead.
+    assert_eq!(read("Intro\n## Next\nC\n", "h-s0").0, StopReason::NotFound);
+    // Without an opening text or a ninth section, the plain form reaches the heading.
+    assert_eq!(read("## s0\nA\n", "s0"), found("## s0\nA\n"));
+    assert_eq!(read("## s9\nA\n", "s9"), found("## s9\nA\n"));
+    // A chunk address never falls back to a heading.
+    assert_eq!(read("## c5\nA\n", "c5").0, StopReason::NotFound);
+    assert_eq!(read("## c5\nA\n", "h-c5"), found("## c5\nA\n"));
+}
+
+#[test]
+fn t903_maps_reject_another_pack_before_listing_documents() {
+    let (web, _) = fragment_fixture("Private contents.");
+    let (_, reader) = fragment_fixture("Same id in another pack.");
+    assert_ne!(web.pack_digest, reader.pack_digest());
+    let map = corpus_map(&web, &reader, 4096, true, None);
+    let ent = entry(&web, &reader, 4096, true, None);
+    let page = list(&web, &reader, &ListFilter::default(), None, 4096, None);
+    assert_eq!(
+        [map.stop_reason, ent.stop_reason, page.stop_reason],
+        [StopReason::Error; 3]
+    );
+    for error in [map.error, ent.error, page.error] {
+        assert!(error.unwrap().contains("pack_digest mismatch"));
+    }
+    assert!(map.documents.is_empty() && map.kind_counts.is_empty());
+    assert!(ent.entry_points.is_empty() && ent.recent.is_empty() && ent.kind_counts.is_empty());
+    assert!(page.items.is_empty() && page.next_cursor.is_none());
+    assert_eq!(
+        (map.total_documents, ent.total_versions, page.total_matching),
+        (0, 0, 0)
+    );
+    assert_eq!(reader.blocks_decoded(), 0);
+}
+
+#[test]
 fn t902_c_titles_are_not_chunk_numbers() {
     let expected = "## cache policy\nBody.\n";
     let (web, mut reader) = fragment_fixture(&format!("Intro.\n{expected}## c9999\nTail.\n"));
@@ -259,21 +353,22 @@ fn atlas_calls_cold_superseded_budget_cursors_and_no_none_on_budget_stop() {
     assert!(lk_tiny.truncated);
 
     // 2. entry(budget) excludes cold by default, includes cold when asked, reports BudgetLimit on tiny budget
-    let ent_default = entry(&web, 4096, false, None);
+    let ent_default = entry(&web, &reader, 4096, false, None);
     assert_eq!(ent_default.stop_reason, StopReason::Complete);
     assert_eq!(ent_default.total_documents, 3); // alpha, beta, private (cold excluded!)
-    let ent_cold = entry(&web, 4096, true, None);
+    let ent_cold = entry(&web, &reader, 4096, true, None);
     assert_eq!(ent_cold.total_documents, 4);
-    let ent_tiny = entry(&web, 1, false, None);
+    let ent_tiny = entry(&web, &reader, 1, false, None);
     assert_eq!(ent_tiny.stop_reason, StopReason::BudgetLimit);
 
     // 3. list() marks superseded, excludes cold unless asked, paginates with cursor under budget
-    let ls_in_force = list(&web, &ListFilter::default(), None, 4096, None);
+    let ls_in_force = list(&web, &reader, &ListFilter::default(), None, 4096, None);
     assert_eq!(ls_in_force.stop_reason, StopReason::Complete);
     assert!(ls_in_force.items.iter().all(|i| !i.superseded && !i.cold));
 
     let ls_all = list(
         &web,
+        &reader,
         &ListFilter {
             kind_or_area: Some("T875".to_string()),
             include_cold: true,
@@ -301,7 +396,14 @@ fn atlas_calls_cold_superseded_budget_cursors_and_no_none_on_budget_stop() {
     let mut cur: Option<String> = None;
     let mut saw_budget_limit = false;
     loop {
-        let page = list(&web, &ListFilter::default(), cur.as_deref(), 20, None);
+        let page = list(
+            &web,
+            &reader,
+            &ListFilter::default(),
+            cur.as_deref(),
+            20,
+            None,
+        );
         if page.stop_reason == StopReason::BudgetLimit {
             saw_budget_limit = true;
         }
@@ -446,7 +548,7 @@ fn atlas_strict_allowed_ids_isolation() {
     );
 
     // entry counts MUST exclude SECRET/private AND its application/json kind AND its links to alpha!
-    let ent = entry(&web, 4096, true, Some(&allowed));
+    let ent = entry(&web, &reader, 4096, true, Some(&allowed));
     assert_eq!(ent.total_documents, 2);
     assert!(ent.kind_counts.iter().all(|k| k.kind != "application/json"));
     let alpha_ep = ent
@@ -466,6 +568,7 @@ fn atlas_strict_allowed_ids_isolation() {
     // list total_matching and items exclude unauthorized id
     let ls = list(
         &web,
+        &reader,
         &ListFilter {
             kind_or_area: None,
             include_cold: true,
@@ -758,12 +861,12 @@ fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
     assert_eq!(web.skipped.len(), 1);
     assert_eq!(web.skipped[0].object_sha256, ext_sha);
 
-    // Every Atlas result surfaces index_complete == false!
-    let ent = entry(&web, 4096, false, None);
-    assert!(!ent.index_complete);
-    let ls = list(&web, &ListFilter::default(), None, 4096, None);
-    assert!(!ls.index_complete);
     let mut reader = PackReader::from_tables(tables.clone()).unwrap();
+    // Every Atlas result surfaces index_complete == false!
+    let ent = entry(&web, &reader, 4096, false, None);
+    assert!(!ent.index_complete);
+    let ls = list(&web, &reader, &ListFilter::default(), None, 4096, None);
+    assert!(!ls.index_complete);
     let out = outline(&web, &reader, "T875/local-doc", None, None, 4096, None);
     assert!(!out.index_complete);
 
@@ -1114,12 +1217,12 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
 
     // 3. Answer every Atlas query from the decoded in-pack IndexWeb and assert exact equality!
     assert_eq!(
-        entry(&decoded, 4096, false, None),
-        entry(&web, 4096, false, None)
+        entry(&decoded, &reader, 4096, false, None),
+        entry(&web, &reader, 4096, false, None)
     );
     assert_eq!(
-        list(&decoded, &ListFilter::default(), None, 4096, None),
-        list(&web, &ListFilter::default(), None, 4096, None)
+        list(&decoded, &reader, &ListFilter::default(), None, 4096, None),
+        list(&web, &reader, &ListFilter::default(), None, 4096, None)
     );
     assert_eq!(
         outline(
@@ -1142,8 +1245,8 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
         links(&web, &reader, "T875/beta", None, None, 4096, None)
     );
     assert_eq!(
-        corpus_map(&decoded, 4096, false, None),
-        corpus_map(&web, 4096, false, None)
+        corpus_map(&decoded, &reader, 4096, false, None),
+        corpus_map(&web, &reader, 4096, false, None)
     );
 
     let mut reader_ref = PackReader::from_tables(tables).unwrap();
@@ -1213,11 +1316,12 @@ fn index_web_compact_in_pack_roundtrip_full_columns_and_answers_all_queries() {
 /// `Sections` -> `Documents` -> `Summary`, honoring `include_cold` and `allowed_ids`.
 #[test]
 fn atlas_corpus_map_fits_budget_and_degrades_by_level() {
-    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let (tables, flat, host_refs, _, _) = build_atlas_fixture();
+    let reader = PackReader::from_flat(&flat).unwrap();
     let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
 
     // 1. Generous budget -> Sections level (all visible docs + all chunk sections)
-    let m_sec = corpus_map(&web, 4096, false, None);
+    let m_sec = corpus_map(&web, &reader, 4096, false, None);
     assert_eq!(m_sec.level, MapLevel::Sections);
     assert!(!m_sec.degraded);
     assert_eq!(m_sec.stop_reason, StopReason::Complete);
@@ -1227,7 +1331,7 @@ fn atlas_corpus_map_fits_budget_and_degrades_by_level() {
 
     // 2. Budget strictly between docs-only cost and sections cost -> degrades to Documents level
     let docs_budget = m_sec.tokens_used - 1;
-    let m_doc = corpus_map(&web, docs_budget, false, None);
+    let m_doc = corpus_map(&web, &reader, docs_budget, false, None);
     assert_eq!(m_doc.level, MapLevel::Documents);
     assert!(m_doc.degraded);
     assert_eq!(m_doc.stop_reason, StopReason::Complete);
@@ -1237,13 +1341,13 @@ fn atlas_corpus_map_fits_budget_and_degrades_by_level() {
 
     // 3. Tight budget strictly below docs-only cost -> degrades to Summary level inside budget
     let summary_budget = m_doc.tokens_used.saturating_sub(1).max(16);
-    let m_sum = corpus_map(&web, summary_budget, false, None);
+    let m_sum = corpus_map(&web, &reader, summary_budget, false, None);
     assert_eq!(m_sum.level, MapLevel::Summary);
     assert!(m_sum.degraded);
     assert!(m_sum.tokens_used <= summary_budget);
 
     // 4. Cold inclusion increases document count from 3 to 4
-    let m_cold = corpus_map(&web, 4096, true, None);
+    let m_cold = corpus_map(&web, &reader, 4096, true, None);
     assert_eq!(m_cold.total_documents, 4);
 }
 

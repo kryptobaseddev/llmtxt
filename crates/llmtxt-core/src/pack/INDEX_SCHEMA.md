@@ -245,3 +245,16 @@ WHERE p.pack_digest = :pack_digest
   )
 ORDER BY c_new.chunk_seq;
 ```
+
+## 3. Agent map fragment precedence
+
+A valid structural address always wins over a matching heading title. To read the heading, use `#h-<slug>`. For example, if the second section is titled `s1`, `#s1` still reads the first section and `#h-s1` reads the one titled `s1`.
+
+| Structural address | What it reads | Address for the literal heading |
+| --- | --- | --- |
+| `#c0` | First chunk | `#h-c0` |
+| `#s1` | First section starting with `## ` | `#h-s1` |
+| `#b0` | First top-level block | `#h-b0` |
+| `#s0` | Text before the first `## ` | `#h-s0` |
+
+Chunk and block numbers start at zero. Section numbers start at one, and `#s0` is the text before the first `## `, if there is any. `#h-<slug>` finds a heading of any level. If a document has no such section or block, `#s<n>` and `#b<n>` fall back to a heading with that slug. `#c<n>` never does: every `c` followed by digits is a chunk address. Duplicate section slugs take suffixes in source order, starting with `~2` (for example, `#h-s1~2`).
