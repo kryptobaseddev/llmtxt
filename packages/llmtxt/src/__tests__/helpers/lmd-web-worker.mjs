@@ -35,6 +35,8 @@ if (input === undefined) {
   await import(entry);
   parentPort.postMessage({ imported });
 } else {
+  // Node loads its own fetch classes on first use, and they need Buffer.
+  await new Response(new Uint8Array(1)).arrayBuffer();
   delete globalThis.process;
   delete globalThis.Buffer;
   const activity = [];
