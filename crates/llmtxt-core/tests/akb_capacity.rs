@@ -55,7 +55,7 @@ impl Resolver for Recorder<'_> {
     }
 }
 
-fn measure(target: &str, route: &str, link: &str, sibling_first: bool) {
+fn measure(tag: &str, target: &str, route: &str, link: &str, sibling_first: bool) {
     let order = if sibling_first {
         "sibling-first"
     } else {
@@ -98,24 +98,28 @@ fn measure(target: &str, route: &str, link: &str, sibling_first: bool) {
             _ => json!(reader_map(&docs, usize::MAX, &host)),
         };
 
-        // Every authored address is unique. The first repeat starts delivery.
+        // Nested addresses can repeat during loading. The first root recurs at delivery.
         let calls = host.calls.take();
-        let mut seen = HashSet::new();
+        assert!(calls.len() <= 1024, "{row} {output}");
         let split = calls
             .iter()
-            .position(|a| !seen.insert(a.as_str()))
-            .expect("no final authorization calls");
+            .skip(1)
+            .position(|a| a == requests[0])
+            .expect("no final authorization calls")
+            + 1;
         let (load, delivery) = calls.split_at(split);
         assert_eq!(load, &requests[..split], "{row} {output}");
         assert_eq!(delivery, load, "missing final check: {row} {output}");
+        let seen: HashSet<_> = load.iter().map(String::as_str).collect();
         // The blocked load never reaches the resolver. Call split + 1 is a recheck.
         let first = requests.get(split).map(|address| {
+            assert_eq!(calls.len(), 1024, "{row} {output}");
             json!({
                 "after_call": split, "load_ordinal": split + 1, "address": address
             })
         });
         let sibling_ok = seen.contains("beacon");
-        let pin_ok = requests.iter().all(|&a| a == "beacon" || seen.contains(a));
+        let pin_ok = requests[split..].iter().all(|&a| a == "beacon");
         let projected = pair(
             if pin_ok { link } else { LIMIT },
             if sibling_ok { SIBLING } else { LIMIT },
@@ -165,26 +169,32 @@ fn measure(target: &str, route: &str, link: &str, sibling_first: bool) {
         });
     }
     // CI runs plain cargo test, so keep the evidence visible with capture enabled too.
-    writeln!(std::io::stdout().lock(), "CAPACITY-EVIDENCE {row}").unwrap();
+    writeln!(std::io::stdout().lock(), "{tag} {row}").unwrap();
 }
 
 #[test]
 fn pin_capacity_evidence() {
     for count in [511, 512, 513, 600] {
-        let target = (1..=count)
+        let unique = (1..=count)
             .map(|n| format!("[[shoal-{n}]]\n"))
             .collect::<String>();
-        assert_eq!(scan(&target).references.len(), count);
-        for (route, link) in [
-            ("ordinary", "[[atlas@7]]".to_owned()),
-            (
-                "passage",
-                cite("atlas@7", &target, 0..target.len()).unwrap(),
-            ),
-            ("digest", format!("[[ref:atlas@{}]]", hash_content(&target))),
+        let repeated = vec!["[[shoal-1]]"; count].join(" ");
+        for (tag, target) in [
+            ("CAPACITY-EVIDENCE", unique),
+            ("CAPACITY-EVIDENCE-REPEATED", repeated),
         ] {
-            for sibling_first in [true, false] {
-                measure(&target, route, &link, sibling_first);
+            assert_eq!(scan(&target).references.len(), count);
+            for (route, link) in [
+                ("ordinary", "[[atlas@7]]".to_owned()),
+                (
+                    "passage",
+                    cite("atlas@7", &target, 0..target.len()).unwrap(),
+                ),
+                ("digest", format!("[[ref:atlas@{}]]", hash_content(&target))),
+            ] {
+                for sibling_first in [true, false] {
+                    measure(tag, &target, route, &link, sibling_first);
+                }
             }
         }
     }
