@@ -12,6 +12,9 @@ if (mode === 'time') {
   await import(name);
   console.log(performance.now() - start);
 } else if (mode === 'graph') {
+  // The first descriptor walk itself materializes Node's lazy Web APIs and
+  // Undici dispatcher. Do it before installing hooks and taking the baseline.
+  Object.getOwnPropertyDescriptors(globalThis);
   const urls = new Set();
   registerHooks({
     load(url, context, next) {

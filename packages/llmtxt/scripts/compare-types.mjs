@@ -17,7 +17,18 @@ host.readFile = file => {
   const text = read(file);
   if (!text || !file.endsWith('.d.ts') || !roots.some(dir => file.startsWith(dir + '/'))) return text;
   // A private member makes two independent builds of the same class nominally incompatible.
-  return text.replace(/^ +(?:private (?!constructor\b)|#private;).*$/gm, '');
+  let source = text.replace(/^ +(?:private (?!constructor\b)|#private;).*$/gm, '');
+  // Bind type parameters in signatures so the checker can relate the two
+  // builds' independent T symbols, even when there is no default argument.
+  const fileNode = ts.createSourceFile(file, source, options.target);
+  for (const node of fileNode.statements) {
+    if (!node.typeParameters || !node.name || ts.isFunctionDeclaration(node)) continue;
+    const params = node.typeParameters.map(p => p.getText(fileNode)).join(',');
+    const args = node.typeParameters.map(p => p.name.text).join(',');
+    const type = node.name.text + '<' + args + '>';
+    source += '\nexport declare function stableCompare_' + node.name.text + '<' + params + '>(x:' + type + '):' + type + ';';
+  }
+  return source;
 };
 const program = ts.createProgram(roots.flatMap(dir => entries.map(entry => resolve(dir, entry))), options, host);
 const checker = program.getTypeChecker();
@@ -33,6 +44,12 @@ function equivalent(a, b) {
     && checker.isTypeAssignableTo(a, b) && checker.isTypeAssignableTo(b, a);
 }
 
+function declared(symbol) {
+  const file = symbol.declarations[0].getSourceFile();
+  const generic = file.symbol?.exports?.get('stableCompare_' + symbol.name);
+  return generic ? checker.getTypeOfSymbol(generic) : checker.getDeclaredTypeOfSymbol(symbol);
+}
+
 for (const entry of entries) {
   const before = surface(roots[0], entry);
   const after = surface(roots[1], entry);
@@ -42,7 +59,7 @@ for (const entry of entries) {
       && (!(a.flags & ts.SymbolFlags.Value) || (b.flags & ts.SymbolFlags.Value)
         && equivalent(checker.getTypeOfSymbol(a), checker.getTypeOfSymbol(b)))
       && (!(a.flags & ts.SymbolFlags.Type) || (b.flags & ts.SymbolFlags.Type)
-        && equivalent(checker.getDeclaredTypeOfSymbol(a), checker.getDeclaredTypeOfSymbol(b)));
+        && equivalent(declared(a), declared(b)));
     if (!same) {
       console.error('Changed resolved export', entry, name);
       process.exitCode = 1;
