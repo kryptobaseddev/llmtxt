@@ -676,6 +676,8 @@ pub struct LinkItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinksResult {
     pub index_complete: bool,
+    pub error: Option<String>,
+    pub ambiguous_candidates: Vec<String>,
     pub items: Vec<LinkItem>,
     pub total_matching: usize,
     pub tokens_used: usize,
@@ -693,26 +695,60 @@ fn query_links_dir(
     budget_tokens: usize,
     allowed_ids: Option<&HashSet<String>>,
 ) -> LinksResult {
-    if !is_id_allowed(allowed_ids, address) {
-        return LinksResult {
-            index_complete: web.complete,
-            items: Vec::new(),
-            total_matching: 0,
-            tokens_used: 0,
-            budget_tokens,
-            stop_reason: StopReason::Complete,
-            next_cursor: None,
+    let resolved_id: Result<&str, (StopReason, Option<String>, Vec<String>)> =
+        if let Some((doc_part, vuid)) = address.split_once('@') {
+            match resolve_version_by_doc_and_ver(web, doc_part, vuid, allowed_ids) {
+                TargetMatch::Unique(v) => Ok(v.doc_id.as_str()),
+                TargetMatch::NotFound => Err((StopReason::NotFound, None, Vec::new())),
+                TargetMatch::Ambiguous(cands) => Err((
+                    StopReason::Ambiguous,
+                    Some(format!(
+                        "ambiguous document identifier '{address}': matches {}",
+                        cands.join(", ")
+                    )),
+                    cands,
+                )),
+            }
+        } else {
+            match resolve_document(web, address, allowed_ids) {
+                TargetMatch::Unique(d) => Ok(d.doc_id.as_str()),
+                TargetMatch::NotFound => Err((StopReason::NotFound, None, Vec::new())),
+                TargetMatch::Ambiguous(cands) => Err((
+                    StopReason::Ambiguous,
+                    Some(format!(
+                        "ambiguous document identifier '{address}': matches {}",
+                        cands.join(", ")
+                    )),
+                    cands,
+                )),
+            }
         };
-    }
+
+    let canonical_id = match resolved_id {
+        Ok(id) => id,
+        Err((stop_reason, error, ambiguous_candidates)) => {
+            return LinksResult {
+                index_complete: web.complete,
+                error,
+                ambiguous_candidates,
+                items: Vec::new(),
+                total_matching: 0,
+                tokens_used: 0,
+                budget_tokens,
+                stop_reason,
+                next_cursor: None,
+            };
+        }
+    };
 
     let matching: Vec<LinkItem> = web
         .refs
         .iter()
         .filter(|r| {
             let dir_ok = if outgoing {
-                r.from_id == address
+                r.from_id == canonical_id || r.from_id == address
             } else {
-                r.to_id == address
+                r.to_id == canonical_id || r.to_id == address
             };
             dir_ok
                 && kind.is_none_or(|k| r.kind == k)
@@ -752,6 +788,8 @@ fn query_links_dir(
 
     LinksResult {
         index_complete: web.complete,
+        error: None,
+        ambiguous_candidates: Vec::new(),
         items,
         total_matching,
         tokens_used,
