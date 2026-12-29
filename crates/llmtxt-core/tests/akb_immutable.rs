@@ -232,7 +232,7 @@ fn distinct_ranges_load_separately_and_cached_bytes_still_spend_budget() {
 }
 
 #[test]
-fn repeated_nested_checks_fill_the_budget_even_when_the_bytes_are_shared() {
+fn repeated_nested_checks_fill_their_share_even_when_the_bytes_are_shared() {
     struct Atlas<'a> {
         body: &'a str,
         child: Host,
@@ -264,7 +264,7 @@ fn repeated_nested_checks_fill_the_budget_even_when_the_bytes_are_shared() {
         }
     }
 
-    let body = "[[chart]] ".repeat(510);
+    let body = "[[chart]] ".repeat(255);
     let source = format!("[[ref:atlas@{}]] ![[beacon]]", hash_content(&body));
     let atlas = |split, deny| Atlas {
         body: &body,
@@ -278,7 +278,7 @@ fn repeated_nested_checks_fill_the_budget_even_when_the_bytes_are_shared() {
         let missing = render(output, &source, &atlas(false, Some(0)));
         let granted = render(output, &source, &atlas(false, None));
         assert_ne!(granted, missing);
-        for (deny, checks) in [(None, 1020), (Some(2), 1019), (Some(512), 1020)] {
+        for (deny, checks) in [(None, 510), (Some(2), 509), (Some(257), 510)] {
             for split in [false, true] {
                 let host = atlas(split, deny);
                 let actual = render(output, &source, &host);

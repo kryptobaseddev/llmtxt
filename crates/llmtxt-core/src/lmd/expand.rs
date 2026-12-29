@@ -177,19 +177,28 @@ pub(super) struct Lookup {
     body: Arc<String>,
 }
 
+// Assign remainders in source order, independent of the resolver's answers.
+fn share(total: usize, count: usize, index: usize) -> usize {
+    total / count + usize::from(index < total % count)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bytes {
+    projected: usize,
+    views: usize,
+    metadata: usize,
+    passages: usize,
+    targets: usize,
+    pins: usize,
+}
+
 pub(super) struct Expansion<'a> {
     resolver: &'a dyn Resolver,
     options: ExpandOptions,
-    projected: usize,
-    remaining: usize,
-    metadata_remaining: usize,
-    attempts: usize,
-    embed_index: usize,
+    bytes: Bytes,
+    embeds_left: usize,
     active: Vec<Arc<str>>,
     calls_left: usize,
-    passage_remaining: usize,
-    target_remaining: usize,
-    pin_remaining: usize,
     cache_remaining: usize,
     cached_bytes: HashMap<Arc<SourceKey>, Arc<String>>,
     // Suppress inconsistent copies only after a fresh delivery lookup.
@@ -288,13 +297,30 @@ impl Plan {
         )
     }
 
-    pub(super) fn truncated(&self) -> bool {
-        self.0.iter().any(|item| match &item.result {
-            Err(code) => code.is_limit(),
-            Ok(inclusion) => {
-                inclusion.pin_checks.truncated()
-                    || inclusion.embed.as_ref().is_some_and(|e| e.plan.truncated())
+    // Keep depth-first HTML IDs, but never number the contents of a withheld embed.
+    fn number_embeds(&mut self, revoked: &HashSet<String>, index: &mut usize) {
+        for item in &mut self.0 {
+            if !item.attempted_embed {
+                continue;
             }
+            *index += 1;
+            if item.visible(revoked).is_ok()
+                && let Ok(inclusion) = &mut item.result
+                && let Some(embed) = &mut inclusion.embed
+            {
+                embed.index = *index;
+                embed.plan.number_embeds(revoked, index);
+            }
+        }
+    }
+
+    pub(super) fn truncated(&self, revoked: &HashSet<String>) -> bool {
+        self.0.iter().any(|item| match item.visible(revoked) {
+            Err(code) => code.is_limit(),
+            Ok(inclusion) => inclusion
+                .embed
+                .as_ref()
+                .is_some_and(|e| e.plan.truncated(revoked)),
         })
     }
 
@@ -506,16 +532,16 @@ impl<'a> Expansion<'a> {
         Self {
             resolver,
             options,
-            projected,
-            remaining: options.max_bytes,
-            metadata_remaining: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
-            attempts: 0,
-            embed_index: 0,
+            bytes: Bytes {
+                projected,
+                targets: options.max_bytes,
+                passages: options.max_bytes,
+                metadata: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
+                ..Bytes::default()
+            },
+            embeds_left: MAX_EMBEDS,
             active: Vec::new(),
             calls_left: MAX_RESOLUTIONS,
-            passage_remaining: options.max_bytes,
-            target_remaining: options.max_bytes,
-            pin_remaining: options.max_bytes,
             cache_remaining: options.max_bytes,
             cached_bytes: HashMap::new(),
             denied_requests: HashSet::new(),
@@ -526,73 +552,105 @@ impl<'a> Expansion<'a> {
     pub(super) fn checked(&mut self, source: &str) -> Plan {
         let mut plan = Plan::pending(&reader(source).references, 0);
         self.check(&mut [(source, &mut plan)]);
+        plan.number_embeds(&self.revoked, &mut 0);
         plan
     }
 
-    // One budget spans the whole corpus. Finish each root pass before any
-    // child can spend calls or bytes needed by a later independent sibling.
+    // Only authored occurrences determine shares. An unused share cannot reveal
+    // how much work a missing or subsequently revoked sibling would have done.
     pub(super) fn check(&mut self, roots: &mut [(&str, &mut Plan)]) {
-        for (source, plan) in roots.iter_mut() {
-            self.admit(source, plan, true);
+        let mut items: Vec<_> = roots
+            .iter_mut()
+            .flat_map(|(source, plan)| plan.0.iter_mut().map(|item| (*source, item)))
+            .take(MAX_RESOLUTIONS / 2)
+            .collect();
+        let count = items.len();
+        let embeds = items
+            .iter()
+            .filter(|(source, item)| source[item.span.clone()].starts_with("![["))
+            .count();
+        let max = self.options.max_bytes;
+        let growth = max.saturating_sub(self.bytes.projected);
+        let mut allocations = HashMap::new();
+        for (i, (source, item)) in items.iter().enumerate() {
+            // Repeated identical tokens keep their cumulative byte budget.
+            let bytes = allocations
+                .entry(&source[item.span.clone()])
+                .or_insert(Bytes {
+                    projected: self.bytes.projected.max(max),
+                    ..Bytes::default()
+                });
+            let size = share(max, count, i);
+            bytes.targets += size;
+            bytes.passages += size;
+            bytes.views += size;
+            bytes.pins += size;
+            bytes.metadata += share(crate::DEFAULT_MAX_CONTENT_BYTES as usize, count, i);
+            bytes.projected -= share(growth, count, i);
         }
-        for (_, plan) in roots.iter_mut() {
-            self.descend(plan, Check::Admission);
-        }
-        self.target_remaining = self.options.max_bytes;
-        self.passage_remaining = self.options.max_bytes;
-        self.metadata_remaining = crate::DEFAULT_MAX_CONTENT_BYTES as usize;
-        for (source, plan) in roots.iter_mut() {
-            self.recheck(source, plan);
-        }
-        for (_, plan) in roots {
-            self.descend(plan, Check::Delivery);
-        }
-    }
 
-    fn admit(&mut self, source: &str, plan: &mut Plan, allow_embeds: bool) {
-        for item in &mut plan.0 {
-            if self.calls_left == 0 {
-                break;
-            }
-            let before = self.attempts;
-            item.result = self
-                .include(&item.reference(source), allow_embeds)
-                .map(Box::new);
-            item.attempted_embed = self.attempts != before;
-        }
-    }
-
-    fn descend(&mut self, plan: &mut Plan, check: Check) {
-        for item in &mut plan.0 {
-            // HTML scopes follow depth-first attempt order, including failed embeds.
-            if check == Check::Admission && item.attempted_embed {
-                self.embed_index += 1;
-                if let Ok(inclusion) = &mut item.result
-                    && let Some(embed) = &mut inclusion.embed
-                {
-                    embed.index = self.embed_index;
+        for check in [Check::Admission, Check::Delivery] {
+            let mut budgets = allocations.clone();
+            // Across the entire corpus, check the roots before their children.
+            for nested in [false, true] {
+                let mut embed = 0;
+                for (i, (source, item)) in items.iter_mut().enumerate() {
+                    let token = &source[item.span.clone()];
+                    let bytes = budgets.get_mut(token).unwrap();
+                    self.bytes = *bytes;
+                    let pairs = share(MAX_RESOLUTIONS / 2, count, i);
+                    self.calls_left = 2 * (pairs - usize::from(nested));
+                    self.embeds_left = if token.starts_with("![[") {
+                        let slots = share(MAX_EMBEDS, embeds, embed);
+                        embed += 1;
+                        slots.saturating_sub(usize::from(nested))
+                    } else {
+                        0
+                    };
+                    match (check, nested) {
+                        (Check::Admission, false) => self.admit(source, item, true),
+                        (Check::Delivery, false) => self.recheck(source, item),
+                        (_, true) => self.descend(item, check),
+                    }
+                    *bytes = self.bytes;
                 }
             }
-            let Ok(inclusion) = &mut item.result else {
-                continue;
-            };
-            let (source, children, allow_embeds) = match &mut inclusion.embed {
-                Some(embed) => (&embed.text, &mut embed.plan, embed.allow_embeds),
-                None => (&inclusion.pin_text, &mut inclusion.pin_checks, false),
-            };
-            if !children.0.is_empty() {
-                self.active.push(inclusion.binding.address.as_str().into());
+        }
+    }
+
+    fn admit(&mut self, source: &str, item: &mut Occurrence, allow_embeds: bool) {
+        let before = self.embeds_left;
+        item.result = self
+            .include(&item.reference(source), allow_embeds)
+            .map(Box::new);
+        item.attempted_embed = self.embeds_left != before;
+    }
+
+    fn descend(&mut self, item: &mut Occurrence, check: Check) {
+        let Ok(inclusion) = &mut item.result else {
+            return;
+        };
+        let (source, children, allow_embeds) = match &mut inclusion.embed {
+            Some(embed) => (&embed.text, &mut embed.plan, embed.allow_embeds),
+            None => (&inclusion.pin_text, &mut inclusion.pin_checks, false),
+        };
+        if !children.0.is_empty() {
+            self.active.push(inclusion.binding.address.as_str().into());
+            for child in &mut children.0 {
                 match check {
-                    Check::Admission => self.admit(source, children, allow_embeds),
-                    Check::Delivery => self.recheck(source, children),
+                    Check::Admission if self.calls_left == 0 => break,
+                    Check::Admission => self.admit(source, child, allow_embeds),
+                    Check::Delivery => self.recheck(source, child),
                 }
-                self.descend(children, check);
-                self.active.pop();
             }
-            // A revoked parent cannot cancel reserved checks on other copies.
-            if let Some(code) = inclusion.delivery_error {
-                item.result = Err(code);
+            for child in &mut children.0 {
+                self.descend(child, check);
             }
+            self.active.pop();
+        }
+        // A revoked parent cannot cancel reserved checks on other copies.
+        if let Some(code) = inclusion.delivery_error {
+            item.result = Err(code);
         }
     }
 
@@ -633,8 +691,9 @@ impl<'a> Expansion<'a> {
                     refs.truncate(self.calls_left + 1);
                     for nested in &refs {
                         let token = &found.body[nested.span.clone()];
-                        self.pin_remaining = self
-                            .pin_remaining
+                        self.bytes.pins = self
+                            .bytes
+                            .pins
                             .checked_sub(token.len())
                             .ok_or(DiagnosticCode::ByteLimit)?;
                         let start = pin_text.len();
@@ -654,26 +713,24 @@ impl<'a> Expansion<'a> {
         })
     }
 
-    fn recheck(&mut self, source: &str, plan: &mut Plan) {
-        for item in &mut plan.0 {
-            let Ok(inclusion) = &item.result else {
-                continue;
-            };
-            let r = item.reference(source);
-            let code = match self.resolve_target(&r, Some(&inclusion.binding)) {
-                Ok(fresh)
-                    if !self.denied_requests.contains(r.address)
-                        && fresh.binding == inclusion.binding =>
-                {
-                    continue;
-                }
-                Ok(_) => DiagnosticCode::Missing,
-                Err(code) => code,
-            };
-            self.revoked.insert(inclusion.binding.address.clone());
-            if let Ok(inclusion) = &mut item.result {
-                inclusion.delivery_error = Some(code);
+    fn recheck(&mut self, source: &str, item: &mut Occurrence) {
+        let Ok(inclusion) = &item.result else {
+            return;
+        };
+        let r = item.reference(source);
+        let code = match self.resolve_target(&r, Some(&inclusion.binding)) {
+            Ok(fresh)
+                if !self.denied_requests.contains(r.address)
+                    && fresh.binding == inclusion.binding =>
+            {
+                return;
             }
+            Ok(_) => DiagnosticCode::Missing,
+            Err(code) => code,
+        };
+        self.revoked.insert(inclusion.binding.address.clone());
+        if let Ok(inclusion) = &mut item.result {
+            inclusion.delivery_error = Some(code);
         }
     }
 
@@ -707,8 +764,9 @@ impl<'a> Expansion<'a> {
         {
             return Err(DiagnosticCode::Missing);
         }
-        self.metadata_remaining = self
-            .metadata_remaining
+        self.bytes.metadata = self
+            .bytes
+            .metadata
             .checked_sub(identity.revision.as_ref().map_or(0, String::len))
             .ok_or(DiagnosticCode::ByteLimit)?;
         for field in [
@@ -723,8 +781,9 @@ impl<'a> Expansion<'a> {
             if field.is_empty() {
                 return Err(DiagnosticCode::Missing);
             }
-            self.metadata_remaining = self
-                .metadata_remaining
+            self.bytes.metadata = self
+                .bytes
+                .metadata
                 .checked_sub(field.len())
                 .ok_or(DiagnosticCode::ByteLimit)?;
         }
@@ -736,7 +795,7 @@ impl<'a> Expansion<'a> {
         r: &Reference<'_>,
         admitted: Option<&Binding>,
     ) -> Result<Lookup, DiagnosticCode> {
-        if admitted.is_none() && self.target_remaining == 0 && r.passage.is_none() {
+        if admitted.is_none() && self.bytes.targets == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
         let mut key = None;
@@ -791,8 +850,9 @@ impl<'a> Expansion<'a> {
             CitationStatus::Replaced { successor } => successor.len(),
             _ => 0,
         };
-        self.metadata_remaining = self
-            .metadata_remaining
+        self.bytes.metadata = self
+            .bytes
+            .metadata
             .checked_sub(
                 address
                     .len()
@@ -804,8 +864,9 @@ impl<'a> Expansion<'a> {
             let bytes = body
                 .get(passage.bytes.clone())
                 .ok_or(DiagnosticCode::PassageNotFound)?;
-            self.passage_remaining = self
-                .passage_remaining
+            self.bytes.passages = self
+                .bytes
+                .passages
                 .checked_sub(bytes.len())
                 .ok_or(DiagnosticCode::ByteLimit)?;
             if crate::hash_content(bytes) != passage.sha256 {
@@ -813,11 +874,11 @@ impl<'a> Expansion<'a> {
             }
             Some(Arc::from(bytes))
         } else {
-            if body.len() > self.target_remaining {
-                self.target_remaining = 0;
+            if body.len() > self.bytes.targets {
+                self.bytes.targets = 0;
                 return Err(DiagnosticCode::ByteLimit);
             }
-            self.target_remaining -= body.len();
+            self.bytes.targets -= body.len();
             None
         };
         // A host-provided provenance hash alone cannot prove the body stayed put.
@@ -854,10 +915,10 @@ impl<'a> Expansion<'a> {
         if self.active.len() >= usize::from(self.options.max_depth) {
             return Err(DiagnosticCode::DepthLimit);
         }
-        if self.attempts >= MAX_EMBEDS {
+        if self.embeds_left == 0 {
             return Err(DiagnosticCode::EmbedLimit);
         }
-        self.attempts += 1;
+        self.embeds_left -= 1;
         let view = match r.view {
             None | Some("" | "full") if r.passage.is_some() => View::Full,
             _ if r.passage.is_some() => return Err(DiagnosticCode::UnknownView),
@@ -901,12 +962,13 @@ impl<'a> Expansion<'a> {
         } else {
             select(text, r.fragment, view, &mut card)?
         };
-        let base = self.projected.saturating_sub(r.span.len());
-        if replacement.len() > self.remaining || base > self.options.max_bytes - replacement.len() {
+        let base = self.bytes.projected.saturating_sub(r.span.len());
+        if replacement.len() > self.bytes.views || base > self.options.max_bytes - replacement.len()
+        {
             return Err(DiagnosticCode::ByteLimit);
         }
-        self.projected = base + replacement.len();
-        self.remaining -= replacement.len();
+        self.bytes.projected = base + replacement.len();
+        self.bytes.views -= replacement.len();
         let passage = nested
             .as_ref()
             .zip(r.passage.as_ref())

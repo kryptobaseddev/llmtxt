@@ -77,8 +77,9 @@ fn missing_resolutions_have_a_shared_limit() {
             ..Default::default()
         },
     );
-    assert_eq!(resolver.0.get(), 1024);
-    assert_eq!(result.diagnostics.len(), 1024 + 1);
+    // A missing root cannot donate its delivery slot to a later root.
+    assert_eq!(resolver.0.get(), 512);
+    assert_eq!(result.diagnostics.len(), 512 + 1);
     assert_eq!(
         result
             .diagnostics
@@ -87,8 +88,8 @@ fn missing_resolutions_have_a_shared_limit() {
             .count(),
         1
     );
-    assert_eq!(result.html.matches('…').count(), 1024);
-    assert_eq!(result.html.matches("⟨incomplete⟩").count(), 178);
+    assert_eq!(result.html.matches('…').count(), 512);
+    assert_eq!(result.html.matches("⟨incomplete⟩").count(), 690);
     assert_eq!(result.incomplete, Some(DiagnosticCode::ResolutionLimit));
     assert!(!result.html.contains("data-"));
     assert!(!result.html.contains("cached"));

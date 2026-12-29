@@ -86,7 +86,7 @@ fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>)
         .map(|r| check_corpus(&corpus, r))
         .unwrap_or_default();
     let mut graph = LinkGraph {
-        truncated: plans.values().any(|plan| plan.truncated()),
+        truncated: plans.values().any(|plan| plan.truncated(&revoked)),
         ..Default::default()
     };
     let mut dangling = BTreeSet::new();

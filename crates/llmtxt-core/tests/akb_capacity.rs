@@ -111,12 +111,13 @@ fn measure(tag: &str, target: &str, route: &str, link: &str, sibling_first: bool
             .expect("no final authorization calls")
             + 1;
         let (load, delivery) = calls.split_at(split);
+        assert_eq!(split, requests.len().min(2 + 255), "{row} {output}");
         assert_eq!(load, &requests[..split], "{row} {output}");
         assert_eq!(delivery, load, "missing final check: {row} {output}");
         let seen: HashSet<_> = load.iter().map(String::as_str).collect();
         // The blocked load never reaches the resolver. Call split + 1 is a recheck.
         let first = requests.get(split).map(|address| {
-            assert_eq!(calls.len(), 1024, "{row} {output}");
+            assert_eq!(calls.len(), 514, "{row} {output}");
             json!({
                 "after_call": split, "load_ordinal": split + 1, "address": address
             })
@@ -170,7 +171,7 @@ fn measure(tag: &str, target: &str, route: &str, link: &str, sibling_first: bool
 
 #[test]
 fn pin_capacity_evidence() {
-    for count in [510, 511, 512, 513, 600] {
+    for count in [255, 256, 510, 511, 512, 513, 600] {
         let unique = (1..=count)
             .map(|n| format!("[[shoal-{n}]]\n"))
             .collect::<String>();
@@ -215,9 +216,9 @@ fn corpus_checks_later_roots_before_nested_references() {
     assert_eq!(summary.text, map(&projected, usize::MAX));
     assert_eq!(summary.incomplete, Some(DiagnosticCode::ResolutionLimit));
     assert_eq!(host.calls.take(), graph_calls);
-    assert_eq!(graph_calls.len(), 1024);
+    assert_eq!(graph_calls.len(), 514);
     assert_eq!(graph_calls[1], "beacon");
-    assert_eq!(graph_calls[..512], graph_calls[512..]);
+    assert_eq!(graph_calls[..257], graph_calls[257..]);
 }
 
 #[test]
@@ -230,12 +231,19 @@ fn large_embeds_leave_both_checks_for_siblings() {
     };
     let text = expand("![[atlas]] ![[beacon]]", &host, Default::default());
     let calls = host.calls.take();
-    assert_eq!(calls.len(), 1024);
+    assert_eq!(calls.len(), 514);
     assert_eq!(calls[..2], ["atlas", "beacon"]);
-    assert_eq!(calls[..512], calls[512..]);
+    assert_eq!(calls[..257], calls[257..]);
     assert_eq!(text.incomplete, Some(DiagnosticCode::ResolutionLimit));
     assert!(text.text.ends_with(SIGNAL));
-    assert_eq!(text.text.matches("[[shoal-1]]").count(), 510);
+    assert_eq!(text.text.matches("[[shoal-1]]").count(), 255);
+
+    // Without a sibling the single root still gets the full budget.
+    let alone = expand("![[atlas]]", &host, Default::default());
+    let calls = host.calls.take();
+    assert_eq!(calls.len(), 1024);
+    assert_eq!(calls[..512], calls[512..]);
+    assert_eq!(alone.text.matches("[[shoal-1]]").count(), 511);
 }
 
 #[test]
