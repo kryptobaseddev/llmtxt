@@ -270,6 +270,54 @@ fn bytes6_to_hex12(b: &[u8; 6]) -> String {
     s
 }
 
+/// Build Corpus Map entries in `doc_order` by streaming files from `corpus_dir`
+/// one at a time (constant RAM, safe for 766 MB+ corpora like corpus-v2!).
+pub fn build_corpus_map_entries_streaming(
+    corpus_dir: &std::path::Path,
+    hashes: &[String],
+    kinds: &[DocKind],
+    doc_blocks: &[(u32, u16)],
+    doc_order: &[usize],
+) -> anyhow::Result<Vec<DocMapEntry>> {
+    let hash_set: HashSet<String> = hashes.iter().cloned().collect();
+    let mut in_counts: HashMap<String, u32> = HashMap::new();
+    let mut out_counts = vec![0u32; hashes.len()];
+    let mut titles = vec![String::new(); hashes.len()];
+    let mut sizes = vec![0u32; hashes.len()];
+    let mut all_sections: Vec<Vec<SectionMeta>> = vec![Vec::new(); hashes.len()];
+
+    for i in 0..hashes.len() {
+        let data = std::fs::read(corpus_dir.join(&hashes[i]))?;
+        sizes[i] = data.len() as u32;
+        let (out_l, refs) = scan_links_and_sha_refs(&data, &hash_set, &hashes[i]);
+        out_counts[i] = out_l;
+        for r in refs {
+            *in_counts.entry(r).or_insert(0) += 1;
+        }
+        titles[i] = extract_title(&data, kinds[i]);
+        all_sections[i] = extract_sections(&data, kinds[i]);
+    }
+
+    let mut entries = Vec::with_capacity(hashes.len());
+    for &i in doc_order {
+        let (first_blk, blk_cnt) = doc_blocks[i];
+        let in_l = *in_counts.get(&hashes[i]).unwrap_or(&0);
+        entries.push(DocMapEntry {
+            doc_id: i as u32,
+            sha256_prefix: hex12_to_bytes6(&hashes[i]),
+            kind: kinds[i],
+            raw_size: sizes[i],
+            first_block: first_blk,
+            block_count: blk_cnt,
+            out_links: out_counts[i],
+            in_links: in_l,
+            title: std::mem::take(&mut titles[i]),
+            sections: std::mem::take(&mut all_sections[i]),
+        });
+    }
+    Ok(entries)
+}
+
 /// Build Corpus Map entries in `doc_order` (similarity-chain order!).
 pub fn build_corpus_map_entries(
     hashes: &[String],

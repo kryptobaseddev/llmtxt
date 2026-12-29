@@ -69,3 +69,4 @@ One executable; see the docstring in `harness.py` for `pack`, `unpack`, `getmany
 |---|---|---:|---:|---|---|---|
 | identity | live | 1.0x | 1.0x | 0.8 ms | exact | yes |
 | self-index | live | 19.15x | 19.15x | 1.4 ms | exact | pending |
+| self-index (project-conditional, git ref) | live | 105.44x | 105.44x (+git repo) | 0.8 ms | exact (all 5,111) | pending |

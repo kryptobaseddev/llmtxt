@@ -6,6 +6,7 @@ mod chunk;
 mod corpus_map;
 mod ident_dict;
 mod peel;
+mod project_cond;
 mod search_idx;
 mod store;
 mod wrt;
@@ -33,40 +34,72 @@ fn main() -> Result<()> {
         eprintln!("Usage: self-index <pack|unpack|getmany|get|search|analyze-bwt|bench-indexes|corpus-map|ablation> ...");
         std::process::exit(2);
     }
+    let pc_repo = std::env::var("SELF_INDEX_GIT_REPO").ok().map(PathBuf::from);
+    let pc_map = std::env::var("SELF_INDEX_GIT_MAP").ok().map(PathBuf::from);
+
     match args[1].as_str() {
         "pack" => {
             if args.len() < 4 {
                 bail!("usage: pack <corpus_dir> <store> [--coder zstd|xz6|xz9] [--block-kb N]");
             }
-            let mut cfg = default_tuned_config();
-            parse_pack_flags(&args[4..], &mut cfg)?;
-            let bd = pack_corpus(Path::new(&args[2]), Path::new(&args[3]), &cfg)?;
-            if std::env::var("SELF_INDEX_VERBOSE").is_ok() {
-                print_breakdown(&bd);
+            if let (Some(repo), Some(map_tsv)) = (pc_repo, pc_map) {
+                let cfg = default_pc_config();
+                let bd = project_cond::pack_project_conditional(
+                    Path::new(&args[2]),
+                    Path::new(&args[3]),
+                    &repo,
+                    &map_tsv,
+                    &cfg,
+                )?;
+                if std::env::var("SELF_INDEX_VERBOSE").is_ok() {
+                    print_pc_breakdown(&bd);
+                }
+            } else {
+                let mut cfg = default_tuned_config();
+                parse_pack_flags(&args[4..], &mut cfg)?;
+                let bd = pack_corpus(Path::new(&args[2]), Path::new(&args[3]), &cfg)?;
+                if std::env::var("SELF_INDEX_VERBOSE").is_ok() {
+                    print_breakdown(&bd);
+                }
             }
         }
         "unpack" => {
             if args.len() < 4 {
                 bail!("usage: unpack <store> <out_dir>");
             }
-            let mut reader = StoreReader::open(Path::new(&args[2]))?;
-            reader.unpack_all(Path::new(&args[3]))?;
+            if let Some(repo) = pc_repo {
+                let mut reader = project_cond::PcReader::open(Path::new(&args[2]), &repo)?;
+                reader.unpack_all(Path::new(&args[3]))?;
+            } else {
+                let mut reader = StoreReader::open(Path::new(&args[2]))?;
+                reader.unpack_all(Path::new(&args[3]))?;
+            }
         }
         "getmany" => {
             if args.len() < 5 {
                 bail!("usage: getmany <store> <hashes_file> <out_dir>");
             }
-            let mut reader = StoreReader::open(Path::new(&args[2]))?;
             let list = fs::read_to_string(&args[3])?;
             let hashes: Vec<String> = list.split_whitespace().map(|s| s.to_string()).collect();
-            reader.get_many(&hashes, Path::new(&args[4]))?;
+            if let Some(repo) = pc_repo {
+                let mut reader = project_cond::PcReader::open(Path::new(&args[2]), &repo)?;
+                reader.get_many(&hashes, Path::new(&args[4]))?;
+            } else {
+                let mut reader = StoreReader::open(Path::new(&args[2]))?;
+                reader.get_many(&hashes, Path::new(&args[4]))?;
+            }
         }
         "get" => {
             if args.len() < 4 {
                 bail!("usage: get <store> <sha256>");
             }
-            let mut reader = StoreReader::open(Path::new(&args[2]))?;
-            let data = reader.get_by_sha(&args[3])?;
+            let data = if let Some(repo) = pc_repo {
+                let mut reader = project_cond::PcReader::open(Path::new(&args[2]), &repo)?;
+                reader.get_by_sha(&args[3])?
+            } else {
+                let mut reader = StoreReader::open(Path::new(&args[2]))?;
+                reader.get_by_sha(&args[3])?
+            };
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(&data)?;
         }
@@ -74,12 +107,44 @@ fn main() -> Result<()> {
             if args.len() < 4 {
                 bail!("usage: search <store> <literal>");
             }
-            let mut reader = StoreReader::open(Path::new(&args[2]))?;
-            let (hits, _cands, _dec_bytes) = reader.search_exact(args[3].as_bytes())?;
+            let hits = if let Some(repo) = pc_repo {
+                let mut reader = project_cond::PcReader::open(Path::new(&args[2]), &repo)?;
+                let (h, _cands, _gbytes) = reader.search_exact(args[3].as_bytes())?;
+                h
+            } else {
+                let mut reader = StoreReader::open(Path::new(&args[2]))?;
+                let (h, _cands, _dec_bytes) = reader.search_exact(args[3].as_bytes())?;
+                h
+            };
             let mut stdout = std::io::stdout().lock();
             for h in hits {
                 writeln!(stdout, "{}", h)?;
             }
+        }
+        "pc-bench-indexes" => {
+            if args.len() < 5 {
+                bail!("usage: pc-bench-indexes <corpus_dir> <git_repo> <git_map_tsv> [--queries-file <path>]");
+            }
+            let qfile = args
+                .windows(2)
+                .find(|w| w[0] == "--queries-file")
+                .map(|w| PathBuf::from(&w[1]));
+            project_cond::run_pc_bench_indexes(
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+                qfile.as_deref(),
+            )?;
+        }
+        "pc-ablation" => {
+            if args.len() < 5 {
+                bail!("usage: pc-ablation <corpus_dir> <git_repo> <git_map_tsv>");
+            }
+            project_cond::run_pc_ablation(
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+            )?;
         }
         "corpus-map" => {
             if args.len() < 3 {
@@ -140,6 +205,96 @@ fn main() -> Result<()> {
         other => bail!("unknown subcommand: {}", other),
     }
     Ok(())
+}
+
+fn default_pc_config() -> project_cond::PcConfig {
+    let mut cfg = project_cond::PcConfig::default();
+    if let Ok(c) = std::env::var("SELF_INDEX_CODER") {
+        cfg.coder = match c.as_str() {
+            "zstd" | "zstd19" => BlockCoder::Zstd19,
+            "xz6" => BlockCoder::Xz6,
+            "xz9" => BlockCoder::Xz9,
+            "xz9e" => BlockCoder::Xz9e,
+            _ => cfg.coder,
+        };
+    }
+    if let Ok(m) = std::env::var("SELF_INDEX_PC_GIT_IDX") {
+        match m.as_str() {
+            "none" | "0" => {
+                cfg.git_tok_buckets = 0;
+                cfg.git_bg_buckets = 0;
+                cfg.git_q_buckets = 0;
+            }
+            "small" => {
+                cfg.git_groups = 32;
+                cfg.git_tok_buckets = 16384;
+                cfg.git_bg_buckets = 16384;
+                cfg.git_q_buckets = 16384;
+            }
+            "medium" => {
+                cfg.git_groups = 32;
+                cfg.git_tok_buckets = 32768;
+                cfg.git_bg_buckets = 32768;
+                cfg.git_q_buckets = 16384;
+            }
+            "large" => {
+                cfg.git_groups = 32;
+                cfg.git_tok_buckets = 65536;
+                cfg.git_bg_buckets = 65536;
+                cfg.git_q_buckets = 32768;
+            }
+            _ => {}
+        }
+    }
+    if std::env::var("SELF_INDEX_PC_MAP").is_ok() {
+        cfg.store_corpus_map = true;
+    }
+    cfg
+}
+
+fn print_pc_breakdown(bd: &project_cond::PcBreakdown) {
+    let ratio = bd.raw_bytes as f64 / bd.sqlite_file_bytes as f64;
+    let accounted = bd.text_blocks_bytes
+        + bd.git_refs_bytes
+        + bd.packed_catalog_bytes
+        + bd.ident_dict_bytes
+        + bd.wrt_dict_bytes
+        + bd.pack_search_index_bytes
+        + bd.git_search_index_bytes
+        + bd.corpus_map_bytes;
+    let sqlite_overhead = bd.sqlite_file_bytes.saturating_sub(accounted);
+    println!("=== Project-Conditional Store Breakdown ===");
+    println!("  raw_bytes                 : {:>12}", bd.raw_bytes);
+    println!(
+        "  objects                   : {:>12} (git={} [{} in base tree, {} B], packed={} [{} B])",
+        bd.total_objects,
+        bd.git_objects,
+        bd.git_in_base_tree,
+        bd.git_raw_bytes,
+        bd.packed_objects,
+        bd.packed_raw_bytes
+    );
+    println!(
+        "  borrowed_git_chunks       : {:>12} ({} B borrowed for FREE)",
+        bd.borrowed_chunks, bd.borrowed_bytes
+    );
+    println!(
+        "  local_unique_chunks       : {:>12} ({} B -> encoded {} B)",
+        bd.local_unique_chunks, bd.local_unique_bytes, bd.local_encoded_bytes
+    );
+    println!("  text_blocks_bytes         : {:>12}", bd.text_blocks_bytes);
+    println!("  git_refs_bytes            : {:>12}", bd.git_refs_bytes);
+    println!("  packed_catalog_bytes      : {:>12}", bd.packed_catalog_bytes);
+    println!("  ident_dict_bytes          : {:>12}", bd.ident_dict_bytes);
+    println!("  wrt_dict_bytes            : {:>12}", bd.wrt_dict_bytes);
+    println!("  pack_search_index_bytes   : {:>12}", bd.pack_search_index_bytes);
+    println!("  git_search_index_bytes    : {:>12}", bd.git_search_index_bytes);
+    println!("  corpus_map_bytes          : {:>12}", bd.corpus_map_bytes);
+    println!("  sqlite_overhead_bytes     : {:>12}", sqlite_overhead);
+    println!(
+        "  TOTAL sqlite_bytes        : {:>12} (ratio {:.2}x, project-conditional)",
+        bd.sqlite_file_bytes, ratio
+    );
 }
 
 fn default_tuned_config() -> PackConfig {

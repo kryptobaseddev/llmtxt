@@ -86,13 +86,20 @@ pub fn split_structural<'a>(data: &'a [u8], kind: DocKind) -> Vec<&'a [u8]> {
     if data.is_empty() {
         return Vec::new();
     }
-    if data.len() <= 1024 {
+    let fine = std::env::var_os("SELF_INDEX_FINE_CHUNK").is_some();
+    if data.len() <= if fine { 256 } else { 1024 } {
         return vec![data];
     }
     match kind {
         DocKind::Json => split_json_bytes(data, 4096),
-        DocKind::Md | DocKind::MdFm => split_markdown_bytes(data, 4096),
-        DocKind::Html | DocKind::Other => split_lines_bytes(data, 4096),
+        DocKind::Md | DocKind::MdFm => {
+            if fine {
+                split_markdown_bytes(data, 512)
+            } else {
+                split_markdown_bytes(data, 4096)
+            }
+        }
+        DocKind::Html | DocKind::Other => split_lines_bytes(data, if fine { 1024 } else { 4096 }),
     }
 }
 

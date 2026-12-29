@@ -786,6 +786,91 @@ pub struct VocabFreeHybridIndex {
 }
 
 impl VocabFreeHybridIndex {
+    pub fn new_empty(
+        num_groups: u32,
+        tok_buckets: u32,
+        bg_buckets: u32,
+        q_buckets: u32,
+        q: u8,
+        win: u8,
+    ) -> Self {
+        let tok_plane_bytes = (tok_buckets as usize) / 8;
+        let bg_plane_bytes = (bg_buckets as usize) / 8;
+        let q_plane_bytes = (q_buckets as usize) / 8;
+        Self {
+            num_groups,
+            tok_buckets,
+            bg_buckets,
+            q_buckets,
+            q,
+            win,
+            tok_planes: vec![0u8; (num_groups as usize) * tok_plane_bytes],
+            bg_planes: vec![0u8; (num_groups as usize) * bg_plane_bytes],
+            q_planes: vec![0u8; (num_groups as usize) * q_plane_bytes],
+        }
+    }
+
+    /// Stream one document into group `g` without retaining raw document buffers in memory.
+    pub fn add_doc(&mut self, g: usize, doc: &[u8], qhashes_scratch: &mut Vec<u64>) {
+        let tok_plane_bytes = (self.tok_buckets as usize) / 8;
+        let bg_plane_bytes = (self.bg_buckets as usize) / 8;
+        let q_plane_bytes = (self.q_buckets as usize) / 8;
+        let tok_mask = self.tok_buckets.saturating_sub(1) as u64;
+        let bg_mask = self.bg_buckets.saturating_sub(1) as u64;
+        let q_mask = self.q_buckets.saturating_sub(1) as u64;
+
+        let tp = &mut self.tok_planes[g * tok_plane_bytes..(g + 1) * tok_plane_bytes];
+        let bp = &mut self.bg_planes[g * bg_plane_bytes..(g + 1) * bg_plane_bytes];
+        let qp = &mut self.q_planes[g * q_plane_bytes..(g + 1) * q_plane_bytes];
+
+        if self.tok_buckets > 0 || self.bg_buckets > 0 {
+            let mut i = 0usize;
+            let n = doc.len();
+            let mut prev_tok: Option<Vec<u8>> = None;
+            let mut cur_tok: Vec<u8> = Vec::with_capacity(48);
+            while i < n {
+                if doc[i].is_ascii_alphanumeric() {
+                    let s = i;
+                    cur_tok.clear();
+                    while i < n && doc[i].is_ascii_alphanumeric() {
+                        if cur_tok.len() < 48 {
+                            cur_tok.push(doc[i].to_ascii_lowercase());
+                        }
+                        i += 1;
+                    }
+                    let len = i - s;
+                    if (2..=48).contains(&len) {
+                        if self.tok_buckets > 0 {
+                            let b = (hash_qgram(&cur_tok) & tok_mask) as usize;
+                            tp[b >> 3] |= 1u8 << (b & 7);
+                        }
+                        if self.bg_buckets > 0 {
+                            if let Some(ref pt) = prev_tok {
+                                let b = (hash_bigram(pt, &cur_tok) & bg_mask) as usize;
+                                bp[b >> 3] |= 1u8 << (b & 7);
+                            }
+                        }
+                        prev_tok = Some(cur_tok.clone());
+                    } else {
+                        prev_tok = None;
+                    }
+                } else {
+                    if doc[i] == b'\n' {
+                        prev_tok = None;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if self.q_buckets > 0 {
+            extract_qgram_hashes(doc, self.q as usize, self.win as usize, qhashes_scratch);
+            for &h in qhashes_scratch.iter() {
+                let b = (h & q_mask) as usize;
+                qp[b >> 3] |= 1u8 << (b & 7);
+            }
+        }
+    }
+
     pub fn build(
         group_docs: &[Vec<&[u8]>],
         tok_buckets: u32,
@@ -794,88 +879,21 @@ impl VocabFreeHybridIndex {
         q: u8,
         win: u8,
     ) -> Self {
-        let num_groups = group_docs.len() as u32;
-        let tok_plane_bytes = (tok_buckets as usize) / 8;
-        let bg_plane_bytes = (bg_buckets as usize) / 8;
-        let q_plane_bytes = (q_buckets as usize) / 8;
-
-        let mut tok_planes = vec![0u8; (num_groups as usize) * tok_plane_bytes];
-        let mut bg_planes = vec![0u8; (num_groups as usize) * bg_plane_bytes];
-        let mut q_planes = vec![0u8; (num_groups as usize) * q_plane_bytes];
-
-        let tok_mask = tok_buckets.saturating_sub(1) as u64;
-        let bg_mask = bg_buckets.saturating_sub(1) as u64;
-        let q_mask = q_buckets.saturating_sub(1) as u64;
-        let mut qhashes = Vec::new();
-
-        for (g, docs) in group_docs.iter().enumerate() {
-            let tp = &mut tok_planes[g * tok_plane_bytes..(g + 1) * tok_plane_bytes];
-            let bp = &mut bg_planes[g * bg_plane_bytes..(g + 1) * bg_plane_bytes];
-            let qp = &mut q_planes[g * q_plane_bytes..(g + 1) * q_plane_bytes];
-
-            for &doc in docs {
-                if tok_buckets > 0 || bg_buckets > 0 {
-                    // Extract tokens & adjacent token bigrams in one linear pass
-                    let mut i = 0usize;
-                    let n = doc.len();
-                    let mut prev_tok: Option<Vec<u8>> = None;
-                    let mut cur_tok: Vec<u8> = Vec::with_capacity(48);
-                    while i < n {
-                        if doc[i].is_ascii_alphanumeric() {
-                            let s = i;
-                            cur_tok.clear();
-                            while i < n && doc[i].is_ascii_alphanumeric() {
-                                if cur_tok.len() < 48 {
-                                    cur_tok.push(doc[i].to_ascii_lowercase());
-                                }
-                                i += 1;
-                            }
-                            let len = i - s;
-                            if (2..=48).contains(&len) {
-                                if tok_buckets > 0 {
-                                    let b = (hash_qgram(&cur_tok) & tok_mask) as usize;
-                                    tp[b >> 3] |= 1u8 << (b & 7);
-                                }
-                                if bg_buckets > 0 {
-                                    if let Some(ref pt) = prev_tok {
-                                        let b = (hash_bigram(pt, &cur_tok) & bg_mask) as usize;
-                                        bp[b >> 3] |= 1u8 << (b & 7);
-                                    }
-                                }
-                                prev_tok = Some(cur_tok.clone());
-                            } else {
-                                prev_tok = None;
-                            }
-                        } else {
-                            // Break bigram across newlines only (keep bigrams across spaces/punct!)
-                            if doc[i] == b'\n' {
-                                prev_tok = None;
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                if q_buckets > 0 {
-                    extract_qgram_hashes(doc, q as usize, win as usize, &mut qhashes);
-                    for &h in &qhashes {
-                        let b = (h & q_mask) as usize;
-                        qp[b >> 3] |= 1u8 << (b & 7);
-                    }
-                }
-            }
-        }
-
-        Self {
-            num_groups,
+        let mut idx = Self::new_empty(
+            group_docs.len() as u32,
             tok_buckets,
             bg_buckets,
             q_buckets,
             q,
             win,
-            tok_planes,
-            bg_planes,
-            q_planes,
+        );
+        let mut qhashes = Vec::new();
+        for (g, docs) in group_docs.iter().enumerate() {
+            for &doc in docs {
+                idx.add_doc(g, doc, &mut qhashes);
+            }
         }
+        idx
     }
 
     /// Query candidate groups intersecting ALL applicable zero-false-negative filters

@@ -11,7 +11,7 @@ use crate::chunk::{
     ChunkDedup, DocKind, classify_bytes, order_documents_by_similarity, simhash64, split_structural,
 };
 use crate::corpus_map::{
-    build_corpus_map_entries, deserialize_compact_corpus_map, render_corpus_map_tsv,
+    build_corpus_map_entries_streaming, deserialize_compact_corpus_map, render_corpus_map_tsv,
     serialize_compact_corpus_map,
 };
 use crate::ident_dict::{IdentDict, TAG_RAW_ESC, TAG_SHA1, TAG_SHA256, TAG_UUID};
@@ -220,7 +220,8 @@ fn populate_ident_group_masks(
     }
 }
 
-/// Pack a corpus directory into a single SQLite store file.
+/// Pack a corpus directory into a single SQLite store file (streaming: never holds
+/// all raw documents in RAM at once, keeping peak RAM well under 1 GB even on 766 MB+ corpora).
 pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Result<StoreBreakdown> {
     let mut entries: Vec<String> = Vec::new();
     for e in fs::read_dir(corpus_dir)? {
@@ -231,7 +232,7 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     }
     entries.sort();
 
-    let mut raw_docs: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+    // Pass 1 (streaming): read each file once for kind, size, and SimHash64; drop immediately.
     let mut sha_bytes: Vec<[u8; 32]> = Vec::with_capacity(entries.len());
     let mut kinds: Vec<DocKind> = Vec::with_capacity(entries.len());
     let mut sizes: Vec<usize> = Vec::with_capacity(entries.len());
@@ -251,7 +252,6 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
         sizes.push(data.len());
         kinds.push(kind);
         simhashes.push(sh);
-        raw_docs.push(data);
     }
 
     let doc_order: Vec<usize> = if cfg.enable_similarity_order {
@@ -260,7 +260,7 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
         (0..entries.len()).collect()
     };
 
-    // 1. Peel Base64-ZIPs + structural chunking + global exact dedup in similarity-chain order
+    // Pass 2 (streaming in similarity order): peel Base64-ZIPs + structural chunking + global exact dedup.
     let mut dedup = ChunkDedup::new();
     let mut obj_chunks: Vec<Vec<u32>> = vec![Vec::new(); entries.len()];
     let mut obj_peels: Vec<Vec<StoredPeelRef>> = vec![Vec::new(); entries.len()];
@@ -270,10 +270,10 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     let mut peeled_entries = 0usize;
 
     for &doc_idx in &doc_order {
-        let raw = &raw_docs[doc_idx];
+        let raw = fs::read(corpus_dir.join(&entries[doc_idx]))?;
         let kind = kinds[doc_idx];
         if cfg.enable_peel {
-            let pr = peel_object(raw);
+            let pr = peel_object(&raw);
             peeled_b64_bytes += pr.peeled_b64_bytes;
             peeled_deflate_bytes += pr.peeled_deflate_bytes;
             peeled_entries += pr.matched_entries;
@@ -292,8 +292,6 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
             obj_chunks[doc_idx] = cids;
 
             if !pr.peels.is_empty() {
-                // Split peeled ZIP payloads structurally too so identical JSON package entries
-                // across the two 1.7 MB manifests deduplicate directly in the chunk graph!
                 let mut payload_chunk_lists: Vec<Vec<u32>> = Vec::with_capacity(pr.payloads.len());
                 for p in &pr.payloads {
                     let pkind = classify_bytes(p);
@@ -335,7 +333,7 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
             }
         } else {
             let slices = if cfg.enable_structural_chunking {
-                split_structural(raw, kind)
+                split_structural(&raw, kind)
             } else if raw.is_empty() {
                 Vec::new()
             } else {
@@ -352,7 +350,7 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     let unique_chunk_bytes = dedup.total_unique_bytes();
     let num_chunks = dedup.chunks.len();
 
-    // 2. Typed Identifier Dictionary + High-Bit WRT transforms
+    // 2. Typed Identifier Dictionary + High-Bit WRT transforms (release intermediate vecs promptly!)
     let mut ident_dict_opt: Option<IdentDict> = if cfg.enable_ident_dict {
         Some(IdentDict::build(&sha_bytes, &dedup.chunks))
     } else {
@@ -368,12 +366,14 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     } else if cfg.enable_wrt {
         dedup.chunks.iter().map(|c| escape_non_ascii(c)).collect()
     } else {
-        dedup.chunks.clone()
+        std::mem::take(&mut dedup.chunks)
     };
+    drop(dedup);
 
     let (wrt_dict_opt, encoded_chunks): (Option<WrtDict>, Vec<Vec<u8>>) = if cfg.enable_wrt {
         let wrt = WrtDict::train(&pre_wrt_chunks);
         let enc: Vec<Vec<u8>> = pre_wrt_chunks.iter().map(|c| wrt.encode(c)).collect();
+        drop(pre_wrt_chunks);
         (Some(wrt), enc)
     } else {
         (None, pre_wrt_chunks)
@@ -383,12 +383,12 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     // 3. Pack encoded chunks into solid blocks (preserving first-seen similarity order!)
     let mut blocks_raw: Vec<Vec<u8>> = Vec::new();
     let mut chunk_locs: Vec<ChunkLoc> = Vec::with_capacity(num_chunks);
-    let mut cur_buf: Vec<u8> = Vec::with_capacity(cfg.block_target_bytes);
+    let mut cur_buf: Vec<u8> = Vec::with_capacity(cfg.block_target_bytes.min(32 * 1024 * 1024));
 
     for chunk in &encoded_chunks {
         if !cur_buf.is_empty() && cur_buf.len() + chunk.len() > cfg.block_target_bytes {
             blocks_raw.push(std::mem::take(&mut cur_buf));
-            cur_buf = Vec::with_capacity(cfg.block_target_bytes);
+            cur_buf = Vec::with_capacity(cfg.block_target_bytes.min(32 * 1024 * 1024));
         }
         let bid = blocks_raw.len() as u32;
         let off = cur_buf.len() as u32;
@@ -407,7 +407,6 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
     // 4. Build object recipes & assign each object to its primary block group
     let mut doc_blocks: Vec<(u32, u16)> = Vec::with_capacity(entries.len());
     let mut recipes: Vec<ObjectRecipe> = Vec::with_capacity(entries.len());
-    let mut group_docs: Vec<Vec<&[u8]>> = vec![Vec::new(); num_blocks];
     let mut chunk_group_masks: Vec<u64> = vec![0u64; num_chunks];
 
     for i in 0..entries.len() {
@@ -429,7 +428,6 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
             .map(|&cid| chunk_locs[cid as usize].block_id)
             .unwrap_or(0);
         doc_blocks.push((primary, blk_set.len() as u16));
-        group_docs[primary as usize].push(raw_docs[i].as_slice());
 
         if primary < 64 {
             let gbit = 1u64 << primary;
@@ -448,11 +446,11 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
 
         recipes.push(ObjectRecipe {
             sha256: sha_bytes[i],
-            raw_len: raw_docs[i].len() as u32,
+            raw_len: sizes[i] as u32,
             kind: kinds[i],
             primary_block: primary,
-            chunk_ids: obj_chunks[i].clone(),
-            peels: obj_peels[i].clone(),
+            chunk_ids: std::mem::take(&mut obj_chunks[i]),
+            peels: std::mem::take(&mut obj_peels[i]),
         });
     }
 
@@ -466,6 +464,7 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
         } else {
             (Vec::new(), 0, 0, 0)
         };
+    drop(encoded_chunks);
 
     let wrt_dict_comp = if let Some(ref wrt) = wrt_dict_opt {
         compress_blob(&wrt.serialize(), cfg.coder)?
@@ -473,23 +472,28 @@ pub fn pack_corpus(corpus_dir: &Path, store_path: &Path, cfg: &PackConfig) -> Re
         Vec::new()
     };
 
-    // 5. Build Vocab-Free Hybrid Bit-Plane Search Index
-    let search_idx = VocabFreeHybridIndex::build(
-        &group_docs,
+    // 5. Pass 3 (streaming): build Vocab-Free Hybrid Bit-Plane Search Index without holding raw_docs!
+    let mut search_idx = VocabFreeHybridIndex::new_empty(
+        num_blocks as u32,
         cfg.idx_tok_buckets,
         cfg.idx_bg_buckets,
         cfg.idx_q_buckets,
         cfg.idx_q,
         cfg.idx_win,
     );
+    let mut qhashes_scratch = Vec::new();
+    for i in 0..entries.len() {
+        let raw = fs::read(corpus_dir.join(&entries[i]))?;
+        search_idx.add_doc(doc_blocks[i].0 as usize, &raw, &mut qhashes_scratch);
+    }
     let search_fills = search_idx.fill_ratios();
     let search_comp = compress_blob(&search_idx.serialize(), cfg.coder)?;
 
-    // 6. Build Compact Deduplicated Corpus Map (similarity-ordered!)
+    // 6. Build Compact Deduplicated Corpus Map (streaming, similarity-ordered!)
     let (corpus_map_raw_tsv_bytes, corpus_map_flat_comp_bytes, corpus_map_compact_comp) =
         if cfg.store_corpus_map {
             let map_entries =
-                build_corpus_map_entries(&entries, &raw_docs, &kinds, &doc_blocks, &doc_order);
+                build_corpus_map_entries_streaming(corpus_dir, &entries, &kinds, &doc_blocks, &doc_order)?;
             let flat_tsv = render_corpus_map_tsv(&map_entries);
             let flat_comp = compress_blob(&flat_tsv, cfg.coder)?;
             let compact_raw = serialize_compact_corpus_map(&map_entries);

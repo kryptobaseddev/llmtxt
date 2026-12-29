@@ -186,3 +186,95 @@ In our `8,830,976 B` (`21.18x`) peak SQLite store:
 3. **Proposed Breakthrough (#3, back-of-envelope estimate): Corpus-Specific Micro-LoRA Adapter Overfit Inside the Archive Atop a Frozen Shared Base LLM**:
    - *Distinct from README's static local LM*: Instead of relying solely on a frozen base model (which still pays ~0.65–0.90 bpc on project-specific CLEO Markdown templates, agent logs, and domain jargon = ~4.2–5.5 MB on 53.4 MB deduped text), fine-tune a **rank-4 INT4 LoRA adapter** (~128K parameters -> ~64 KB raw -> **~55 KB compressed**) directly on the corpus and store that 55 KB adapter *inside* the archive as the sole corpus-specific model asset!
    - *Back-of-envelope gain*: Adapting the shared base model to the exact corpus vocabulary, frontmatter schema, and LLM-author style drops conditional cross-entropy on the 53.0 MB deduplicated text from ~0.75 bpc to **~0.20–0.25 bpc** (`53.0 MB * 0.22 / 8 ≈ 1.46 MB`). Adding `0.055 MB` LoRA + `0.25 MB` non-git random identifiers + `0.09 MB` Vocab-Free Hybrid Search Index yields **`~1.855 MB (~100.8x)`** (store + corpus-specific adapter, amortizing the shared frozen base LLM across corpora).
+
+---
+
+## Project-Conditional Mode (`corpus-v1` + Read-Only Git Repository Reference)
+
+> **Scoring mode**: **Project-conditional** (reported separately from the primary self-contained numbers above). The read-only repository (`/Users/keatonhoskins/projects/cleocode`) is a declared external reference; `4,242` corpus objects (`68,230,458 B`) are byte-identical to git blobs (including all 4 embedded Base64-ZIP objects), leaving `869` objects (`118,769,097 B`: 191 JSON / 61.24 MB, 678 text / 57.53 MB) to pack, with free chunk borrowing from the 4,242 git blobs. All runs verified lossless (`lossless: true`, `sqlite_store: true`, `search_wrong: 0` across **all 5,111 objects**) via `harness.py` using `./codec-project-conditional`.
+
+### Harness-Verified Project-Conditional Results (`corpus-v1`)
+
+| Project-Conditional Profile | Store Bytes | Ratio (PC) | Warm Read | Cold p50 | Pack | Unpack | Search p50 | Git Search Idx B | Wrong |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Default PC (`G=32 t=16k b=16k q=16k`)** (`results/self-index-project-conditional.json`) | **1,773,568** | **105.44x** | **0.803 ms** | 96.6 ms | 7.42s | 1.94s | 613.3 ms | **82,360** | **0** |
+| **Zero-Git-Index PC (`SELF_INDEX_PC_GIT_IDX=none`, full git batch stream)** | **1,691,648** | **110.54x** | **0.703 ms** | 64.8 ms | 5.77s | 1.53s | 533.9 ms | **0** | **0** |
+| **Medium-Index PC (`SELF_INDEX_PC_GIT_IDX=medium`, `G=32 t=32k b=32k q=16k`)** | **1,847,296** | **101.23x** | **0.515 ms** | **49.3 ms** | 5.71s | 1.22s | 515.6 ms | **156,212** | **0** |
+
+All three cross the **100x (`<= 1,869,995 B`)** bar on `corpus-v1` in SQLite Live mode (`0.52–0.80 ms` warm read) with exact search over all 5,111 objects.
+
+### Project-Conditional Byte Breakdown (Default PC: `1,773,568 B`, `105.44x`)
+
+- **Packed text blocks (`xz-6`, 869 non-git objs; `6,010` chunks / `7.71 MB` borrowed free from git; `4,088` local chunks = `11.16 MB -> 6.27 MB` WRT)**: `1,313,400 B` (74.1%)
+- **Typed Identifier Dictionary (`IdentDict`, packed objs)**: `189,692 B` (10.7%)
+- **Git-Coverage Search Index (`VocabFreeHybridIndex`, `G=32 t=16k b=16k q=16k`, covering all 4,242 external git blobs)**: `82,360 B` (4.6%)
+- **Git Object Refs (`4,242` objs: pinned 20B `base_commit` + 2B `ls-tree` idx for 2,478 `origin/main` blobs + 20B OID for 1,764 historical blobs + 8B SHA-256 lookup prefixes)**: `74,936 B` (4.2%)
+- **WRT Dictionary**: `50,008 B` (2.8%)
+- **Packed Catalog (`869` objs + `6,010` borrowed-git chunk refs + `4,088` local chunks)**: `47,020 B` (2.7%)
+- **SQLite overhead + Pack Search Index (`108 B`)**: `16,152 B` (0.9%)
+
+### Project-Conditional Ablation Table (`corpus-v1`)
+
+| Step | Project-Conditional Variant | Total SQLite B | Ratio (PC) | Marginal Delta | Text B | Git Refs B | Git Idx B | Map B |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | PC Baseline: 869 objs `xz-6`, 32B SHA + 20B OID, no git idx | 1,998,848 | 93.55x | — | 1,720,644 | 221,564 | 0 | 0 |
+| 2 | + Free chunk borrowing from 4,242 git blobs (`7.71 MB` borrowed) | 1,929,216 | 96.93x | **-69,632 B** | 1,650,728 | 221,564 | 0 | 0 |
+| 3 | + Typed Identifier Dict (`SHA256`/`SHA1`/`UUID`) | 1,912,832 | 97.76x | **-16,384 B** | 1,440,824 | 221,564 | 0 | 0 |
+| 4 | + High-Bit WRT (crosses 100x!) | 1,830,912 | **102.13x** | **-81,920 B** | 1,313,400 | 221,564 | 0 | 0 |
+| 5 | + Pinned `base_commit` tree-idx + 8B SHA prefix | **1,691,648** | **110.54x** | **-139,264 B** | 1,313,400 | 74,936 | 0 | 0 |
+| 6 | + `xz-9e` solid block (vs `xz-6`: +4 KB page rounding) | 1,695,744 | 110.28x | +4,096 B | 1,313,608 | 74,928 | 0 | 0 |
+| 7 | + Git Search Index `G=32 t=16k b=16k q=16k` (Default PC) | **1,773,568** | **105.44x** | +81,920 B | 1,313,400 | 74,936 | 82,360 | 0 |
+| 8 | + Git Search Index `G=32 t=32k b=32k q=16k` | **1,847,296** | **101.23x** | +73,728 B | 1,313,400 | 74,936 | 156,212 | 0 |
+| 9 | + Git Search Index `G=32 t=64k b=64k q=32k` | 2,039,808 | 91.68x | +192,512 B | 1,313,608 | 74,928 | 342,052 | 0 |
+| 10 | + Embedded 99,223-line Compact Corpus Map (all 5,111 objs) | 2,379,776 | 78.58x | +528,384 B | 1,313,608 | 74,928 | 156,408 | 526,532 |
+
+### Exact Cost of Covering the 4,242 External Git-Identical Objects in Search
+
+Measured on the exact 20 `harness.py` queries (`pc-bench-indexes`) over the 4,242 external git blobs (`68.23 MB` raw -> `57,539` unique structural chunks = `39.87 MB` unique text — **74.6% of all unique text in `corpus-v1` lives in the external git blobs!**):
+
+> **Important negative finding**: `git grep origin/main` alone **FAILS 9/20 queries** (misses **138 of 571 = 24.2%** of true git-blob matches because 1,764 objects are historical commits, not `origin/main`). The index must cover all 4,242 blobs.
+
+| Git-Coverage Search Method (4,242 external blobs) | Raw Index B | Comp Index B | FP Groups/q | Blobs Read/q | Git KB/q | Git p50 ms | Wrong |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **0. Zero-Index `git cat-file --batch` stream (all 4,242)** | 0 | **0** | — | 4,242 | 66,631 | 241.55 ms | 0 |
+| **Hybrid `G=32 t=16k b=16k q=16k` (Default PC)** | 196,626 | **82,360** | 18.00 | 2,871 | 60,661 | **147.84 ms** | 0 |
+| **Hybrid `G=16 t=64k b=64k q=32k`** | 327,698 | **163,136** | **8.00** | 2,745 | 57,595 | **141.10 ms** | 0 |
+| **Hybrid `G=32 t=32k b=32k q=16k`** | 327,698 | **156,212** | 15.50 | 2,539 | 55,401 | 173.42 ms | 0 |
+| **Hybrid `G=32 t=64k b=64k q=32k`** | 655,378 | **342,088** | 11.45 | 2,002 | 42,938 | 170.57 ms | 0 |
+| **Hybrid `G=64 t=32k b=32k q=16k`** | 655,378 | **346,080** | 22.50 | **1,820** | **41,590** | 156.15 ms | 0 |
+| BitSliced `G=32 q=4 w=4 M=32k` | 262,154 | 74,108 | 17.30 | 2,778 | 57,236 | 198.55 ms | 0 |
+| Bloom `G=32 q=4 w=8 10bpk k=7` | 1,419,173 | 1,419,304 | 14.90 | 2,459 | 46,594 | 176.51 ms | 0 |
+| BinaryFuse8 `G=32 q=4 w=8` | 1,369,984 | 1,370,112 | 14.85 | 2,452 | 46,588 | 149.04 ms | 0 |
+| Xor8 `G=32 q=4 w=8` | 1,397,685 | 1,272,028 | 14.85 | 2,452 | 46,588 | 173.80 ms | 0 |
+| Git-Only TermPostings (`G=32`, `xz-6` block / chunk) | 4.45 MB | **749,892 / 2,820,092** | — | — | — | — | 0 |
+| **Working Git-Only RLFM / r-index (`n=39.93M, r=11.67M`)** | — | **8.51 MB (cnt) / 46.66 MB (loc)** | **0.00** | **0** | **0.0** | **0.163 ms** | **0** |
+
+**Key takeaway for index budgeting in project-conditional mode**:
+- Because `88.5%` of the corpus's BWT runs (`11.67M / 13.19M`) reside in the 4,242 git-identical blobs, classical per-block filters (`BinaryFuse8`/`Bloom`/`Xor8` at `1.27–1.42 MB`), term postings (`750 KB` block-level / `2.82 MB` chunk-level), and r-indexes (`8.51 MB` count / `46.66 MB` locate) blow the 1.87 MB budget by themselves.
+- By contrast, our **Vocab-Free Hybrid Bit-Plane Index** covers all 4,242 external git blobs in **`82.4 KB`** (`105.44x` total store, `147.8 ms` git p50 — **16.6x smaller** than BinaryFuse8 at identical latency), or **`0 B`** via single-pipe `git cat-file --batch` streaming (`110.54x` total store, `241.6 ms` git p50).
+
+How to run project-conditional mode:
+```bash
+cd bench/compression-challenge
+python3 harness.py --codec ./entries/self-index/codec-project-conditional --corpus ~/.cache/llmtxt-bench/corpus-v1 --json results/self-index-project-conditional.json
+./entries/self-index/target/release/self-index pc-ablation ~/.cache/llmtxt-bench/corpus-v1 /Users/keatonhoskins/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
+./entries/self-index/target/release/self-index pc-bench-indexes ~/.cache/llmtxt-bench/corpus-v1 /Users/keatonhoskins/projects/cleocode ~/.cache/llmtxt-bench/corpus-v1-git-identical.tsv
+```
+
+---
+
+## Version-Dense Public `corpus-v2` (Self-Contained, Streaming Low-RAM)
+
+`corpus-v2`: 14,611 Markdown objects, **766,496,795 bytes** (`CHANGELOG.md` alone is 879 versions / 533 MB). `pack_corpus` was refactored to stream files one at a time (never retaining all raw documents in RAM). All runs verified **self-contained** (`asset_bytes: 0`, `lossless: true`, `sqlite_store: true`, `search_wrong: 0`) by `harness.py`:
+
+| `corpus-v2` Self-Contained Profile | Store Bytes | Ratio | Warm Read | Pack | Unpack | Search p50 | Text B | Catalog B | Map B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Default (`xz-9e` 16 MiB, 3 blocks + Compact Corpus Map) | 12,488,704 | 61.38x | 2.346 ms | 111.4s | 2.96s | 443.0 ms | 10,613,824 | 806,944 | 984,756 |
+| **Best (`xz-9e` 64 MiB single window, no materialized map)** (`results/self-index-corpus-v2.json`) | **10,510,336** | **72.93x** | **2.409 ms** | **61.5s** | 4.33s | 999.1 ms | **9,629,172** | **803,752** | 0 |
+| Ablation (failed): Fine 512 B paragraph chunking + 64 MiB `xz-9e` | 10,682,368 | 71.75x | 2.474 ms | 67.7s | 5.30s | 1474.4 ms | 9,599,468 | 1,009,004 | 0 |
+
+Notable `corpus-v2` findings:
+- Expanding from 16 MiB (3 blocks) to a single 64 MiB `xz-9e` window saved **984,652 B** on cross-block text repetition, lifting self-contained ratio from `61.38x` -> **`72.93x`** (`2.409 ms` warm read, Live track).
+- On `corpus-v2`, our Compact Deduplicated Corpus Map compressed an **`80,152,663 B` (`80.15 MB`)** raw TSV (`7.50 MB` flat `xz-9e`) down to **`984,756 B` (`81.4x` vs raw TSV, `7.6x` smaller than flat `xz`)**.
+- Finer 512 B paragraph chunking reduced unique chunk bytes `74.92 MB -> 66.68 MB` (`153,489 -> 257,214` chunks), but saved only `-29.7 KB` after `xz-9e`'s 64 MiB window while adding `+205.3 KB` to the composition catalog (**+172 KB net regression**).
+
