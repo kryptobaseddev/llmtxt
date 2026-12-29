@@ -5,7 +5,7 @@
  * collaborative document lifecycle, versioning, and retrieval planning.
  * Provider-agnostic. Only external dependency: zod.
  */
-export { encodeBase62, decodeBase62, compress, decompress, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
+export { encodeBase62, decodeBase62, compress, decompress, zstdCompressBytes, zstdDecompressBytes, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
 export type { DiffResult, StructuredDiffLine, StructuredDiffResult } from './compression.js';
 export { validateJson, validateText, validateContent, autoValidate, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LINE_BYTES, } from './validation.js';
 export type { ValidationResult, ValidationError, ValidateContentOptions, } from './validation.js';
@@ -48,6 +48,8 @@ export type { SimilarityRankResult } from './wasm.js';
 export { buildGraph, extractDirectives, extractMentions, extractTags, topAgents, topTopics, } from './graph.js';
 export type { GraphEdge, GraphNode, GraphStats, KnowledgeGraph, MessageInput, } from './graph.js';
 export { containsBinaryContent, detectFormat, findOverlongLine, } from './wasm.js';
+export { classifyContent, detectFormatFromClassification, } from './classify.js';
+export type { ClassificationResult } from './classify.js';
 export { fnv1aHash, tfidfEmbed, tfidfEmbedBatch } from './wasm.js';
 export type { ContentFormat, DocumentEvent, DocumentEventType, DocumentMeta, VersionMeta, VersionSummary, VersionDiff, LlmtxtRef, AttachmentOptions, AttachmentAccessMode, AttachmentSharingMode, AttachmentReshareOptions, AttachmentVersionOptions, } from './types.js';
 export { watchDocument } from './watch.js';

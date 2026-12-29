@@ -1,0 +1,5 @@
+# CLEO portable project identity (write-once; ADR-094, T12325).
+# Legacy mirror of the id in .cleo/project.json (T12716) for older CLEO builds.
+# Commit this file. Never edit or regenerate it: every checkout, clone and
+# device of this project resolves to the id below.
+b13d4023-e379-45c1-b0f9-f49f361352b7
