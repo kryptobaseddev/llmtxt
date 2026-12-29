@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Package imports defer WebAssembly, Loro, Zod and database drivers until first use. The existing Node.js 24.16 minimum supports `process.getBuiltinModule` and synchronous access to the same ESM dependencies used by dynamic imports.
+- Identity, similarity and the new `llmtxt/hash` subpath work with WebAssembly disabled.
+
 ## [2026.5.15] - 2026-05-29
 
 ### Changed

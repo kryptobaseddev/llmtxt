@@ -158,6 +158,14 @@ jobs:
           pnpm run db:migrate
           pnpm run test
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+
+      - name: Exercise lazy schema loading and digest comparison on the minimum Node version
+        working-directory: packages/llmtxt
+        run: node scripts/entry-points.mjs graph llmtxt
+
       # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
       # Re-enable after April 2026 when the version aligns with the calendar again
       # - name: Validate version (CalVer guard)
