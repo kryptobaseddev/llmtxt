@@ -420,7 +420,7 @@ fn history_1000_edits_chain_measurement_and_pure_repack() {
     let marginal_100 = (size_100.saturating_sub(size_1)) as f64 / 99.0;
     let marginal_1000 = (size_1000.saturating_sub(size_1)) as f64 / 999.0;
     println!(
-        "[T868-MEASURE] doc_raw={}B | 1_save={}B (total_blks={}, head_blks={}) | 100_saves={}B (total_blks={}, head_blks={}, {:.1} B/save) | 1000_saves={}B (total_blks={}, head_blks={}, {:.1} B/save)",
+        "[T868-MEASURE-TEMPLATED] doc_raw={}B | 1_save={}B (total_blks={}, head_blks={}) | 100_saves={}B (total_blks={}, head_blks={}, {:.1} B/save) | 1000_saves={}B (total_blks={}, head_blks={}, {:.1} B/save)",
         base_bytes.len(),
         size_1,
         blks_1,

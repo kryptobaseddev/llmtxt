@@ -367,9 +367,22 @@ impl PackTables {
             obj_stages.push(st);
         }
         let mut obj_slices: Vec<Vec<Vec<ChunkRef>>> = Vec::with_capacity(n_objs.min(65_536));
+        let mut total_slices = 0usize;
         for _ in 0..n_objs {
             let n_sl = r.read_varint_u32()? as usize;
-            let mut slices = checked_vec_capacity(n_sl, 65_536, r.remaining(), 1, "object slices")?;
+            total_slices = total_slices
+                .checked_add(n_sl)
+                .ok_or(PackError::AllocationLimitExceeded("total object slices"))?;
+            if total_slices > limits.max_total_object_slices {
+                return Err(PackError::AllocationLimitExceeded("total object slices"));
+            }
+            let mut slices = checked_vec_capacity(
+                n_sl,
+                limits.max_total_object_slices,
+                r.remaining(),
+                1,
+                "object slices",
+            )?;
             for _ in 0..n_sl {
                 let n_cr = r.read_varint_u32()? as usize;
                 let mut crs = checked_vec_capacity(
@@ -652,10 +665,24 @@ impl PackTables {
             return Err(PackError::FooterDigestMismatch);
         }
 
-        // Decode index section
+        // Charge all allocations during open against one cumulative budget in Limits
+        let mut total_alloc = 0usize;
+        let charge_alloc =
+            |used: &mut usize, n: usize, what: &'static str| -> Result<(), PackError> {
+                *used = used
+                    .checked_add(n)
+                    .ok_or(PackError::AllocationLimitExceeded(what))?;
+                if *used > limits.max_total_alloc {
+                    return Err(PackError::AllocationLimitExceeded(what));
+                }
+                Ok(())
+            };
+        charge_alloc(&mut total_alloc, index_len, "total_alloc(index)")?;
+
+        // Decode index section headers FIRST (zero block byte copying until disjointness & budget pass!)
         let mut r = CursorReader::new(index_slice);
         let n_blocks = r.read_varint_u32()? as usize;
-        let mut blocks =
+        let mut block_hdrs =
             checked_vec_capacity(n_blocks, limits.max_blocks, r.remaining(), 36, "blocks")?;
         for expected_id in 0..n_blocks {
             let id = r.read_varint_u32()?;
@@ -676,13 +703,7 @@ impl PackTables {
             if off < header_len || end > index_off {
                 return Err(PackError::Truncated);
             }
-            blocks.push(BlockRow {
-                id,
-                method,
-                raw_len,
-                sha256,
-                data: bytes[off..end].to_vec(),
-            });
+            block_hdrs.push((id, method, off, end, raw_len, sha256));
         }
 
         let tables_codec_id = r.read_len_prefixed_str(64, "tables codec id")?;
@@ -701,6 +722,43 @@ impl PackTables {
             .ok_or(PackError::Truncated)?;
         if tables_off < header_len || tables_end > index_off {
             return Err(PackError::Truncated);
+        }
+
+        // Verify ALL block regions lie strictly inside header_len..tables_off and are pairwise disjoint!
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(block_hdrs.len());
+        for &(_, _, off, end, _, _) in &block_hdrs {
+            if end > tables_off {
+                return Err(PackError::CorruptData(
+                    "block region overlaps tables section".into(),
+                ));
+            }
+            spans.push((off, end));
+        }
+        spans.sort_unstable();
+        for w in spans.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(PackError::CorruptData(
+                    "overlapping block regions in flat pack".into(),
+                ));
+            }
+        }
+
+        charge_alloc(
+            &mut total_alloc,
+            tables_comp_len,
+            "total_alloc(tables_comp)",
+        )?;
+        charge_alloc(&mut total_alloc, tables_raw_len, "total_alloc(tables_raw)")?;
+        let mut blocks = Vec::with_capacity(block_hdrs.len());
+        for (id, method, off, end, raw_len, sha256) in block_hdrs {
+            charge_alloc(&mut total_alloc, end - off, "total_alloc(blocks)")?;
+            blocks.push(BlockRow {
+                id,
+                method,
+                raw_len,
+                sha256,
+                data: bytes[off..end].to_vec(),
+            });
         }
 
         let tcodec = codecs.get(&tables_codec_id)?;

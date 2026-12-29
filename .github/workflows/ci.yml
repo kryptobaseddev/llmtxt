@@ -42,6 +42,21 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo test --no-default-features --features pack --lib pack::tests
 
+      - name: Smoke-test examples/ltxp (ratio, read latency, and exact search)
+        working-directory: crates/llmtxt-core
+        run: |
+          rm -rf /tmp/ltxp-ci-in /tmp/ltxp-ci-out /tmp/ltxp-ci.sqlite
+          mkdir -p /tmp/ltxp-ci-in /tmp/ltxp-ci-out
+          for i in $(seq 1 20); do
+            printf '# Synthetic Doc %02d\n\nShared architectural paragraph repeated across documents for lossless compression verification.\nUnique marker ci_ltxp_doc_%02d.\n' "$i" "$i" > "/tmp/ltxp-ci-in/doc-$i.md"
+          done
+          cargo run --no-default-features --features pack --example ltxp -- bench /tmp/ltxp-ci-in
+          cargo run --no-default-features --features pack --example ltxp -- pack /tmp/ltxp-ci-in /tmp/ltxp-ci.sqlite
+          cargo run --no-default-features --features pack --example ltxp -- unpack /tmp/ltxp-ci.sqlite /tmp/ltxp-ci-out
+          hits=$(cargo run --no-default-features --features pack --example ltxp -- search /tmp/ltxp-ci.sqlite ci_ltxp_doc_07)
+          test -n "$hits"
+          echo "ltxp search ci_ltxp_doc_07 -> $hits"
+
       - name: Build WASM (default features and pack)
         working-directory: crates/llmtxt-core
         run: |
@@ -53,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -65,6 +80,15 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+        ports:
+          - 6379:6379
     env:
       DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_test
     steps:
@@ -104,6 +128,19 @@ jobs:
       - name: Lint (backend)
         working-directory: apps/backend
         run: pnpm run lint
+
+      - name: Backend tests
+        working-directory: apps/backend
+        timeout-minutes: 10
+        env:
+          NODE_ENV: test
+          DATABASE_URL: ${{ env.DATABASE_URL_PG }}
+          SEMANTIC_BACKEND: pgvector
+          REDIS_TEST_URL: redis://localhost:6379
+          # observability-smoke.test.ts requires the deployed Railway stack.
+        run: |
+          pnpm run db:migrate
+          pnpm run test
 
       # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
       # Re-enable after April 2026 when the version aligns with the calendar again

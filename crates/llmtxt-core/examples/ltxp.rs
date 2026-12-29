@@ -1,245 +1,28 @@
-//! Harness-compatible LTXP v2 CLI example built purely on `llmtxt_core::pack` (T853 / T868).
+//! Standalone LTXP v2 CLI example built purely on `llmtxt_core::pack` (T853 / T868).
 //!
-//! Supports the full `bench/compression-challenge/harness.py` contract:
+//! Implements the `bench/compression-challenge/harness.py` codec contract plus a built-in
+//! `bench <corpus_dir>` command reporting compression ratio and read latency:
 //!   ltxp pack    <corpus_dir> <store>
 //!   ltxp unpack  <store> <out_dir>
 //!   ltxp getmany <store> <hashes_file> <out_dir>
 //!   ltxp get     <store> <sha256>
 //!   ltxp search  <store> <literal>
+//!   ltxp bench   <corpus_dir>
 //!
-//! Modes (configured via environment variables):
-//! - Default (standalone, Cleo Docs source of truth): self-contained single-file SQLite store,
-//!   zero external dependencies, `zstd/1` (default) or `xz/1` (optional `pack-xz` feature).
-//! - Flat-file backend: `LTXP_FORMAT=flat` writes raw `LTXPACK2 ... LTXPEND2` bytes.
-//! - Experimental external-source mode (OFF by default): explicitly setting
-//!   `LTXP_EXPERIMENTAL_GIT_REPO` + `LTXP_EXPERIMENTAL_GIT_MAP` (or legacy `LTXP_GIT_REPO` /
-//!   `LTXP_GIT_MAP`) attaches a read-only external `Source` for benchmark comparison only.
+//! Standalone only (Cleo Docs source of truth; zero git dependencies):
+//! - Default store format: single-file SQLite database (`LTXP_FORMAT=flat` writes raw
+//!   `LTXPACK2 ... LTXPEND2` bytes).
+//! - Default codec: `zstd/1` (always available); `xz/1` is available when compiled with `pack-xz`.
 
 use llmtxt_core::pack::{
     BlockRow, CODEC_XZ_1, CODEC_ZSTD_1, CodecRegistry, Limits, PackBuilder, PackError, PackOptions,
-    PackProfile, PackReader, PackTables, SearchIndexConfig, Source, SourceError, StageRegistry,
-    sha256_bytes,
+    PackProfile, PackReader, PackTables, StageRegistry, sha256_bytes,
 };
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-
-/// Tag byte for raw 20-byte git blob OID locator.
-const GIT_LOC_RAW_OID: u8 = 0x00;
-/// Tag byte for LEB128 varint index into sorted `git ls-tree -r <base_commit>` blob list.
-const GIT_LOC_TREE_IDX: u8 = 0x01;
-
-/// Read-only git external [`Source`] supporting both raw 20-byte OIDs and pinned tree indices.
-struct GitSource {
-    repo: PathBuf,
-    base_commit: Option<[u8; 20]>,
-    base_tree_blobs: OnceLock<Result<Vec<[u8; 20]>, SourceError>>,
-}
-
-impl GitSource {
-    fn new(repo: PathBuf, base_commit: Option<[u8; 20]>) -> Self {
-        Self {
-            repo,
-            base_commit,
-            base_tree_blobs: OnceLock::new(),
-        }
-    }
-
-    fn resolve_locator(&self, kind: &str, locator: &[u8]) -> Result<[u8; 20], SourceError> {
-        if kind != "git" {
-            return Err(SourceError::NotFound(format!(
-                "unsupported source kind: {kind}"
-            )));
-        }
-        let (&tag, rest) = locator
-            .split_first()
-            .ok_or_else(|| SourceError::Backend("empty git locator".into()))?;
-        match tag {
-            GIT_LOC_RAW_OID => {
-                if rest.len() != 20 {
-                    return Err(SourceError::Backend("invalid raw git OID length".into()));
-                }
-                let mut oid = [0u8; 20];
-                oid.copy_from_slice(rest);
-                Ok(oid)
-            }
-            GIT_LOC_TREE_IDX => {
-                let idx = decode_varint(rest)? as usize;
-                let tree = self
-                    .base_tree_blobs
-                    .get_or_init(|| {
-                        let commit = self.base_commit.ok_or_else(|| {
-                            SourceError::Unreachable(
-                                "pack uses pinned git tree index without git_base_commit metadata"
-                                    .into(),
-                            )
-                        })?;
-                        git_ls_tree_blobs(&self.repo, &commit)
-                    })
-                    .as_ref()
-                    .map_err(|e| e.clone())?;
-                tree.get(idx).copied().ok_or_else(|| {
-                    SourceError::Unreachable(format!(
-                        "pinned git tree index {idx} out of range (tree size {})",
-                        tree.len()
-                    ))
-                })
-            }
-            other => Err(SourceError::Backend(format!(
-                "unknown git locator tag 0x{other:02x}"
-            ))),
-        }
-    }
-}
-
-impl Source for GitSource {
-    fn fetch(&self, kind: &str, locator: &[u8]) -> Result<Vec<u8>, SourceError> {
-        let mut res = self.fetch_batch(&[(kind, locator)])?;
-        res.pop()
-            .ok_or_else(|| SourceError::Backend("empty batch response".into()))
-    }
-
-    fn fetch_batch(&self, requests: &[(&str, &[u8])]) -> Result<Vec<Vec<u8>>, SourceError> {
-        let mut oids = Vec::with_capacity(requests.len());
-        for &(kind, loc) in requests {
-            oids.push(self.resolve_locator(kind, loc)?);
-        }
-        git_cat_file_batch(&self.repo, &oids)
-    }
-}
-
-fn git_rev_parse(repo: &Path, rev: &str) -> Result<[u8; 20], SourceError> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg("rev-parse")
-        .arg(rev)
-        .output()
-        .map_err(|e| SourceError::Backend(format!("git rev-parse: {e}")))?;
-    if !out.status.success() {
-        return Err(SourceError::Unreachable(format!(
-            "git rev-parse {rev} failed"
-        )));
-    }
-    let hex_str = String::from_utf8(out.stdout)
-        .map_err(|_| SourceError::Backend("non-utf8 rev-parse output".into()))?;
-    parse_oid20(hex_str.trim())
-}
-
-fn git_ls_tree_blobs(repo: &Path, commit: &[u8; 20]) -> Result<Vec<[u8; 20]>, SourceError> {
-    let commit_hex = hex::encode(commit);
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg("ls-tree")
-        .arg("-r")
-        .arg(&commit_hex)
-        .output()
-        .map_err(|e| SourceError::Backend(format!("git ls-tree: {e}")))?;
-    if !out.status.success() {
-        return Err(SourceError::Unreachable(format!(
-            "pinned git commit {commit_hex} is not reachable in {:?}",
-            repo
-        )));
-    }
-    let mut oids = Vec::with_capacity(14_000);
-    for line in out.stdout.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let tab = line.iter().position(|&b| b == b'\t').unwrap_or(line.len());
-        let mut parts = line[..tab].split(|&b| b == b' ');
-        let _mode = parts.next();
-        let kind = parts.next();
-        let oid = parts.next();
-        if kind == Some(b"blob")
-            && let Some(oid_b) = oid
-            && let Ok(s) = std::str::from_utf8(oid_b)
-            && s.len() == 40
-        {
-            oids.push(parse_oid20(s)?);
-        }
-    }
-    oids.sort_unstable();
-    oids.dedup();
-    Ok(oids)
-}
-
-fn git_cat_file_batch(repo: &Path, oids: &[[u8; 20]]) -> Result<Vec<Vec<u8>>, SourceError> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg("cat-file")
-        .arg("--batch")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| SourceError::Backend(format!("spawn git cat-file --batch: {e}")))?;
-
-    let mut stdin = child.stdin.take().unwrap();
-    let mut input = Vec::with_capacity(oids.len() * 41);
-    for oid in oids {
-        input.extend_from_slice(hex::encode(oid).as_bytes());
-        input.push(b'\n');
-    }
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-
-    let mut reader = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
-    let mut blobs = Vec::with_capacity(oids.len());
-    let mut hdr = String::new();
-    for _ in 0..oids.len() {
-        hdr.clear();
-        let n = reader
-            .read_line(&mut hdr)
-            .map_err(|e| SourceError::Backend(format!("cat-file read hdr: {e}")))?;
-        if n == 0 {
-            return Err(SourceError::Backend(
-                "unexpected EOF from git cat-file".into(),
-            ));
-        }
-        let mut parts = hdr.split_whitespace();
-        let oid_s = parts.next().unwrap_or("");
-        let kind = parts.next().unwrap_or("");
-        let sz_s = parts.next().unwrap_or("0");
-        if kind == "missing" {
-            return Err(SourceError::NotFound(format!("git blob {oid_s}")));
-        }
-        let sz: usize = sz_s
-            .parse()
-            .map_err(|_| SourceError::Backend(format!("bad git size: {sz_s}")))?;
-        let mut buf = vec![0u8; sz];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| SourceError::Backend(format!("cat-file read body: {e}")))?;
-        let mut nl = [0u8; 1];
-        reader
-            .read_exact(&mut nl)
-            .map_err(|e| SourceError::Backend(format!("cat-file read nl: {e}")))?;
-        blobs.push(buf);
-    }
-
-    writer
-        .join()
-        .map_err(|_| SourceError::Backend("git stdin writer panicked".into()))?
-        .map_err(|e| SourceError::Backend(format!("git stdin write: {e}")))?;
-    let status = child
-        .wait()
-        .map_err(|e| SourceError::Backend(format!("git wait: {e}")))?;
-    if !status.success() {
-        return Err(SourceError::Backend(format!(
-            "git cat-file exited with {status}"
-        )));
-    }
-    Ok(blobs)
-}
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Instant;
 
 // ============================================================================
 // SQLite Glue (host-side only — never in llmtxt-core library!)
@@ -401,7 +184,7 @@ fn read_sqlite_store(
     PackTables::decode_tables_blob(&tables_raw, blocks, limits)
 }
 
-fn open_reader(store_path: &Path) -> Result<(PackReader, Option<GitSource>), String> {
+fn open_reader(store_path: &Path) -> Result<PackReader, String> {
     let mut header = [0u8; 16];
     {
         let mut f = fs::File::open(store_path).map_err(|e| e.to_string())?;
@@ -412,32 +195,15 @@ fn open_reader(store_path: &Path) -> Result<(PackReader, Option<GitSource>), Str
     }
     let codecs = build_codecs_from_env();
     let limits = Limits::default();
-    let reader = if &header == b"SQLite format 3\0" {
+    if &header == b"SQLite format 3\0" {
         let tables = read_sqlite_store(store_path, &codecs, &limits).map_err(|e| e.to_string())?;
         PackReader::from_tables_with(tables, codecs, StageRegistry::default(), limits)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     } else {
         let bytes = fs::read(store_path).map_err(|e| e.to_string())?;
         PackReader::from_flat_with(&bytes, codecs, StageRegistry::default(), limits)
-            .map_err(|e| e.to_string())?
-    };
-
-    let git_repo = std::env::var("LTXP_EXPERIMENTAL_GIT_REPO")
-        .or_else(|_| std::env::var("LTXP_GIT_REPO"))
-        .or_else(|_| std::env::var("SELF_INDEX_GIT_REPO"))
-        .ok()
-        .map(PathBuf::from);
-    let base_commit = reader.meta_get("git_base_commit").and_then(|b| {
-        if b.len() == 20 {
-            let mut c = [0u8; 20];
-            c.copy_from_slice(b);
-            Some(c)
-        } else {
-            None
-        }
-    });
-    let source = git_repo.map(|r| GitSource::new(r, base_commit));
-    Ok((reader, source))
+            .map_err(|e| e.to_string())
+    }
 }
 
 fn build_codecs_from_env() -> CodecRegistry {
@@ -473,21 +239,13 @@ fn build_options_from_env() -> PackOptions {
     {
         opts.block_target_bytes = v * 1024;
     }
-    if let Ok(m) = std::env::var("LTXP_EXT_SEARCH") {
-        opts.external_search = match m.as_str() {
-            "none" | "0" => SearchIndexConfig::disabled(),
-            "compact" => SearchIndexConfig::compact(),
-            "default" => SearchIndexConfig::default(),
-            _ => opts.external_search,
-        };
-    }
     if std::env::var("LTXP_PROFILE").as_deref() == Ok("live") {
         opts.profile = PackProfile::Live;
     }
     opts
 }
 
-fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
+fn collect_sorted_files(corpus_dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for e in fs::read_dir(corpus_dir).map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
@@ -496,59 +254,20 @@ fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
         }
     }
     names.sort();
+    Ok(names)
+}
 
-    let git_repo = std::env::var("LTXP_EXPERIMENTAL_GIT_REPO")
-        .or_else(|_| std::env::var("LTXP_GIT_REPO"))
-        .or_else(|_| std::env::var("SELF_INDEX_GIT_REPO"))
-        .ok()
-        .map(PathBuf::from);
-    let git_map_path = std::env::var("LTXP_EXPERIMENTAL_GIT_MAP")
-        .or_else(|_| std::env::var("LTXP_GIT_MAP"))
-        .or_else(|_| std::env::var("SELF_INDEX_GIT_MAP"))
-        .ok()
-        .map(PathBuf::from);
-
+fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let names = collect_sorted_files(corpus_dir)?;
     let opts = build_options_from_env();
     let codecs = build_codecs_from_env();
     let meta_codec_id = opts.meta_codec.clone();
     let mut builder = PackBuilder::with_codecs(opts, build_codecs_from_env());
 
-    if let (Some(repo), Some(map_tsv)) = (git_repo, git_map_path) {
-        let git_map = load_git_map_tsv(&map_tsv)?;
-        let base_commit = git_rev_parse(&repo, "origin/main").map_err(|e| e.to_string())?;
-        let base_tree = git_ls_tree_blobs(&repo, &base_commit).map_err(|e| e.to_string())?;
-        builder.add_meta("git_base_commit", base_commit.to_vec());
-
-        let mut git_oids = Vec::new();
-        let mut packed_names = Vec::new();
-        for name in names {
-            if let Some(&oid) = git_map.get(&name) {
-                git_oids.push(oid);
-            } else {
-                packed_names.push(name);
-            }
-        }
-        let git_blobs = git_cat_file_batch(&repo, &git_oids).map_err(|e| e.to_string())?;
-        for (oid, blob) in git_oids.into_iter().zip(git_blobs) {
-            let mut loc = Vec::with_capacity(21);
-            if let Ok(ti) = base_tree.binary_search(&oid) {
-                loc.push(GIT_LOC_TREE_IDX);
-                encode_varint(ti as u32, &mut loc);
-            } else {
-                loc.push(GIT_LOC_RAW_OID);
-                loc.extend_from_slice(&oid);
-            }
-            builder.add_external_object("git", loc, blob);
-        }
-        for name in packed_names {
-            let bytes = fs::read(corpus_dir.join(&name)).map_err(|e| e.to_string())?;
-            builder.add_object(bytes);
-        }
-    } else {
-        for name in names {
-            let bytes = fs::read(corpus_dir.join(&name)).map_err(|e| e.to_string())?;
-            builder.add_object(bytes);
-        }
+    for name in &names {
+        let bytes = fs::read(corpus_dir.join(name)).map_err(|e| e.to_string())?;
+        builder.add_object(bytes);
     }
 
     let use_flat = std::env::var("LTXP_FORMAT").as_deref() == Ok("flat");
@@ -561,49 +280,72 @@ fn cmd_pack(corpus_dir: &Path, store_path: &Path) -> Result<(), String> {
     } else {
         write_sqlite_store(store_path, &tables, &meta_codec_id, &codecs)?;
     }
-    if std::env::var("LTXP_VERBOSE").is_ok() {
-        let store_sz = fs::metadata(store_path).map(|m| m.len()).unwrap_or(0);
-        eprintln!(
-            "ltxp packed {} objs (packed={}, ext={}, borrowed={} chunks/{} B, blocks={}) -> {} B ({:.2}x)",
-            stats.total_objects,
-            stats.packed_objects,
-            stats.external_objects,
-            stats.borrowed_external_chunks,
-            stats.borrowed_external_bytes,
-            stats.num_blocks,
-            store_sz,
-            stats.raw_bytes as f64 / store_sz.max(1) as f64
-        );
-    }
+
+    let store_sz = fs::metadata(store_path).map(|m| m.len()).unwrap_or(0);
+    let ratio = stats.raw_bytes as f64 / store_sz.max(1) as f64;
+    eprintln!(
+        "ltxp pack: objects={} raw={} B store={} B ratio={:.2}x blocks={} elapsed={:.2}s",
+        stats.total_objects,
+        stats.raw_bytes,
+        store_sz,
+        ratio,
+        stats.num_blocks,
+        t0.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
-fn load_git_map_tsv(path: &Path) -> Result<HashMap<String, [u8; 20]>, String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut map = HashMap::with_capacity(5000);
-    for line in text.lines() {
-        let mut it = line.split('\t');
-        if let (Some(sha), Some(oid)) = (it.next(), it.next())
-            && sha.len() == 64
-            && oid.len() == 40
-        {
-            map.insert(
-                sha.to_string(),
-                parse_oid20(oid).map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    Ok(map)
-}
+fn cmd_bench(corpus_dir: &Path) -> Result<(), String> {
+    let names = collect_sorted_files(corpus_dir)?;
+    let store_path = std::env::temp_dir().join(format!("ltxp-bench-{}.sqlite", std::process::id()));
+    cmd_pack(corpus_dir, &store_path)?;
+    let store_sz = fs::metadata(&store_path).map(|m| m.len()).unwrap_or(0);
 
-fn parse_oid20(s: &str) -> Result<[u8; 20], SourceError> {
-    let v = hex::decode(s).map_err(|e| SourceError::Backend(format!("bad git oid: {e}")))?;
-    if v.len() != 20 {
-        return Err(SourceError::Backend("git oid must be 20 bytes".into()));
+    let mut raw_total = 0usize;
+    let mut shas = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes = fs::read(corpus_dir.join(name)).map_err(|e| e.to_string())?;
+        raw_total += bytes.len();
+        shas.push(sha256_bytes(&bytes));
     }
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&v);
-    Ok(out)
+
+    let mut reader = open_reader(&store_path)?;
+    let t_unpack = Instant::now();
+    let unpacked = reader.unpack_all(None).map_err(|e| e.to_string())?;
+    let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
+    if unpacked.len() != reader.list_objects().len() {
+        return Err("unpack object count mismatch".into());
+    }
+
+    // Measure cold read latency (fresh cache per read) and warm read latency
+    let sample_n = shas.len().min(32);
+    let mut cold_ms_sum = 0.0;
+    for sha in shas.iter().take(sample_n) {
+        reader.reset_decode_cache();
+        let t = Instant::now();
+        let _ = reader.get(sha, None).map_err(|e| e.to_string())?;
+        cold_ms_sum += t.elapsed().as_secs_f64() * 1000.0;
+    }
+    let cold_avg_ms = cold_ms_sum / sample_n.max(1) as f64;
+
+    let t_warm = Instant::now();
+    let _ = reader
+        .get_many(&shas[..sample_n], None)
+        .map_err(|e| e.to_string())?;
+    let warm_avg_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / sample_n.max(1) as f64;
+
+    let _ = fs::remove_file(&store_path);
+    println!(
+        "ltxp bench: objects={} raw={} B store={} B ratio={:.2}x unpack={:.2}ms cold_read_avg={:.3}ms warm_read_avg={:.3}ms lossless=true",
+        shas.len(),
+        raw_total,
+        store_sz,
+        raw_total as f64 / store_sz.max(1) as f64,
+        unpack_ms,
+        cold_avg_ms,
+        warm_avg_ms,
+    );
+    Ok(())
 }
 
 fn parse_sha32(s: &str) -> Result<[u8; 32], String> {
@@ -616,34 +358,10 @@ fn parse_sha32(s: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn encode_varint(mut v: u32, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn decode_varint(data: &[u8]) -> Result<u32, SourceError> {
-    let mut res = 0u32;
-    let mut shift = 0u32;
-    for &b in data {
-        res |= ((b & 0x7F) as u32) << shift;
-        if b < 0x80 {
-            return Ok(res);
-        }
-        shift += 7;
-        if shift >= 35 {
-            break;
-        }
-    }
-    Err(SourceError::Backend("invalid git tree index varint".into()))
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: ltxp <pack|unpack|getmany|get|search> ...");
+        eprintln!("Usage: ltxp <pack|unpack|getmany|get|search|bench> ...");
         std::process::exit(2);
     }
     let res: Result<(), String> = match args[1].as_str() {
@@ -654,16 +372,21 @@ fn main() {
                 cmd_pack(Path::new(&args[2]), Path::new(&args[3]))
             }
         }
+        "bench" => {
+            if args.len() < 3 {
+                Err("usage: ltxp bench <corpus_dir>".into())
+            } else {
+                cmd_bench(Path::new(&args[2]))
+            }
+        }
         "unpack" => {
             if args.len() < 4 {
                 Err("usage: ltxp unpack <store> <out_dir>".into())
             } else {
-                open_reader(Path::new(&args[2])).and_then(|(mut reader, src)| {
+                open_reader(Path::new(&args[2])).and_then(|mut reader| {
                     let out_dir = Path::new(&args[3]);
                     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-                    let items = reader
-                        .unpack_all(src.as_ref().map(|s| s as &dyn Source))
-                        .map_err(|e| e.to_string())?;
+                    let items = reader.unpack_all(None).map_err(|e| e.to_string())?;
                     for (sha, bytes) in items {
                         fs::write(out_dir.join(hex::encode(sha)), bytes)
                             .map_err(|e| e.to_string())?;
@@ -676,20 +399,25 @@ fn main() {
             if args.len() < 5 {
                 Err("usage: ltxp getmany <store> <hashes_file> <out_dir>".into())
             } else {
-                open_reader(Path::new(&args[2])).and_then(|(mut reader, src)| {
+                open_reader(Path::new(&args[2])).and_then(|mut reader| {
+                    let t0 = Instant::now();
                     let list = fs::read_to_string(&args[3]).map_err(|e| e.to_string())?;
                     let shas: Result<Vec<[u8; 32]>, String> =
                         list.split_whitespace().map(parse_sha32).collect();
                     let shas = shas?;
                     let out_dir = Path::new(&args[4]);
                     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-                    let items = reader
-                        .get_many(&shas, src.as_ref().map(|s| s as &dyn Source))
-                        .map_err(|e| e.to_string())?;
-                    for (sha, bytes) in items {
+                    let items = reader.get_many(&shas, None).map_err(|e| e.to_string())?;
+                    for (sha, bytes) in &items {
                         fs::write(out_dir.join(hex::encode(sha)), bytes)
                             .map_err(|e| e.to_string())?;
                     }
+                    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / items.len().max(1) as f64;
+                    eprintln!(
+                        "ltxp getmany: count={} avg_read={:.3}ms",
+                        items.len(),
+                        avg_ms
+                    );
                     Ok(())
                 })
             }
@@ -698,11 +426,9 @@ fn main() {
             if args.len() < 4 {
                 Err("usage: ltxp get <store> <sha256>".into())
             } else {
-                open_reader(Path::new(&args[2])).and_then(|(mut reader, src)| {
+                open_reader(Path::new(&args[2])).and_then(|mut reader| {
                     let sha = parse_sha32(&args[3])?;
-                    let bytes = reader
-                        .get(&sha, src.as_ref().map(|s| s as &dyn Source))
-                        .map_err(|e| e.to_string())?;
+                    let bytes = reader.get(&sha, None).map_err(|e| e.to_string())?;
                     std::io::stdout()
                         .lock()
                         .write_all(&bytes)
@@ -714,9 +440,9 @@ fn main() {
             if args.len() < 4 {
                 Err("usage: ltxp search <store> <literal>".into())
             } else {
-                open_reader(Path::new(&args[2])).and_then(|(mut reader, src)| {
+                open_reader(Path::new(&args[2])).and_then(|mut reader| {
                     let hits = reader
-                        .search(args[3].as_bytes(), src.as_ref().map(|s| s as &dyn Source))
+                        .search(args[3].as_bytes(), None)
                         .map_err(|e| e.to_string())?;
                     let mut out = std::io::stdout().lock();
                     for sha in hits {

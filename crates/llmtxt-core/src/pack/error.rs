@@ -197,6 +197,14 @@ pub struct Limits {
     pub max_unwrap_expanded: usize,
     /// Maximum distinct blocks a single read operation may decompress (default: 64).
     pub max_blocks_per_read: usize,
+    /// Cumulative allocation budget charged across open/read operations (default: 256 MiB).
+    pub max_total_alloc: usize,
+    /// Maximum total object slices across all objects in a pack (default: 65,536).
+    pub max_total_object_slices: usize,
+    /// Maximum combined byte size of `PackReader` block and chunk caches (default: 64 MiB).
+    pub max_cache_bytes: usize,
+    /// Maximum memory in bytes an `xz/1` stream decoder may allocate (default: 128 MiB).
+    pub max_xz_decoder_mem: u64,
 }
 
 impl Default for Limits {
@@ -211,6 +219,10 @@ impl Default for Limits {
             max_unwrap_depth: 4,
             max_unwrap_expanded: 32 * 1024 * 1024,
             max_blocks_per_read: 64,
+            max_total_alloc: 256 * 1024 * 1024,
+            max_total_object_slices: 65_536,
+            max_cache_bytes: 64 * 1024 * 1024,
+            max_xz_decoder_mem: 128 * 1024 * 1024,
         }
     }
 }

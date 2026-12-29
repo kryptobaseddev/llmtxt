@@ -237,7 +237,7 @@ impl PackReader {
         Ok(out)
     }
 
-    fn reconstruct_object_bounded(
+    pub(crate) fn reconstruct_object_bounded(
         &mut self,
         idx: usize,
         source: Option<&dyn Source>,
@@ -284,6 +284,8 @@ impl PackReader {
         }
 
         let mut touched_blocks: HashSet<u32> = HashSet::new();
+        let mut total_slice_bytes = 0usize;
+        let max_slices_total = limits.max_object_len.min(limits.max_total_alloc);
         let mut slices: Vec<Vec<u8>> = Vec::with_capacity(obj.slice_chunks.len());
         for sl in &obj.slice_chunks {
             let mut buf = Vec::new();
@@ -301,6 +303,12 @@ impl PackReader {
                             return Err(PackError::AllocationLimitExceeded("max_blocks_per_read"));
                         }
                         let dec = self.get_decoded_chunk_bounded(cid, limits)?;
+                        total_slice_bytes = total_slice_bytes
+                            .checked_add(dec.len())
+                            .ok_or(PackError::AllocationLimitExceeded("reconstructed slices"))?;
+                        if total_slice_bytes > max_slices_total {
+                            return Err(PackError::AllocationLimitExceeded("reconstructed slices"));
+                        }
                         buf.extend_from_slice(dec);
                     }
                     ChunkRef::BorrowedExternal {
@@ -319,18 +327,21 @@ impl PackReader {
                         let part = gblob
                             .get(s..e)
                             .ok_or(PackError::OutOfRangeOrdinal("borrowed slice out of bounds"))?;
+                        total_slice_bytes = total_slice_bytes
+                            .checked_add(part.len())
+                            .ok_or(PackError::AllocationLimitExceeded("reconstructed slices"))?;
+                        if total_slice_bytes > max_slices_total {
+                            return Err(PackError::AllocationLimitExceeded("reconstructed slices"));
+                        }
                         buf.extend_from_slice(part);
                     }
-                }
-                if buf.len() > limits.max_object_len {
-                    return Err(PackError::AllocationLimitExceeded("reconstructed slice"));
                 }
             }
             slices.push(buf);
         }
 
         let restored = if let Some(ref tree) = obj.unwrap_tree {
-            let mut budget = limits.max_unwrap_expanded.saturating_mul(2);
+            let mut budget = limits.max_unwrap_expanded.min(limits.max_total_alloc);
             tree.reconstruct(&slices, limits, 0, &mut budget)?
         } else {
             slices.into_iter().next().unwrap_or_default()

@@ -39,6 +39,8 @@ pub mod wrt;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_security;
+#[cfg(test)]
 mod tests_t868;
 #[cfg(test)]
 mod tests_t875;
