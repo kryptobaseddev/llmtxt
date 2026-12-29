@@ -1,3 +1,4 @@
+import { withRlsContext, type RlsContext } from '../db/rls.js';
 import { setImmediate } from 'node:timers/promises';
 import { and, eq, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { db, dbDriver, schema } from '../db/index.js';
@@ -63,7 +64,7 @@ export function pendingRows(documentId: string, sectionId: string, tx = db, idsO
 
 /** Only isolate an individual bad input. Base, storage and export errors must still abort. */
 export async function replayUpdates(
-  documentId: string, sectionId: string, base: Buffer, rows: UpdateRow[], incoming?: UpdateRow,
+  documentId: string, sectionId: string, base: Buffer, rows: UpdateRow[], actor: RlsContext, incoming?: UpdateRow,
 ) {
   let state = base;
   const applied: UpdateRow[] = [];
@@ -114,9 +115,9 @@ export async function replayUpdates(
 
   if (invalid.length) {
     const u = schema.sectionCrdtUpdates;
-    const marked = await db.update(u).set({ pendingHash: QUARANTINED }).where(and(
+    const marked = await withRlsContext(db, actor, async (tx: typeof db) => tx.update(u).set({ pendingHash: QUARANTINED }).where(and(
       eq(u.documentId, documentId), eq(u.sectionId, sectionId), replayable(), inArray(u.id, invalid.map(r => r.id)),
-    )).returning({ id: u.id });
+    )).returning({ id: u.id }));
     if (marked.length) {
       crdtQuarantinedTotal.inc(marked.length);
       logger.error({ documentId, sectionId, count: marked.length, firstId: marked[0].id }, 'Quarantined CRDT update rows');
@@ -127,10 +128,10 @@ export async function replayUpdates(
   const unresolved = remaining.filter(row => row !== incoming);
   if (unresolved.length) {
     const u = schema.sectionCrdtUpdates;
-    const archived = await db.update(u).set({ pendingHash: ARCHIVED }).where(and(
+    const archived = await withRlsContext(db, actor, async (tx: typeof db) => tx.update(u).set({ pendingHash: ARCHIVED }).where(and(
       eq(u.documentId, documentId), eq(u.sectionId, sectionId), pastDeadline(),
       ne(u.pendingHash, QUARANTINED), ne(u.pendingHash, ARCHIVED), inArray(u.id, unresolved.map(r => r.id)),
-    )).returning({ id: u.id });
+    )).returning({ id: u.id }));
     if (archived.length) {
       logger.warn({ documentId, sectionId, count: archived.length, firstId: archived[0].id },
         'CRDT active retry window expired, retaining updates for compaction');

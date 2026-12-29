@@ -16,8 +16,9 @@
  *   The timer is a `setInterval` — automatically stops when process exits.
  */
 
+import { withRlsContext } from '../db/rls.js';
 import { db, dbDriver } from '../db/index.js';
-import { compactSection } from '../crdt/compaction.js';
+import { compactSection, maintenance } from '../crdt/compaction.js';
 import { RETENTION_MS } from '../crdt/replay.js';
 import { sql } from 'drizzle-orm';
 
@@ -44,7 +45,7 @@ async function runCompaction(): Promise<void> {
     // Criteria: count > MAX_UPDATES_PER_SECTION OR min(created_at) < 7 days ago
     const cutoffDate = new Date(Date.now() - RETENTION_MS);
 
-    const candidateQuery = await db.execute(sql`
+    const candidateQuery = await withRlsContext(db, maintenance, async (tx: typeof db) => tx.execute(sql`
       SELECT
         document_id,
         section_id,
@@ -56,7 +57,7 @@ async function runCompaction(): Promise<void> {
       GROUP BY document_id, section_id
       HAVING COUNT(*) > ${MAX_UPDATES_PER_SECTION}
          OR MIN(created_at) < ${cutoffDate.toISOString()}
-    `);
+    `));
 
     // drizzle-orm/postgres-js db.execute() returns the rows array directly
     // (not a { rows: [...] } wrapper). Cast accordingly.

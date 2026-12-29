@@ -58,11 +58,14 @@
  * WS state machine / auth / upgrade logic is unchanged from T195/T197.
  */
 
+import { readDocument, readState } from '../crdt/access.js';
+import { db } from '../db/index.js';
+import { withRlsContext } from '../db/rls.js';
 import { hashBlob } from "llmtxt";
 import type { FastifyInstance } from "fastify";
 import { auth } from "../auth.js";
 import { loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
-import { compactSection } from "../crdt/compaction.js";
+import { compactSection, maintenance } from "../crdt/compaction.js";
 import { InvalidCrdtUpdate, pendingRows, replayUpdates, reportPending } from "../crdt/replay.js";
 import {
 	crdt_diff_update,
@@ -144,7 +147,7 @@ function queueFrames(socket: { on(event: "message", fn: (raw: Buffer) => void): 
 			return;
 		}
 		const handle = receive;
-		const tail = (sectionTails.get(key) ?? Promise.resolve()).then(() => handle(raw))
+		const tail: Promise<void> = (sectionTails.get(key) ?? Promise.resolve()).then(() => handle(raw))
 			.catch(() => socket.close(4500, "CRDT frame failed"))
 			.finally(() => {
 				queued--;
@@ -374,7 +377,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 			const wantsWrite = requestedSubprotocol.includes(SUBPROTOCOL);
 
 			// Fetch document via backendCore to verify existence and ownership
-			const docRecord = await app.backendCore.getDocumentBySlug(slug);
+			const docRecord = await readDocument(app, slug, user.id);
 
 			if (!docRecord) {
 				socket.send(
@@ -403,14 +406,16 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 			// they don't own and receive live delta updates via the fanout mechanism.
 
 			// ── Load section state via backendCore ────────────────────────────────
-			const crdtState = await app.backendCore.getCrdtState(slug, sid);
-			const rows = await pendingRows(slug, sid);
-			const replay = await replayUpdates(slug, sid, Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows);
+			const actor = { userId: user.id };
+			const crdtState = await readState(app, slug, sid, actor);
+			const rows = await withRlsContext(db, actor, async (tx: typeof db) => pendingRows(slug, sid, tx));
+			const replay = await replayUpdates(slug, sid, Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows, actor);
 			let serverState = replay.state;
 			const unresolved = replay.pending.length;
 			if (unresolved) reportPending(slug, sid, unresolved);
 
 			// ── Register session ───────────────────────────────────────────────────
+			if (socket.readyState >= 2) return;
 			const sessionEntry: SessionEntry = {
 				socket: socket as unknown as {
 					send(data: Buffer): void;
@@ -578,7 +583,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 
 				// Trigger compaction check (deferred — don't block close)
 				setTimeout(() => {
-					void triggerCompactionIfNeeded(slug, sid, app);
+					void triggerCompactionIfNeeded(slug, sid);
 				}, 100);
 			});
 		},
@@ -592,18 +597,12 @@ const CRDT_COMPACT_THRESHOLD = 100;
 async function triggerCompactionIfNeeded(
 	documentId: string,
 	sectionId: string,
-	app: FastifyInstance,
 ): Promise<void> {
 	// Don't compact while other sessions are active
 	if (hasSectionSessions(documentId, sectionId)) return;
 
 	try {
-		const state = await app.backendCore.getCrdtState(documentId, sectionId);
-		if (!state) return;
-
-		// Check compaction threshold via raw schema query — backendCore.getCrdtState
-		// doesn't expose clock. We load it directly from the persistence helper.
-		const stateRow = await loadSectionState(documentId, sectionId);
+		const stateRow = await loadSectionState(documentId, sectionId, maintenance);
 		if (!stateRow || stateRow.clock < CRDT_COMPACT_THRESHOLD) return;
 
 		// Trigger compaction for this specific section

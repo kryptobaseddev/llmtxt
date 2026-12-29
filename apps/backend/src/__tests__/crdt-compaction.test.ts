@@ -43,6 +43,22 @@ before(async () => {
   ];
   statements.push(`INSERT INTO section_crdt_updates(id,document_id,section_id,update_blob,seq,client_id,created_at)
      VALUES ('00000000-0000-0000-0000-000000000001','doc','legacy',${pg ? "decode('616263','hex')" : "X'616263'"},1,'legacy',${pg ? 'now()' : '0'})`);
+  if (pg) {
+    statements.push(
+      'CREATE TABLE documents (id text PRIMARY KEY, slug text, owner_id text, visibility text)',
+      "INSERT INTO documents VALUES ('d','doc','owner','private')",
+      'CREATE TABLE document_roles (document_id text, user_id text)',
+      "INSERT INTO document_roles VALUES ('d','viewer')",
+      'CREATE TABLE document_orgs (document_id text, org_id text)',
+      'CREATE TABLE org_members (org_id text, user_id text)',
+    );
+    // Exercise the real visibility policies, including their cross-table lookups.
+    for (const name of ['20260418220000_rls_documents', '20260418250000_rls_crdt_tables', '20260418260000_rls_remaining_tables']) {
+      const file = new URL(`../db/migrations-pg/${name}/migration.sql`, import.meta.url);
+      statements.push(...readFileSync(file, 'utf8').split('--> statement-breakpoint').filter(stmt =>
+        /(?:ALTER TABLE|ON) (?:documents|document_roles|section_crdt_states|section_crdt_updates)\b/.test(stmt)));
+    }
+  }
   const migration = new URL(`../db/migrations${pg ? '-pg' : ''}/20261228000000_crdt_pending/migration.sql`, import.meta.url);
   statements.push(...readFileSync(migration, 'utf8').split('--> statement-breakpoint'));
   for (const statement of statements) {
@@ -377,4 +393,42 @@ it('expires a full active queue without losing rows and heals them on periodic r
   const { text } = await read(sid);
   for (let i = 0; i < old.length; i++) assert.ok(text.includes('old' + i));
   assert.ok(text.includes('fresh'));
+});
+
+if (pg) it('writes and prunes under NOBYPASSRLS and rolls back an invisible delete', async t => {
+  const role = namespace + '_writer';
+  const scoped = db.transaction.bind(db);
+  const { readDocument } = await import('../crdt/access.js');
+  const app = {} as FastifyInstance;
+  await db.execute(sql.raw(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS`));
+  try {
+    await db.execute(sql.raw(`GRANT USAGE ON SCHEMA ${namespace} TO ${role}`));
+    await db.execute(sql.raw(`GRANT SELECT ON ALL TABLES IN SCHEMA ${namespace} TO ${role}`));
+    await db.execute(sql.raw(`GRANT INSERT, UPDATE, DELETE ON section_crdt_states, section_crdt_updates TO ${role}`));
+    t.mock.method(db, 'transaction', (run: (tx: typeof db) => Promise<unknown>) =>
+      scoped(async (tx: typeof db) => {
+        await tx.execute(sql.raw(`SET LOCAL ROLE ${role}`));
+        const [who] = await tx.execute(sql`SELECT current_user AS name`);
+        assert.equal(who.name, role);
+        return run(tx);
+      }));
+    assert.equal(await readDocument(app, 'doc', 'outsider'), undefined);
+    assert.equal((await readDocument(app, 'doc', 'viewer')).ownerId, 'owner');
+    await persistCrdtUpdate('doc', 'rls', base, 'owner');
+    assert.equal(await loadSectionState('doc', 'rls', { userId: 'outsider' }), null);
+    await assert.rejects(persistCrdtUpdate('doc', 'rls', b, 'outsider'));
+    const child = crdt_make_incremental_update(crdt_apply_update(base, a), ' child');
+    await assert.rejects(persistCrdtUpdate('doc', 'rls', child, 'owner'), PendingCrdtUpdate);
+    const result = await persistCrdtUpdate('doc', 'rls', a, 'owner');
+    assert.equal(crdt_get_text(result.newState), 'original edit-A child');
+    assert.equal(await compactSection('doc', 'rls'), 2);
+    await seed('no-delete', [a]);
+    await db.execute(sql.raw('DROP POLICY rls_section_crdt_updates_delete ON section_crdt_updates'));
+    await assert.rejects(compactSection('doc', 'no-delete'), /prune expected 1 rows, deleted 0/);
+    assert.deepEqual(await read('no-delete'), { text: 'original', clock: 1, pending: 1 });
+    assert.deepEqual(await retained('no-delete'), [a]);
+  } finally {
+    await db.execute(sql.raw(`DROP OWNED BY ${role}`));
+    await db.execute(sql.raw(`DROP ROLE ${role}`));
+  }
 });

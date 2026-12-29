@@ -14,10 +14,14 @@
  *  - CRDT_COMPACT_IDLE_MS   (default 30000) — used by the periodic job
  */
 
+import { withRlsContext } from '../db/rls.js';
 import { and, eq, isNotNull, lt, or } from 'drizzle-orm';
 import { db, dbDriver, schema } from '../db/index.js';
 import { loadSectionState } from './persistence.js';
 import { checkStored, pastDeadline, replayable, replayUpdates, reportPending, sectionLock, verifiedPrune, type UpdateRow } from './replay.js';
+
+// Trusted maintenance only. Never use this context for client reads or writes.
+export const maintenance = { userId: '', isAdmin: true } as const;
 
 export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOLD ?? '100', 10);
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
@@ -29,16 +33,16 @@ export async function compactSection(
   const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
   const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
   const log = and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId));
-  const current = await loadSectionState(documentId, sectionId);
+  const current = await loadSectionState(documentId, sectionId, maintenance);
   if (!current) return 0;
 
-  const rows: UpdateRow[] = await db.select().from(updates).where(and(log, replayable(),
+  const rows: UpdateRow[] = await withRlsContext(db, maintenance, async (tx: typeof db) => tx.select().from(updates).where(and(log, replayable(),
     beforeSeq === undefined ? undefined : or(
       lt(updates.seq, dbDriver === 'postgres' ? beforeSeq : Number(beforeSeq)),
       and(isNotNull(updates.pendingHash), pastDeadline()),
     ),
-  )).orderBy(updates.seq);
-  const { state, applied, pending } = await replayUpdates(documentId, sectionId, current.crdtState, rows);
+  )).orderBy(updates.seq));
+  const { state, applied, pending } = await replayUpdates(documentId, sectionId, current.crdtState, rows, maintenance);
   if (pending.length) reportPending(documentId, sectionId, pending.length);
   if (!applied.length) return 0;
 
@@ -56,7 +60,7 @@ export async function compactSection(
     row?.clock === current.clock && current.crdtState.equals(row.crdtState);
 
   if (dbDriver === 'postgres') {
-    return db.transaction(async (tx: typeof db) => {
+    return withRlsContext(db, maintenance, async (tx: typeof db) => {
       await tx.execute(sectionLock(documentId, sectionId));
       const [row] = await read(tx);
       if (!unchanged(row)) return 0;

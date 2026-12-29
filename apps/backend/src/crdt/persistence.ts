@@ -1,3 +1,4 @@
+import { withRlsContext, type RlsContext } from '../db/rls.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { hashBlob } from 'llmtxt';
 import { db, dbDriver, schema } from '../db/index.js';
@@ -34,15 +35,16 @@ export async function persistCrdtUpdate(
   documentId: string, sectionId: string, updateBlob: Buffer, clientId: string,
 ): Promise<PersistResult> {
   if (!updateBlob.length) throw new Error('Empty CRDT update');
+  const actor = { userId: clientId };
   const key = { documentId, sectionId };
   const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
   const log = and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId));
 
   for (let attempt = 0; attempt < 8; attempt++) {
-    const base = (await loadSectionState(documentId, sectionId))?.crdtState;
-    const retained: UpdateRow[] = await pendingRows(documentId, sectionId);
+    const base = (await loadSectionState(documentId, sectionId, actor))?.crdtState;
+    const retained: UpdateRow[] = await withRlsContext(db, actor, async (tx: typeof db) => pendingRows(documentId, sectionId, tx));
     const incoming: UpdateRow = { id: crypto.randomUUID(), updateBlob, pendingHash: null };
-    const { state, applied } = await replayUpdates(documentId, sectionId, base ?? Buffer.alloc(0), retained, incoming);
+    const { state, applied } = await replayUpdates(documentId, sectionId, base ?? Buffer.alloc(0), retained, actor, incoming);
     const newState = state.length ? state : crdt_new_doc();
     const deferred = !applied.includes(incoming);
     const verified = applied.filter(row => row !== incoming).map(row => row.id);
@@ -80,7 +82,7 @@ export async function persistCrdtUpdate(
     const prune = (tx: typeof db) => verifiedPrune(tx, documentId, sectionId, verified);
 
     const seq = dbDriver === 'postgres'
-      ? await db.transaction(async (tx: typeof db) => {
+      ? await withRlsContext(db, actor, async (tx: typeof db) => {
           await tx.execute(sectionLock(documentId, sectionId));
           const [current] = await read(tx);
           if (!unchanged(current?.crdtState, await pendingRows(documentId, sectionId, tx, true))) return;
@@ -132,12 +134,13 @@ export async function persistCrdtUpdate(
 export async function loadSectionState(
   documentId: string,
   sectionId: string,
+  actor: RlsContext = { userId: '' },
 ): Promise<{ crdtState: Buffer; clock: number; updatedAt: Date | null } | null> {
   const states = schema.sectionCrdtStates;
-  const [row] = await db.select({
+  const [row] = await withRlsContext(db, actor, async (tx: typeof db) => tx.select({
     crdtState: states.crdtState, clock: states.clock, updatedAt: states.updatedAt,
   }).from(states)
-    .where(and(eq(states.documentId, documentId), eq(states.sectionId, sectionId))).limit(1);
+    .where(and(eq(states.documentId, documentId), eq(states.sectionId, sectionId))).limit(1));
   if (!row) return null;
   return {
     crdtState: Buffer.from(row.crdtState), clock: row.clock,

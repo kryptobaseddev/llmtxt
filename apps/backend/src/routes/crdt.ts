@@ -34,6 +34,7 @@
  * connection management) that stays in apps/backend.
  */
 
+import { readDocument, readState } from '../crdt/access.js';
 import type { FastifyInstance } from 'fastify';
 import { PendingCrdtUpdate } from '../crdt/persistence.js';
 import { InvalidCrdtUpdate } from '../crdt/replay.js';
@@ -57,12 +58,12 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
       const { slug, sid } = request.params;
 
       // Verify document exists
-      const doc = await request.server.backendCore.getDocumentBySlug(slug);
+      const doc = await readDocument(request.server, slug, request.user!.id);
       if (!doc) {
         return reply.status(404).send({ error: 'Not Found', message: 'Document not found' });
       }
 
-      const state = await request.server.backendCore.getCrdtState(slug, sid);
+      const state = await readState(request.server, slug, sid, { userId: request.user!.id });
       if (!state) {
         return reply.status(503).send({
           error: 'Service Unavailable',
@@ -99,7 +100,7 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
       }
 
       // Verify document exists and check ownership
-      const doc = await request.server.backendCore.getDocumentBySlug(slug);
+      const doc = await readDocument(request.server, slug, request.user!.id);
       if (!doc) {
         return reply.status(404).send({ error: 'Not Found', message: 'Document not found' });
       }
@@ -159,7 +160,7 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
       }
 
       // Check section exists (503 if not yet initialized)
-      const existingState = await request.server.backendCore.getCrdtState(slug, sid);
+      const existingState = await readState(request.server, slug, sid, { userId: request.user!.id });
       if (!existingState) {
         return reply.status(503).send({
           error: 'Service Unavailable',
