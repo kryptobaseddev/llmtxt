@@ -99,8 +99,8 @@
   ],
   "scripts": {
     "build": "tsc && cp -r src/local/migrations dist/local/migrations",
-    "build:wasm": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target nodejs --out-dir ../../packages/llmtxt/wasm --features crdt --locked && rm -f ../../packages/llmtxt/wasm/.gitignore\"",
-    "build:wasm-web": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target web --out-dir ../../packages/llmtxt/wasm-web --locked && rm -f ../../packages/llmtxt/wasm-web/.gitignore\"",
+    "build:wasm": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target nodejs --out-dir ../../packages/llmtxt/wasm --features crdt,pack --locked && rm -f ../../packages/llmtxt/wasm/.gitignore\"",
+    "build:wasm-web": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target web --out-dir ../../packages/llmtxt/wasm-web --features pack --locked && rm -f ../../packages/llmtxt/wasm-web/.gitignore\"",
     "build:fixtures": "rm -rf fixtures && mkdir fixtures && cp -R ../../crates/llmtxt-core/src/lmd/fixtures fixtures/lmd",
     "build:all": "pnpm run build:wasm && pnpm run build:wasm-web && pnpm run build:fixtures && pnpm run build",
     "dev": "tsc --watch",

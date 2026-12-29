@@ -34,6 +34,8 @@ pub mod search;
 pub mod stage;
 pub mod tables;
 pub mod unwrap;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 pub mod wrt;
 
 #[cfg(test)]
