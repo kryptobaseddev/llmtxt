@@ -33,6 +33,10 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo test --features pack-full --lib pack::tests -- --nocapture
 
+      - name: Run pack_bench tests (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo test --features pack-full --example pack_bench
+
       - name: Run pack tests (pack, zstd-only)
         working-directory: crates/llmtxt-core
         run: cargo test --no-default-features --features pack --lib pack::tests

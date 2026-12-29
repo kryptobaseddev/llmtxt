@@ -101,7 +101,7 @@ pub(crate) fn resolve_fragment(source: &str, frag: &str) -> Option<Span> {
     if let Some((_, _, span)) = sections.into_iter().find(|(id, _, _)| id == frag) {
         return Some(span);
     }
-    let doc = super::scan::scan(source);
+    let mut doc = super::scan::scan(source);
     if let Some(blk) = doc.blocks.iter().find(|b| b.id == frag) {
         return Some(blk.span.clone());
     }
@@ -119,9 +119,10 @@ pub(crate) fn resolve_fragment(source: &str, frag: &str) -> Option<Span> {
     if let Some(rest) = frag.strip_prefix("h-")
         && !rest.is_empty()
         && !rest.contains('~')
-        && let Some(span) = fragment_span(&frags, rest)
     {
-        return Some(span.clone());
+        // Search headings only: a section id such as `s0` must not shadow a heading's title.
+        doc.sections.clear();
+        return fragment_span(&doc.fragments(source.len()), rest).cloned();
     }
     None
 }

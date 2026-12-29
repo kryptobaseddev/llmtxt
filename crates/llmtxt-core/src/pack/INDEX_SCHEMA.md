@@ -255,5 +255,6 @@ A valid structural address always wins over a matching heading title. To read th
 | `#c0` | First chunk | `#h-c0` |
 | `#s1` | First section starting with `## ` | `#h-s1` |
 | `#b0` | First top-level block | `#h-b0` |
+| `#s0` | Text before the first `## ` | `#h-s0` |
 
-Chunk and block numbers start at zero. Section numbers start at one, with `#s0` reserved for the optional preamble. Duplicate section slugs take suffixes in source order, starting with `~2` (for example, `#h-s1~2`).
+Chunk and block numbers start at zero. Section numbers start at one, and `#s0` is the text before the first `## `, if there is any. `#h-<slug>` finds a heading of any level. If a document has no such section or block, `#s<n>` and `#b<n>` fall back to a heading with that slug. `#c<n>` never does: every `c` followed by digits is a chunk address. Duplicate section slugs take suffixes in source order, starting with `~2` (for example, `#h-s1~2`).

@@ -142,6 +142,40 @@ fn t903_documented_heading_escapes_preserve_structural_addresses() {
 }
 
 #[test]
+fn t903_heading_escape_skips_section_ids_and_reports_missing_headings() {
+    let read = |text: &str, fragment: &str| {
+        let (web, mut reader) = fragment_fixture(text);
+        let addr = format!("T875/alpha#{fragment}");
+        let limits = Limits::default();
+        let res = read_address(&web, &mut reader, &addr, 4096, None, None, &limits);
+        (res.stop_reason, String::from_utf8(res.bytes).unwrap())
+    };
+    let found = |text: &str| (StopReason::Complete, text.to_string());
+
+    for heading in ["# s0\nB\n", "### s0\nB\n"] {
+        let text = format!("Intro\n{heading}## Next\nC\n");
+        let end = if heading.starts_with("# ") {
+            "## Next\nC\n"
+        } else {
+            ""
+        };
+        assert_eq!(read(&text, "h-s0"), found(&format!("{heading}{end}")));
+        assert_eq!(read(&text, "s0"), found(&format!("Intro\n{heading}")));
+    }
+    let text = "Intro\n## a\nA\n# h-a\nB\n";
+    assert_eq!(read(text, "h-h-a"), found("# h-a\nB\n"));
+
+    // No such heading: never the opening text instead.
+    assert_eq!(read("Intro\n## Next\nC\n", "h-s0").0, StopReason::NotFound);
+    // Without an opening text or a ninth section, the plain form reaches the heading.
+    assert_eq!(read("## s0\nA\n", "s0"), found("## s0\nA\n"));
+    assert_eq!(read("## s9\nA\n", "s9"), found("## s9\nA\n"));
+    // A chunk address never falls back to a heading.
+    assert_eq!(read("## c5\nA\n", "c5").0, StopReason::NotFound);
+    assert_eq!(read("## c5\nA\n", "h-c5"), found("## c5\nA\n"));
+}
+
+#[test]
 fn t903_maps_reject_another_pack_before_listing_documents() {
     let (web, _) = fragment_fixture("Private contents.");
     let (_, reader) = fragment_fixture("Same id in another pack.");
