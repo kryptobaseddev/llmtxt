@@ -1,0 +1,44 @@
+{
+  "harness_verified": false,
+  "mode": "live-git",
+  "asset_bytes": 0,
+  "pack_seconds": 39.22682237497065,
+  "sqlite_bytes": 1767424,
+  "blocks": [
+    {
+      "method": "zstd-dict",
+      "objects": 678,
+      "template_bytes": 56583192,
+      "payload_bytes": 807429,
+      "load_seconds": 2.4283557499875315,
+      "expanded_bytes": 57525775,
+      "expand_seconds": 0.20762224995996803
+    },
+    {
+      "method": "zstd-dict",
+      "objects": 191,
+      "template_bytes": 58812737,
+      "payload_bytes": 660113,
+      "load_seconds": 0.029938249965198338,
+      "expanded_bytes": 61243322,
+      "expand_seconds": 0.18034858297323808
+    }
+  ],
+  "scoring_mode": "project-conditional",
+  "external_reference": "cleocode Git history (excluded)",
+  "reference_count": 4242,
+  "reference_bytes": 220584,
+  "column_bytes_by_width": {
+    "16": 21824,
+    "20": 9740,
+    "32": 17472
+  },
+  "reference_expanded_bytes": 68230458,
+  "reference_read_seconds": 0.6571883750148118,
+  "resident_slice_ms_avg": 0.05877180335422357,
+  "flat_bytes": 1742488,
+  "sqlite_extra_bytes": 24936,
+  "expanded_bytes": 186999555,
+  "directory_and_sqlite_bytes": 30262,
+  "size_ratio": 105.80344897432647
+}

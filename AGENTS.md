@@ -1,5 +1,5 @@
 <!-- CAAMP:START -->
 @~/.agents/AGENTS.md
 @.cleo/project-context.json
-@.cleo/memory-bridge.md
+# Run: cleo memory digest
 <!-- CAAMP:END -->

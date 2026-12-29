@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "1.0.0",
+  "detectedAt": "2026-12-29T04:30:00.000Z",
+  "projectTypes": [
+    "node",
+    "rust"
+  ],
+  "primaryType": "node",
+  "monorepo": true,
+  "build": {
+    "command": "pnpm run build"
+  },
+  "directories": {
+    "tests": "tests",
+    "docs": "docs"
+  },
+  "conventions": {
+    "importStyle": "esm"
+  },
+  "llmHints": {
+    "commonPatterns": [
+      "Use pnpm for all package operations",
+      "Use ES module imports (import/export); every package is \"type\": \"module\"",
+      "Include the .js extension in relative import paths (ESM convention)",
+      "Portable primitives belong in crates/llmtxt-core (Rust); TypeScript wraps the WASM build",
+      "This is a monorepo — respect package boundaries"
+    ],
+    "avoidPatterns": [
+      "Do not use npm — this project uses pnpm",
+      "Use pnpm dlx instead of npx",
+      "Do not use CommonJS require()",
+      "Do not import across package boundaries without explicit dependencies"
+    ]
+  },
+  "release": {
+    "prRequiredWorkflows": [
+      {
+        "name": "CI",
+        "app": "github-actions",
+        "workflow": ".github/workflows/ci.yml"
+      }
+    ]
+  },
+  "evidence": {
+    "ciSatisfies": true,
+    "ciChecks": {
+      "tests": [
+        "CI"
+      ],
+      "qa": [
+        "CI"
+      ],
+      "jobs": {
+        "tests": [
+          "Rust (test + lint)",
+          "TypeScript (build + typecheck)"
+        ],
+        "qa": [
+          "Rust (test + lint)",
+          "TypeScript (build + typecheck)"
+        ]
+      }
+    }
+  }
+}
