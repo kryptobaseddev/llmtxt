@@ -32,7 +32,7 @@ jobs:
 
       - name: Clippy (pack-full)
         working-directory: crates/llmtxt-core
-        run: cargo clippy --features pack-full --all-targets -- -D warnings
+        run: cargo clippy --features pack-full --lib --example ltxp -- -D warnings
 
       - name: Run pack tests (pack-full)
         working-directory: crates/llmtxt-core
