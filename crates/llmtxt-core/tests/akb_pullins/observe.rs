@@ -33,6 +33,28 @@ struct Recorder<'a> {
 
 impl Resolver for Recorder<'_> {
     fn resolve(&self, r: &Reference<'_>) -> Resolution {
+        self.record(r, "resolve")
+    }
+
+    fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+        let Resolution::Found { text, .. } = self.record(r, "resolve_citation") else {
+            return None;
+        };
+        // The scripted host has verified the complete section object, but
+        // the field being delivered is only its text. Do not alter either pin.
+        let AkbPin::Digest(revision) = r.akb_pin()? else {
+            return None;
+        };
+        Some(CitationTarget {
+            text,
+            revision: revision.into(),
+            state: RevisionState::Current,
+        })
+    }
+}
+
+impl Recorder<'_> {
+    fn record(&self, r: &Reference<'_>, method: &str) -> Resolution {
         let mut calls = self.calls.borrow_mut();
         let request_number = self.reader.sequence.get() + 1;
         self.reader.sequence.set(request_number);
@@ -47,7 +69,7 @@ impl Resolver for Recorder<'_> {
             .store
             .authorize(self.request, self.host, r, access);
         let mut event = json!({
-            "call":request_number, "loadAccess":access, "kind":r.kind,
+            "call":request_number, "method":method, "loadAccess":access, "kind":r.kind,
             "requestedPinMatched":self.request.target == format!("[[{}]]", r.address),
         });
         let result = match grant {

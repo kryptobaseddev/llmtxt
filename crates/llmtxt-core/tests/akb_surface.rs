@@ -25,7 +25,8 @@ fn project_and_digest_pins_are_distinct_whole_tokens() {
     let digits = "8".repeat(64);
     let text = format!("[[project:demo/palette@2]] [[ref:ink@{digits}]] [[ref:ink@2]]");
     let doc = scan(&text);
-    assert_eq!(doc.references.len(), 2);
+    assert_eq!(doc.references.len(), 3);
+    assert!(doc.references[2].akb_pin().is_none());
     assert_eq!(doc.references[0].akb_pin(), Some(AkbPin::Revision(2)));
     assert_eq!(doc.references[1].akb_pin(), Some(AkbPin::Digest(&digits)));
 }
