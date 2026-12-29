@@ -14,109 +14,58 @@
  *  - CRDT_COMPACT_IDLE_MS   (default 30000) — used by the periodic job
  */
 
-import { and, eq, inArray, lt, sql } from 'drizzle-orm';
-import { db, dbDriver, pgSchema, sqliteSchema } from '../db/index.js';
-import { replayUpdates } from './replay.js';
-
-/** FNV-1a derived advisory lock id — mirrors the one in persistence.ts */
-function lockId(documentId: string, sectionId: string): bigint {
-  const key = `crdt:${documentId}:${sectionId}`;
-  let h = 0xcbf29ce484222325n;
-  const FNV_PRIME = 0x00000100000001b3n;
-  for (let i = 0; i < key.length; i++) {
-    h ^= BigInt(key.charCodeAt(i));
-    h = BigInt.asIntN(64, h * FNV_PRIME);
-  }
-  return BigInt.asIntN(64, h);
-}
+import { and, eq, inArray, lt } from 'drizzle-orm';
+import { db, dbDriver, schema } from '../db/index.js';
+import { loadSectionState } from './persistence.js';
+import { checkStored, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
 
 export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOLD ?? '100', 10);
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
 
-type UpdateRow = { id: string; updateBlob: Buffer };
-
-function checkStored(row: { crdtState: Buffer } | undefined, merged: Buffer): void {
-  if (!row || !merged.equals(row.crdtState)) {
-    throw new Error('Failed to store verified CRDT snapshot');
-  }
-}
-
-/** Compact the section atomically, optionally retaining rows from beforeSeq onwards. */
+/** Verify outside the lock. Commit only if the base still matches, pruning exactly the checked IDs. */
 export async function compactSection(
   documentId: string, sectionId: string, beforeSeq?: bigint,
 ): Promise<number> {
-  if (dbDriver !== 'postgres') {
-    return compactSectionSqlite(documentId, sectionId, beforeSeq);
+  const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
+  const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
+  const log = and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId));
+  const current = await loadSectionState(documentId, sectionId);
+  if (!current) return 0;
+
+  const rows: UpdateRow[] = await db.select().from(updates).where(and(log,
+    beforeSeq === undefined ? undefined : lt(updates.seq, dbDriver === 'postgres' ? beforeSeq : Number(beforeSeq)),
+  )).orderBy(updates.seq);
+  const { state, applied } = await replayUpdates(current.crdtState, rows);
+  if (rows.length > applied.length) reportPending(documentId, sectionId, rows.length - applied.length);
+  if (!applied.length) return 0;
+
+  // A racing writer wins. A later GC pass can retry safely against its newer state.
+  const save = (tx: typeof db) => tx.update(states).set({
+    crdtState: state,
+    clock: beforeSeq === undefined ? rows.length - applied.length : undefined,
+    updatedAt: dbDriver === 'postgres' ? new Date() : Date.now(),
+  }).where(section)
+    .returning({ crdtState: states.crdtState });
+  const prune = (tx: typeof db) => tx.delete(updates)
+    .where(and(log, inArray(updates.id, applied.map(row => row.id))));
+  const read = (tx: typeof db) => tx.select({ crdtState: states.crdtState, clock: states.clock })
+    .from(states).where(section);
+  const unchanged = (row: { crdtState: Buffer; clock: number } | undefined) =>
+    row?.clock === current.clock && current.crdtState.equals(row.crdtState);
+
+  if (dbDriver === 'postgres') {
+    return db.transaction(async (tx: typeof db) => {
+      await tx.execute(sectionLock(documentId, sectionId));
+      const [row] = await read(tx);
+      if (!unchanged(row)) return 0;
+      const [stored] = await save(tx);
+      checkStored(stored, state);
+      return (await prune(tx).returning({ id: updates.id })).length;
+    });
   }
-
-  const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = pgSchema;
-  return db.transaction(async (tx: typeof db) => {
-    // Serialize with persistCrdtUpdatePg for this section.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockId(documentId, sectionId)})`);
-
-    const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
-    const [state] = await tx.select({ crdtState: states.crdtState }).from(states).where(section);
-    if (!state) return 0;
-
-    const rows: UpdateRow[] = await tx.select({ id: updates.id, updateBlob: updates.updateBlob })
-      .from(updates)
-      .where(and(
-        eq(updates.documentId, documentId),
-        eq(updates.sectionId, sectionId),
-        beforeSeq === undefined ? undefined : lt(updates.seq, beforeSeq),
-      ))
-      .orderBy(updates.seq);
-
-    if (!rows.length) {
-      if (beforeSeq === undefined) {
-        await tx.update(states).set({ clock: 0, updatedAt: new Date() }).where(section);
-      }
-      return 0;
-    }
-
-    const { state: merged, applied } = replayUpdates(documentId, sectionId, state.crdtState, rows);
-    if (!applied.length) return 0;
-    const clock = beforeSeq === undefined ? rows.length - applied.length : undefined;
-    const [stored] = await tx.update(states)
-      .set({ crdtState: merged, clock, updatedAt: new Date() })
-      .where(section)
-      .returning({ crdtState: states.crdtState });
-    checkStored(stored, merged);
-
-    const deleted = await tx.delete(updates)
-      .where(inArray(updates.id, applied.map((row) => row.id)))
-      .returning({ id: updates.id });
-    return deleted.length;
-  });
-}
-
-function compactSectionSqlite(documentId: string, sectionId: string, beforeSeq?: bigint): number {
-  const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = sqliteSchema;
-  // node:sqlite commits as soon as the synchronous transaction callback returns.
   return db.transaction((tx: typeof db) => {
-    const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
-    const state = tx.select({ crdtState: states.crdtState }).from(states).where(section).get();
-    if (!state) return 0;
-
-    const rows: UpdateRow[] = tx.select({ id: updates.id, updateBlob: updates.updateBlob })
-      .from(updates)
-      .where(and(
-        eq(updates.documentId, documentId),
-        eq(updates.sectionId, sectionId),
-        beforeSeq === undefined ? undefined : lt(updates.seq, Number(beforeSeq)),
-      ))
-      .orderBy(updates.seq).all();
-    if (!rows.length) return 0;
-
-    const { state: merged, applied } = replayUpdates(documentId, sectionId, state.crdtState, rows);
-    if (!applied.length) return 0;
-    const clock = beforeSeq === undefined ? rows.length - applied.length : undefined;
-    const stored = tx.update(states)
-      .set({ crdtState: merged, clock, updatedAt: Date.now() })
-      .where(section)
-      .returning({ crdtState: states.crdtState }).get();
-    checkStored(stored, merged);
-
-    return tx.delete(updates).where(inArray(updates.id, applied.map((row) => row.id))).run().changes;
+    if (!unchanged(read(tx).get())) return 0;
+    checkStored(save(tx).get(), state);
+    return prune(tx).run().changes;
   }, { behavior: 'immediate' });
 }

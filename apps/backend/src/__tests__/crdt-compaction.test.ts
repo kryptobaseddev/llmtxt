@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { eq, sql } from 'drizzle-orm';
 import {
-  crdt_apply_update, crdt_diff_update, crdt_get_text, crdt_make_incremental_update, crdt_make_state,
+  crdt_apply_update, crdt_diff_update, crdt_get_text, crdt_make_incremental_update, crdt_make_state, crdt_state_vector,
 } from '../crdt/primitives.js';
 
 // CI runs this file once per driver. Use isolated tables even on a shared test server.
@@ -20,7 +21,8 @@ if (pg) {
 }
 
 const { db, schema, sqlite } = await import('../db/index.js');
-const { loadPendingUpdates, loadSectionState, persistCrdtUpdate } = await import('../crdt/persistence.js');
+const { MAX_PENDING_ROWS, PendingCrdtUpdate, loadSectionState, persistCrdtUpdate } = await import('../crdt/persistence.js');
+const { pendingRows } = await import('../crdt/replay.js');
 const { crdtPendingTotal } = await import('../middleware/metrics.js');
 const { compactSection } = await import('../crdt/compaction.js');
 const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
@@ -39,6 +41,8 @@ before(async () => {
       created_at ${pg ? 'timestamptz DEFAULT now()' : 'integer'}
     )`,
   ];
+  const migration = new URL(`../db/migrations${pg ? '-pg' : ''}/20261228000000_crdt_pending/migration.sql`, import.meta.url);
+  statements.push(...readFileSync(migration, 'utf8').split('--> statement-breakpoint'));
   for (const statement of statements) {
     if (pg) await db.execute(sql.raw(statement));
     else sqlite.exec(statement);
@@ -67,6 +71,10 @@ async function seed(sectionId: string, blobs: Buffer[]) {
   })));
 }
 
+async function retained(sectionId: string) {
+  return (await pendingRows('doc', sectionId)).map((row: { updateBlob: Buffer }) => Buffer.from(row.updateBlob));
+}
+
 async function read(sectionId: string) {
   const [state] = await db.select().from(states).where(eq(states.sectionId, sectionId));
   const rows = await db.select().from(updates).where(eq(updates.sectionId, sectionId));
@@ -88,12 +96,14 @@ it('prunes only verified rows, then compacts retained edits when their dependenc
   await seed('pending', [orphan, b]);
   assert.equal(await compactSection('doc', 'pending'), 1);
   assert.deepEqual(await read('pending'), { text: 'original edit-B', clock: 1, pending: 1 });
-  assert.deepEqual(await loadPendingUpdates('doc', 'pending'), [orphan]);
+  assert.deepEqual(await retained('pending'), [orphan]);
   assert.equal(await compactSection('doc', 'pending'), 0);
   await persistCrdtUpdate('doc', 'pending', a, 'client');
-  assert.equal(await compactSection('doc', 'pending'), 2);
   const expected = crdt_get_text(crdt_apply_update(crdt_apply_update(missing, orphan), b));
   assert.match(expected, /dependent/);
+  assert.deepEqual(await retained('pending'), []);
+  assert.equal((await read('pending')).text, expected);
+  assert.equal(await compactSection('doc', 'pending'), 1);
   assert.deepEqual(await read('pending'), { text: expected, clock: 0, pending: 0 });
 });
 
@@ -142,22 +152,94 @@ it('keeps a damaged WS section connected and heals it from an authorized SyncSte
   try {
     assert.ok(hasSectionSessions('doc', 'ws'));
     assert.equal(frames.at(-1)?.[0], 1);
-    assert.deepEqual(await loadPendingUpdates('doc', 'ws'), [orphan]);
+    assert.deepEqual(await retained('ws'), [orphan]);
     assert.equal(await observed(), before + 1);
     await handlers.message(Buffer.concat([Buffer.from([3]), live]));
-    assert.deepEqual(await loadPendingUpdates('doc', 'ws'), [orphan, live]);
+    assert.deepEqual(await retained('ws'), [orphan, live]);
     assert.equal(await observed(), before + 2);
+    assert.deepEqual(JSON.parse(frames.at(-2)!.toString()), {
+      type: 'crdt_status', status: 'pending_dependencies', stored: true, applied: false,
+    });
     const request = frames.at(-1)!;
     assert.equal(request[0], 1);
     const diff = crdt_diff_update(client, request.subarray(1));
     await handlers.message(Buffer.concat([Buffer.from([2]), diff]));
     const text = 'original edit-A dependent live';
+    assert.deepEqual(await retained('ws'), []);
+    assert.deepEqual(await read('ws'), { text, clock: 1, pending: 1 });
+    assert.equal(await compactSection('doc', 'ws'), 1);
     assert.deepEqual(await read('ws'), { text, clock: 0, pending: 0 });
     assert.equal(socket.close.mock.callCount(), 0);
-    assert.equal(crdt_get_text(frames.at(-1)!.subarray(1)), text);
+    assert.equal(crdt_get_text(crdt_apply_update(base, frames.at(-1)!.subarray(1))), text);
   } finally {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     await handlers.close();
+  }
+});
+
+it('deduplicates concurrent orphan writes, refuses excess and heals even a full queue', async () => {
+  const sid = 'limits';
+  const missing = crdt_apply_update(base, a);
+  await persistCrdtUpdate('doc', sid, base, 'writer');
+  const orphans = Array.from({ length: MAX_PENDING_ROWS + 1 }, (_, i) =>
+    crdt_make_incremental_update(missing, ` [${i}]`));
+  const send = (blob: Buffer, stored: boolean) => assert.rejects(
+    persistCrdtUpdate('doc', sid, blob, 'writer'),
+    (err: unknown) => err instanceof PendingCrdtUpdate && err.stored === stored,
+  );
+  await Promise.all([send(orphans[0], true), send(orphans[0], true)]);
+  for (const update of orphans.slice(1, -1)) await send(update, true);
+  await send(orphans[0], true);
+  await send(orphans.at(-1)!, false);
+  assert.deepEqual(await retained(sid), orphans.slice(0, -1));
+  const { newState } = await persistCrdtUpdate('doc', sid, a, 'other-session');
+  assert.deepEqual(await retained(sid), []);
+  const expected = orphans.slice(0, -1).reduce(crdt_apply_update, missing);
+  assert.equal(crdt_get_text(newState), crdt_get_text(expected));
+  assert.equal(await compactSection('doc', sid), 2);
+  assert.equal((await read(sid)).text, crdt_get_text(expected));
+});
+
+it('reports retained HTTP posts and publishes all edits when the dependency arrives', async () => {
+  const { crdtRoutes } = await import('../routes/crdt.js');
+  const { subscribeCrdtUpdates } = await import('../realtime/redis-pubsub.js');
+  const sid = 'http';
+  await persistCrdtUpdate('doc', sid, base, 'owner');
+  const missing = crdt_apply_update(base, a);
+  const orphan = crdt_make_incremental_update(missing, ' dependent');
+  const broadcasts: Buffer[] = [];
+  const unsubscribe = subscribeCrdtUpdates('doc', sid, (_doc, _sec, bytes) => broadcasts.push(bytes));
+  const state = (snapshot: Buffer) => ({
+    snapshotBase64: snapshot.toString('base64'), stateVectorBase64: crdt_state_vector(snapshot).toString('base64'),
+  });
+  const server = { backendCore: {
+    getDocumentBySlug: async () => ({ ownerId: 'owner' }),
+    getCrdtState: async () => state((await loadSectionState('doc', sid))!.crdtState),
+    applyCrdtUpdate: async ({ updateBase64 }: { updateBase64: string }) =>
+      state((await persistCrdtUpdate('doc', sid, Buffer.from(updateBase64, 'base64'), 'owner')).newState),
+  } };
+  let post!: (req: unknown, reply: unknown) => Promise<{ code: number; status: string; stored: boolean; applied: boolean }>;
+  await crdtRoutes({
+    get() {}, post: (_url: string, _opts: unknown, handler: typeof post) => { post = handler; }, log: console,
+  } as unknown as FastifyInstance);
+  const send = (blob: Buffer) => post({
+    server, params: { slug: 'doc', sid }, user: { id: 'owner' }, body: { updateBase64: blob.toString('base64') },
+  }, { status: (code: number) => ({ send: (body: object) => ({ code, ...body }) }) });
+  try {
+    const deferred = await send(orphan);
+    assert.deepEqual(deferred, {
+      code: 202, status: 'pending_dependencies', stored: true, applied: false,
+      stateVectorBase64: crdt_state_vector(base).toString('base64'),
+    });
+    assert.deepEqual(await retained(sid), [orphan]);
+    assert.equal(broadcasts.length, 0);
+    assert.equal((await send(a)).code, 200);
+    assert.deepEqual(await retained(sid), []);
+    assert.equal((await read(sid)).text, 'original edit-A dependent');
+    assert.equal(broadcasts.length, 1);
+    assert.equal(crdt_get_text(crdt_apply_update(base, broadcasts[0])), 'original edit-A dependent');
+  } finally {
+    unsubscribe();
   }
 });
 
@@ -196,5 +278,5 @@ it('rolls back the SQLite log insert if the state upsert fails', { skip: Boolean
     WHEN NEW.section_id = 'rollback' BEGIN SELECT RAISE(ABORT, 'reject write'); END`);
   await assert.rejects(persistCrdtUpdate('doc', 'rollback', a, 'client'));
   assert.deepEqual(await read('rollback'), { text: 'original', clock: 1, pending: 1 });
-  assert.deepEqual(await loadPendingUpdates('doc', 'rollback'), [base]);
+  assert.deepEqual(await retained('rollback'), []);
 });

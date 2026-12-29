@@ -9,7 +9,9 @@
  *
  *   POST /api/v1/documents/:slug/sections/:sid/crdt-update
  *     Body: { updateBase64: string }
- *     Applies, persists, and broadcasts the update.
+ *     200 applied and broadcast, including any newly applicable retained edits.
+ *     202 pending_dependencies: stored, not applied. Supply missing history using stateVectorBase64.
+ *     429 pending_limit: neither stored nor applied. Supply missing history before retrying.
  *     Requires: editor+ role (document owner).
  *     503 if section not yet initialized.
  *     Idempotent: replaying the same update produces the same state (Yrs guarantee).
@@ -34,7 +36,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import { PendingCrdtUpdate } from '../crdt/persistence.js';
-import { crdt_state_vector } from '../crdt/primitives.js';
+import { crdt_diff_update, crdt_state_vector } from '../crdt/primitives.js';
 import { requireAuth } from '../middleware/auth.js';
 import { publishCrdtUpdate } from '../realtime/redis-pubsub.js';
 
@@ -175,14 +177,17 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
         });
       } catch (err) {
         if (!(err instanceof PendingCrdtUpdate)) throw err;
-        return reply.status(409).send({
-          error: 'missing_crdt_dependencies',
+        return reply.status(err.stored ? 202 : 429).send({
+          ...err.status,
           stateVectorBase64: crdt_state_vector(err.state).toString('base64'),
         });
       }
 
       // Publish via pub/sub for cross-instance delivery (T199) — transport concern
-      await publishCrdtUpdate(slug, sid, updateBlob).catch((err: unknown) => {
+      const broadcast = crdt_diff_update(
+        Buffer.from(newState.snapshotBase64, 'base64'), Buffer.from(existingState.stateVectorBase64, 'base64'),
+      );
+      await publishCrdtUpdate(slug, sid, broadcast).catch((err: unknown) => {
         app.log.error({ err }, '[crdt-http] pubsub publish failed (non-fatal)');
       });
 

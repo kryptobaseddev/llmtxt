@@ -13,6 +13,7 @@ import {
   jsonb,
   primaryKey,
 } from 'drizzle-orm/pg-core';
+import { isNotNull } from 'drizzle-orm';
 import { createInsertSchema, createSelectSchema } from 'drizzle-orm/zod';
 import type { z } from 'zod';
 
@@ -1192,6 +1193,8 @@ export const sectionCrdtUpdates = pgTable(
     /** Raw Yjs update message binary. */
     updateBlob: bytea('update_blob').notNull(),
     /** Agent ID that produced this update. */
+    // NULL = verified, empty = pre-migration, otherwise hash of a retained update.
+    pendingHash: text('pending_hash').default(''),
     clientId: text('client_id').notNull(),
     /** Monotonically increasing per (document_id, section_id). */
     seq: bigint('seq', { mode: 'bigint' }).notNull(),
@@ -1200,6 +1203,8 @@ export const sectionCrdtUpdates = pgTable(
       .defaultNow(),
   },
   (table) => ({
+    pendingIdx: index('section_crdt_updates_pending_idx')
+      .on(table.documentId, table.sectionId, table.seq).where(isNotNull(table.pendingHash)),
     docSectionSeqIdx: index('section_crdt_updates_doc_section_seq_idx').on(
       table.documentId,
       table.sectionId,

@@ -39,7 +39,9 @@
  *
  *   On receive Update (0x03) from client:
  *     - Persist update via backendCore.applyCrdtUpdate (write-before-broadcast).
- *     - Update in-memory serverState.
+ *     - JSON status pending_dependencies means stored but not applied.
+ *       pending_limit means refused. Both include stored/applied and are
+ *       followed by SyncStep1 so the writer can supply missing history.
  *     - Broadcast to other local sessions via Update (0x03) frame.
  *     - Publish via pub/sub for cross-instance delivery (T199).
  *
@@ -58,9 +60,9 @@
 
 import type { FastifyInstance } from "fastify";
 import { auth } from "../auth.js";
-import { loadPendingUpdates, loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
+import { loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
 import { compactSection } from "../crdt/compaction.js";
-import { replayUpdates } from "../crdt/replay.js";
+import { pendingRows, replayUpdates, reportPending } from "../crdt/replay.js";
 import {
 	crdt_diff_update,
 	crdt_encode_state_as_update,
@@ -364,12 +366,11 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 
 			// ── Load section state via backendCore ────────────────────────────────
 			const crdtState = await app.backendCore.getCrdtState(slug, sid);
-			const rows = (await loadPendingUpdates(slug, sid)).map(updateBlob => ({ updateBlob }));
-			const replay = replayUpdates(
-				slug, sid, Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows,
-			);
+			const rows = await pendingRows(slug, sid);
+			const replay = await replayUpdates(Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows);
 			let serverState = replay.state;
-			let needsRecovery = replay.applied.length < rows.length;
+			const unresolved = rows.length - replay.applied.length;
+			if (unresolved) reportPending(slug, sid, unresolved);
 
 			// ── Register session ───────────────────────────────────────────────────
 			const sessionEntry: SessionEntry = {
@@ -459,7 +460,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 					}
 
 					// Persist BEFORE broadcast via backendCore (T203 AC #1)
-					let broadcast = payload;
+					let broadcast: Buffer;
 					try {
 						const newCrdtState = await app.backendCore.applyCrdtUpdate({
 							documentId: slug,
@@ -467,19 +468,13 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 							updateBase64: payload.toString("base64"),
 							agentId: user.id,
 						});
+						const previous = crdt_state_vector(serverState);
 						serverState = Buffer.from(newCrdtState.snapshotBase64, "base64");
-						if (needsRecovery) {
-							// Retry the retained rows under the section lock before fanout.
-							await compactSection(slug, sid);
-							const healed = await loadSectionState(slug, sid);
-							if (!healed) throw new Error("Missing CRDT state after recovery");
-							serverState = healed.crdtState;
-							needsRecovery = healed.clock > 0;
-							broadcast = Buffer.from(serverState);
-						}
+						// Include retained operations unlocked by this write, even from another session.
+						broadcast = crdt_diff_update(serverState, previous);
 					} catch (err) {
 						if (err instanceof PendingCrdtUpdate) {
-							needsRecovery = true;
+							socket.send(Buffer.from(JSON.stringify({ type: "crdt_status", ...err.status })));
 							socket.send(framed(SYNC_STEP_1, crdt_state_vector(err.state)));
 							return;
 						}

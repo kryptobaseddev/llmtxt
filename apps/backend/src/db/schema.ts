@@ -1,5 +1,6 @@
 // Drizzle ORM database schema for LLMtxt
 import { sqliteTable, text, integer, blob, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core';
+import { isNotNull } from 'drizzle-orm';
 import { createInsertSchema, createSelectSchema } from 'drizzle-orm/zod';
 import type { z } from 'zod';
 
@@ -990,11 +991,15 @@ export const sectionCrdtUpdates = sqliteTable(
     sectionId: text('section_id').notNull(),
     /** Raw Yjs update message binary. */
     updateBlob: blob('update_blob', { mode: 'buffer' }).notNull(),
+    // NULL = verified, empty = pre-migration, otherwise hash of a retained update.
+    pendingHash: text('pending_hash').default(''),
     clientId: text('client_id').notNull(),
     seq: integer('seq').notNull(),
     createdAt: integer('created_at').notNull().$defaultFn(() => Date.now()),
   },
   (table) => ({
+    pendingIdx: index('section_crdt_updates_pending_idx')
+      .on(table.documentId, table.sectionId, table.seq).where(isNotNull(table.pendingHash)),
     docSectionSeqIdx: index('section_crdt_updates_doc_section_seq_idx').on(
       table.documentId,
       table.sectionId,

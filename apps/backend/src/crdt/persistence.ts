@@ -1,208 +1,116 @@
-/**
- * CRDT persistence helper — write-before-broadcast with advisory locking.
- *
- * Implements T203: Every incoming CRDT update is persisted to
- * section_crdt_updates AND section_crdt_states before the update is
- * broadcast. The seq number is assigned atomically via a Postgres advisory
- * lock (pg_advisory_xact_lock) inside a single transaction.
- *
- * Invariants:
- * - Broadcast NEVER happens before the DB write confirms.
- * - seq is monotonically increasing per (document_id, section_id).
- * - Applying the same update twice is idempotent (Loro guarantee).
- * - If the DB write fails, the caller must close the WS with code 4500.
- *
- * SQLite serializes writers and compaction via synchronous BEGIN IMMEDIATE.
- * A missing dependency defers application, never persistence of the original update.
- */
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { hashBlob } from 'llmtxt';
+import { db, dbDriver, schema } from '../db/index.js';
+import { crdt_new_doc } from './primitives.js';
+import { checkStored, pendingRows, replayUpdates, reportPending, sectionLock, type UpdateRow } from './replay.js';
 
-import { db, dbDriver, pgSchema, schema, sqliteSchema } from '../db/index.js';
-import { sql, eq, and } from 'drizzle-orm';
-import { crdt_apply_update, crdt_new_doc } from './primitives.js';
-import { missingDependencies, reportPending } from './replay.js';
+const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = schema;
 
-// ── Lock helpers ─────────────────────────────────────────────────────────────
-
-/**
- * Derive a stable 64-bit lock id from (documentId, sectionId).
- * Uses a FNV-1a-like fold into a BigInt so it fits in a signed int8.
- */
-function lockId(documentId: string, sectionId: string): bigint {
-  const key = `crdt:${documentId}:${sectionId}`;
-  let h = 0xcbf29ce484222325n;
-  const FNV_PRIME = 0x00000100000001b3n;
-  for (let i = 0; i < key.length; i++) {
-    h ^= BigInt(key.charCodeAt(i));
-    h = BigInt.asIntN(64, h * FNV_PRIME);
-  }
-  // pg_advisory_xact_lock takes a signed int8 — clamp to that range
-  return BigInt.asIntN(64, h);
-}
-
-// ── Result types ─────────────────────────────────────────────────────────────
+export const MAX_PENDING_ROWS = 8;
+const MAX_PENDING_BYTES = 512 * 1024;
 
 export interface PersistResult {
   seq: bigint;
   newState: Buffer;
 }
 
-// Thrown only after the transaction commits the original bytes for later replay.
+/** A retained update is acknowledged only after commit. A refused update is never inserted. */
 export class PendingCrdtUpdate extends Error {
-  constructor(readonly state: Buffer) {
-    super('CRDT update retained pending missing dependencies');
+  constructor(readonly state: Buffer, readonly stored: boolean) {
+    super(stored ? 'CRDT update retained pending missing dependencies' : 'CRDT pending limit reached');
+  }
+
+  get status() {
+    return { status: this.stored ? 'pending_dependencies' : 'pending_limit', stored: this.stored, applied: false };
   }
 }
-
-function applyOrDefer(current: Buffer, update: Buffer) {
-  try {
-    return { newState: crdt_apply_update(current, update), pending: false };
-  } catch (err) {
-    if (!missingDependencies(err)) throw err;
-    return { newState: current.length ? current : crdt_new_doc(), pending: true };
-  }
-}
-
-// ── Core: persist a single CRDT update ──────────────────────────────────────
 
 /**
- * Persist a CRDT update to section_crdt_updates and update section_crdt_states.
- *
- * Steps (all within one transaction):
- *  1. Acquire pg_advisory_xact_lock on the (docId, secId) pair.
- *  2. SELECT MAX(seq)+1 as next seq; default to 1 if no rows.
- *  3. Load current state from section_crdt_states (or empty for new section).
- *  4. Apply the update to derive new state.
- *  5. INSERT into section_crdt_updates (seq, updateBlob, clientId).
- *  6. UPSERT section_crdt_states with the new state.
- *
- * @param documentId - document slug (FK references documents.slug)
- * @param sectionId  - section identifier
- * @param updateBlob - raw Loro update bytes from the client
- * @param clientId   - agent/user ID that produced this update
- * @returns { seq, newState } on success; throws on failure
+ * Retry only unverified history, regardless of which transport or client sent the dependency.
+ * Prepare outside the lock, then recheck the snapshot and immutable row IDs under the lock.
+ * A concurrent write or compaction invalidates the plan, never the original bytes.
  */
 export async function persistCrdtUpdate(
-  documentId: string,
-  sectionId: string,
-  updateBlob: Buffer,
-  clientId: string,
+  documentId: string, sectionId: string, updateBlob: Buffer, clientId: string,
 ): Promise<PersistResult> {
-  const persist = dbDriver === 'postgres' ? persistCrdtUpdatePg : persistCrdtUpdateSqlite;
-  const { seq, newState, pending } = await persist(documentId, sectionId, updateBlob, clientId);
-  if (pending) {
-    reportPending(documentId, sectionId, 1);
-    throw new PendingCrdtUpdate(newState);
+  if (!updateBlob.length) throw new Error('Empty CRDT update');
+  const key = { documentId, sectionId };
+  const section = and(eq(states.documentId, documentId), eq(states.sectionId, sectionId));
+  const log = and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId));
+
+  for (;;) {
+    const base = (await loadSectionState(documentId, sectionId))?.crdtState;
+    const retained: UpdateRow[] = await pendingRows(documentId, sectionId);
+    const incoming: UpdateRow = { id: crypto.randomUUID(), updateBlob, pendingHash: null };
+    const { state, applied } = await replayUpdates(base ?? Buffer.alloc(0), [incoming, ...retained]);
+    const newState = state.length ? state : crdt_new_doc();
+    const deferred = !applied.includes(incoming);
+    const verified = applied.filter(row => row !== incoming).map(row => row.id);
+
+    let refusal: PendingCrdtUpdate | undefined;
+    if (deferred) {
+      incoming.pendingHash = hashBlob(updateBlob);
+      const pending = retained.filter(row => !applied.includes(row));
+      const duplicate = pending.some(row =>
+        (row.pendingHash || hashBlob(row.updateBlob)) === incoming.pendingHash && updateBlob.equals(row.updateBlob));
+      const bytes = pending.reduce((n, row) => n + row.updateBlob.length, updateBlob.length);
+      if (duplicate || pending.length >= MAX_PENDING_ROWS || bytes > MAX_PENDING_BYTES) {
+        refusal = new PendingCrdtUpdate(base ?? crdt_new_doc(), duplicate);
+      }
+    }
+
+    const read = (tx: typeof db) => tx.select({ crdtState: states.crdtState, clock: states.clock })
+      .from(states).where(section);
+    const next = (tx: typeof db) => tx.select({ seq: sql`coalesce(max(${updates.seq}), 0) + 1` })
+      .from(updates).where(log);
+    const unchanged = (current: Buffer | undefined, ids: { id: string }[]) =>
+      (base ? current && base.equals(current) : !current) &&
+      ids.length === retained.length && ids.every((row, i) => row.id === retained[i].id);
+    const insert = (tx: typeof db, seq: number | bigint) => tx.insert(updates)
+      .values({ ...key, ...incoming, clientId, seq });
+    const save = (tx: typeof db, clock: number) => {
+      const value = {
+        crdtState: newState, clock: Math.max(0, clock - verified.length) + 1,
+        updatedAt: dbDriver === 'postgres' ? new Date() : Date.now(),
+      };
+      return tx.insert(states).values({ ...key, ...value })
+        .onConflictDoUpdate({ target: [states.documentId, states.sectionId], set: value })
+        .returning({ crdtState: states.crdtState });
+    };
+    const prune = (tx: typeof db) => tx.delete(updates).where(and(log, inArray(updates.id, verified)));
+
+    const seq = dbDriver === 'postgres'
+      ? await db.transaction(async (tx: typeof db) => {
+          await tx.execute(sectionLock(documentId, sectionId));
+          const [current] = await read(tx);
+          if (!unchanged(current?.crdtState, await pendingRows(documentId, sectionId, tx, true))) return;
+          if (refusal) throw refusal;
+          const [row] = await next(tx);
+          const seq = BigInt(row.seq);
+          await insert(tx, seq);
+          const [stored] = await save(tx, current?.clock ?? 0);
+          checkStored(stored, newState);
+          if (verified.length) await prune(tx);
+          return seq;
+        })
+      : db.transaction((tx: typeof db) => {
+          const current = read(tx).get();
+          if (!unchanged(current?.crdtState, pendingRows(documentId, sectionId, tx, true).all())) return;
+          if (refusal) throw refusal;
+          const { seq } = next(tx).get();
+          insert(tx, seq).run();
+          checkStored(save(tx, current?.clock ?? 0).get(), newState);
+          if (verified.length) prune(tx).run();
+          return BigInt(seq);
+        }, { behavior: 'immediate' });
+
+    if (seq === undefined) continue;
+    if (deferred) {
+      reportPending(documentId, sectionId, 1);
+      throw new PendingCrdtUpdate(newState, true);
+    }
+    return { seq, newState };
   }
-  return { seq, newState };
-}
-
-// ── Postgres path ─────────────────────────────────────────────────────────────
-
-async function persistCrdtUpdatePg(
-  documentId: string,
-  sectionId: string,
-  updateBlob: Buffer,
-  clientId: string,
-): Promise<PersistResult & { pending: boolean }> {
-  const lid = lockId(documentId, sectionId);
-
-  // We need raw postgres to run the transaction with advisory lock.
-  // drizzle's db.transaction() wraps in BEGIN/COMMIT — advisory xact lock
-  // is released automatically at COMMIT.
-  const result = await db.transaction(async (tx: typeof db) => {
-    // 1. Advisory transaction lock — serialises concurrent writers for this section
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${lid})`);
-
-    // 2. Compute next seq
-    const seqResult = await tx.execute(sql`
-      SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-      FROM section_crdt_updates
-      WHERE document_id = ${documentId} AND section_id = ${sectionId}
-    `);
-    // postgres-js / Drizzle execute() returns the rows directly as an array (not seqResult.rows).
-    const seqRows = seqResult as unknown as Array<{ next_seq: string | number }>;
-    const nextSeq = BigInt(seqRows[0].next_seq);
-
-    // 3. Load current state
-    const stateRows = await tx
-      .select({ crdtState: pgSchema.sectionCrdtStates.crdtState, clock: pgSchema.sectionCrdtStates.clock })
-      .from(pgSchema.sectionCrdtStates)
-      .where(
-        and(
-          eq(pgSchema.sectionCrdtStates.documentId, documentId),
-          eq(pgSchema.sectionCrdtStates.sectionId, sectionId),
-        ),
-      )
-      .limit(1);
-
-    const currentState: Buffer = stateRows.length > 0 ? stateRows[0].crdtState : Buffer.alloc(0);
-    const currentClock: number = stateRows.length > 0 ? stateRows[0].clock : 0;
-
-    // 4. Derive new state
-    const { newState, pending } = applyOrDefer(currentState, updateBlob);
-
-    // 5. INSERT into section_crdt_updates
-    await tx.insert(pgSchema.sectionCrdtUpdates).values({
-      documentId,
-      sectionId,
-      updateBlob,
-      clientId,
-      seq: nextSeq,
-    });
-
-    // 6. UPSERT section_crdt_states
-    await tx
-      .insert(pgSchema.sectionCrdtStates)
-      .values({
-        documentId,
-        sectionId,
-        clock: currentClock + 1,
-        crdtState: newState,
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: [pgSchema.sectionCrdtStates.documentId, pgSchema.sectionCrdtStates.sectionId],
-        set: {
-          crdtState: newState,
-          clock: currentClock + 1,
-          updatedAt: new Date(),
-        },
-      });
-
-    return { seq: nextSeq, newState, pending };
-  });
-
-  return result;
-}
-
-// ── SQLite path (single-writer, no advisory locks needed) ────────────────────
-
-async function persistCrdtUpdateSqlite(
-  documentId: string,
-  sectionId: string,
-  updateBlob: Buffer,
-  clientId: string,
-): Promise<PersistResult & { pending: boolean }> {
-  const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = sqliteSchema;
-  return db.transaction((tx: typeof db) => {
-    const current = tx.select({ crdtState: states.crdtState, clock: states.clock })
-      .from(states)
-      .where(and(eq(states.documentId, documentId), eq(states.sectionId, sectionId))).get();
-    const { seq } = tx.select({ seq: sql<number>`coalesce(max(${updates.seq}), 0) + 1` })
-      .from(updates)
-      .where(and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId))).get();
-    const { newState, pending } = applyOrDefer(current?.crdtState ?? Buffer.alloc(0), updateBlob);
-
-    const now = Date.now();
-    tx.insert(updates).values({
-      id: crypto.randomUUID(), documentId, sectionId, updateBlob, clientId, seq, createdAt: now,
-    }).run();
-
-    const state = { crdtState: newState, clock: (current?.clock ?? 0) + 1, updatedAt: now };
-    tx.insert(states).values({ documentId, sectionId, ...state })
-      .onConflictDoUpdate({ target: [states.documentId, states.sectionId], set: state }).run();
-    return { seq: BigInt(seq), newState, pending };
-  }, { behavior: 'immediate' });
 }
 
 // ── Load current state ────────────────────────────────────────────────────────
@@ -225,19 +133,4 @@ export async function loadSectionState(
     crdtState: Buffer.from(row.crdtState), clock: row.clock,
     updatedAt: row.updatedAt == null ? null : new Date(row.updatedAt),
   };
-}
-
-/**
- * Load all pending CRDT update blobs for a (documentId, sectionId) pair,
- * ordered by seq ascending.
- */
-export async function loadPendingUpdates(
-  documentId: string,
-  sectionId: string,
-): Promise<Buffer[]> {
-  const updates = schema.sectionCrdtUpdates;
-  const rows = await db.select({ updateBlob: updates.updateBlob }).from(updates)
-    .where(and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId)))
-    .orderBy(updates.seq);
-  return rows.map((row: { updateBlob: Buffer }) => Buffer.from(row.updateBlob));
 }
