@@ -272,7 +272,10 @@ mod tests {
             0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // final raw block
         ];
         let error = zstd_decompress_bounded(&compressed, 3).expect_err("cap must be enforced");
-        assert!(error.contains("exceeds 3-byte limit"));
+        assert!(
+            error.contains("exceeds 3-byte limit"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
