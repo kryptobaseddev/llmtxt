@@ -1321,6 +1321,11 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let search_exact = got_hits == expected_hits;
 
+    let t_map = Instant::now();
+    let ent_map = entry(&web_def, 4_096, false, None);
+    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let map_build_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+
     let pack_plus_def_sqlite = flat1000.len() + sqlite_def_bytes as usize;
     let pack_plus_in_pack = flat1000.len() + in_pack_index_delta;
 
@@ -1341,6 +1346,10 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
+        "map_entry_bytes": ent_map.tokens_used * 4,
+        "map_corpus_4k_bytes": cmap_4k.tokens_used * 4,
+        "map_corpus_4k_level": format!("{:?}", cmap_4k.level),
+        "map_build_ms": round3(map_build_ms),
         "num_blocks": stats.num_blocks,
         "append_bytes_per_save": (append_bytes_per_save * 10.0).round() / 10.0,
         "repack_10_loose_ms": (append_ms * 10.0).round() / 10.0,
@@ -1541,6 +1550,11 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
         .collect();
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let t_map = Instant::now();
+    let ent_map = entry(&web_def, 4_096, false, None);
+    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let map_build_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+
     let pack_plus_def_sqlite = flat10k.len() + sqlite_def_bytes as usize;
     let pack_plus_in_pack = flat10k.len() + in_pack_index_delta;
 
@@ -1560,6 +1574,10 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
+        "map_entry_bytes": ent_map.tokens_used * 4,
+        "map_corpus_4k_bytes": cmap_4k.tokens_used * 4,
+        "map_corpus_4k_level": format!("{:?}", cmap_4k.level),
+        "map_build_ms": round3(map_build_ms),
         "num_blocks": stats.num_blocks,
         "append_bytes_per_entry": (append_bytes_per_entry * 10.0).round() / 10.0,
         "repack_100_loose_ms": (append_ms * 10.0).round() / 10.0,
@@ -1763,12 +1781,20 @@ fn run_atlas_public_bench(
 
     let mut reader = PackReader::from_tables(tables).map_err(|e| e.to_string())?;
 
-    // Measure entry map, full listing, and budgeted level-degrading corpus_map (T876 AC1)
+    // Measure entry map, full listing, and budgeted level-degrading corpus_map (T876 AC1 & AC4)
+    let t_ent = Instant::now();
     let ent = entry(&web_def, 1_000_000, false, None);
+    let ent_ms = t_ent.elapsed().as_secs_f64() * 1000.0;
     let full_list = list(&web_def, &ListFilter::default(), None, 10_000_000, None);
+    let t_cm4k = Instant::now();
     let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let cm4k_ms = t_cm4k.elapsed().as_secs_f64() * 1000.0;
+    let t_cm250k = Instant::now();
     let cmap_250k = corpus_map(&web_def, 250_000, false, None);
+    let cm250k_ms = t_cm250k.elapsed().as_secs_f64() * 1000.0;
+    let t_cmfull = Instant::now();
     let cmap_full = corpus_map(&web_def, 10_000_000, false, None);
+    let cmfull_ms = t_cmfull.elapsed().as_secs_f64() * 1000.0;
     if cmap_4k.tokens_used > 4_096
         || cmap_250k.tokens_used > 250_000
         || cmap_full.tokens_used > 10_000_000
@@ -2237,6 +2263,7 @@ fn run_atlas_public_bench(
             "versions": ent.total_versions,
             "tokens": ent.tokens_used,
             "bytes_est": ent.tokens_used * 4,
+            "build_ms": round3(ent_ms),
             "stop_reason": format!("{:?}", ent.stop_reason),
         },
         "corpus_map_levels": {
@@ -2246,6 +2273,8 @@ fn run_atlas_public_bench(
                 "documents_returned": cmap_4k.documents.len(),
                 "total_documents": cmap_4k.total_documents,
                 "tokens_used": cmap_4k.tokens_used,
+                "bytes_est": cmap_4k.tokens_used * 4,
+                "build_ms": round3(cm4k_ms),
                 "stop_reason": format!("{:?}", cmap_4k.stop_reason),
             },
             "budget_250000": {
@@ -2254,6 +2283,8 @@ fn run_atlas_public_bench(
                 "documents_returned": cmap_250k.documents.len(),
                 "total_documents": cmap_250k.total_documents,
                 "tokens_used": cmap_250k.tokens_used,
+                "bytes_est": cmap_250k.tokens_used * 4,
+                "build_ms": round3(cm250k_ms),
                 "stop_reason": format!("{:?}", cmap_250k.stop_reason),
             },
             "budget_10000000": {
@@ -2263,6 +2294,8 @@ fn run_atlas_public_bench(
                 "total_documents": cmap_full.total_documents,
                 "total_sections": cmap_full.total_sections,
                 "tokens_used": cmap_full.tokens_used,
+                "bytes_est": cmap_full.tokens_used * 4,
+                "build_ms": round3(cmfull_ms),
                 "stop_reason": format!("{:?}", cmap_full.stop_reason),
             },
         },

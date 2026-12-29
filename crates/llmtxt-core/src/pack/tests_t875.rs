@@ -495,8 +495,10 @@ fn atlas_unknown_fragment_returns_not_found_never_whole_doc() {
     let mut reader = PackReader::from_flat(&flat).unwrap();
 
     for bad_addr in [
-        "T875/alpha@v2#h-intro",
-        "T875/alpha@v2#^block-1",
+        "T875/alpha@v2#h-nonexistent",
+        "T875/alpha@v2#^missing-block",
+        "T875/alpha@v2#s9999",
+        "T875/alpha@v2#b9999",
         "T875/alpha@v2#c9999",
         "T875/alpha@v2#cnotanumber",
         "T875/alpha@v2#b100..50",
@@ -1079,4 +1081,166 @@ fn atlas_corpus_map_fits_budget_and_degrades_by_level() {
     // 4. Cold inclusion increases document count from 3 to 4
     let m_cold = corpus_map(&web, 4096, true, None);
     assert_eq!(m_cold.total_documents, 4);
+}
+
+/// T876 AC2: `read_address` returns exact bytes and exact SHA-256 for any document, section
+/// (`#cN`, `#sN`), heading (`#h-<slug>`), or block (`#^<block_id>`, `#b<idx>`, `#b<start>..<end>`)
+/// address, and returns `NotFound` for nonexistent fragments.
+#[test]
+fn atlas_read_address_resolves_document_section_heading_and_block_with_sha256() {
+    let body_str = "# Architecture Overview\n\n## Storage Engine\nPacked chunks live in solid blocks. ^storage-note\n\n## Query Layer\nIndexWeb resolves addresses deterministically.\n";
+    let body_bytes = body_str.as_bytes().to_vec();
+    let doc_sha = sha256_bytes(&body_bytes);
+
+    let mut b = PackBuilder::new(PackOptions::live());
+    b.add_version(
+        "T876",
+        "arch",
+        "v1",
+        None,
+        "text/markdown",
+        body_bytes.clone(),
+    );
+    let (tables, _) = b.build_tables().unwrap();
+    let web = IndexWeb::rebuild(&tables, &[], None, &Limits::default()).unwrap();
+    let mut reader = PackReader::from_tables(tables).unwrap();
+
+    // 1. Document address
+    let r_doc = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_doc.stop_reason, StopReason::Complete);
+    assert_eq!(r_doc.bytes, body_bytes);
+    assert_eq!(r_doc.sha256, Some(doc_sha));
+    assert_eq!(r_doc.doc_sha256, Some(doc_sha));
+
+    // 2. Section address (`#c0` chunk and `#s0` LMD section)
+    let r_chunk = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#c0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_chunk.stop_reason, StopReason::Complete);
+    assert!(!r_chunk.bytes.is_empty());
+    assert_eq!(r_chunk.sha256, Some(sha256_bytes(&r_chunk.bytes)));
+    assert_eq!(r_chunk.doc_sha256, Some(doc_sha));
+
+    let r_sec = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#s0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_sec.stop_reason, StopReason::Complete);
+    assert!(!r_sec.bytes.is_empty());
+    assert_eq!(r_sec.sha256, Some(sha256_bytes(&r_sec.bytes)));
+
+    // 3. Heading address (`#h-storage-engine` and `#h-query-layer`)
+    let r_h1 = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#h-storage-engine",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_h1.stop_reason, StopReason::Complete);
+    assert_eq!(
+        std::str::from_utf8(&r_h1.bytes).unwrap(),
+        "## Storage Engine\nPacked chunks live in solid blocks. ^storage-note\n\n"
+    );
+    assert_eq!(r_h1.sha256, Some(sha256_bytes(&r_h1.bytes)));
+    assert_eq!(r_h1.doc_sha256, Some(doc_sha));
+
+    let r_h2 = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#h-query-layer",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_h2.stop_reason, StopReason::Complete);
+    assert_eq!(
+        std::str::from_utf8(&r_h2.bytes).unwrap(),
+        "## Query Layer\nIndexWeb resolves addresses deterministically.\n"
+    );
+    assert_eq!(r_h2.sha256, Some(sha256_bytes(&r_h2.bytes)));
+
+    // 4. Block address (`#^storage-note`, `#b0` top-level block, `#b0..23` byte range)
+    let r_bid = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#^storage-note",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_bid.stop_reason, StopReason::Complete);
+    assert!(
+        std::str::from_utf8(&r_bid.bytes)
+            .unwrap()
+            .contains("Packed chunks live in solid blocks.")
+    );
+    assert_eq!(r_bid.sha256, Some(sha256_bytes(&r_bid.bytes)));
+
+    let r_b0 = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#b0",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_b0.stop_reason, StopReason::Complete);
+    assert_eq!(
+        std::str::from_utf8(&r_b0.bytes).unwrap(),
+        "# Architecture Overview\n"
+    );
+    assert_eq!(r_b0.sha256, Some(sha256_bytes(&r_b0.bytes)));
+
+    let scanned = crate::lmd::scan(body_str);
+    let blk_addr = format!("T876/arch@v1#{}", scanned.blocks[0].id);
+    let r_bid_hash = read_address(
+        &web,
+        &mut reader,
+        &blk_addr,
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_bid_hash.stop_reason, StopReason::Complete);
+    assert_eq!(r_bid_hash.bytes, r_b0.bytes);
+    assert_eq!(r_bid_hash.sha256, r_b0.sha256);
+
+    let r_br = read_address(
+        &web,
+        &mut reader,
+        "T876/arch@v1#b0..23",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(r_br.stop_reason, StopReason::Complete);
+    assert_eq!(r_br.bytes, b"# Architecture Overview");
+    assert_eq!(r_br.sha256, Some(sha256_bytes(b"# Architecture Overview")));
 }

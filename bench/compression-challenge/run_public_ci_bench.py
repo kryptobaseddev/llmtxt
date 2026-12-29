@@ -339,11 +339,16 @@ def main():
         f"| `read` (matching chunk) | {rp['no_index']['read']['tokens']:,} tok ({rp['no_index']['read']['bytes']:,} B, {rp['no_index']['read']['blocks_decoded']} blk) | {rp['default_index']['read']['tokens']:,} tok ({rp['default_index']['read']['bytes']:,} B, 1 blk) | {rp['full_index']['read']['tokens']:,} tok ({rp['full_index']['read']['bytes']:,} B, 1 blk) |",
         f"| `search` (latest / old version) | {rp['no_index']['search']['tokens']:,} tok ({rp['no_index']['search']['blocks_decoded']} blk scan) | latest: {sr_def.get('latest_search_tokens', 0):,} tok ({sr_def.get('latest_search_blocks_decoded', 0)} blk, {sr_def.get('latest_search_ms', 0)} ms); old-version: {sr_def.get('old_version_search_tokens', 0):,} tok ({sr_def.get('old_version_search_blocks_decoded', 0)}/{sr_def.get('total_pack_blocks', 0)} blk, {sr_def.get('old_version_search_ms', 0)} ms) | identical to Default (pack search prunes blocks via hybrid bit-planes) |",
         "",
-        f"- **`corpus_map` level degradation on `cleo-full`**: `4,096` tok -> `{cm['budget_4096']['level']}` (`{cm['budget_4096']['tokens_used']:,}` tok, `degraded={cm['budget_4096']['degraded']}`); `250,000` tok -> `{cm['budget_250000']['level']}` (`{cm['budget_250000']['tokens_used']:,}` tok, all `{cm['budget_250000']['documents_returned']:,}` docs); `10,000,000` tok -> `{cm['budget_10000000']['level']}` (`{cm['budget_10000000']['tokens_used']:,}` tok, all `{cm['budget_10000000']['total_sections']:,}` sections).",
+        f"- **`corpus_map` level degradation on `cleo-full` (T876 AC1 & AC4)**: `4,096` tok -> `{cm['budget_4096']['level']}` (`{cm['budget_4096']['tokens_used']:,}` tok, ~`{cm['budget_4096']['bytes_est']:,}` B, `{cm['budget_4096']['build_ms']} ms`, `degraded={cm['budget_4096']['degraded']}`); `250,000` tok -> `{cm['budget_250000']['level']}` (`{cm['budget_250000']['tokens_used']:,}` tok, ~`{cm['budget_250000']['bytes_est']:,}` B, `{cm['budget_250000']['build_ms']} ms`, all `{cm['budget_250000']['documents_returned']:,}` docs); `10,000,000` tok -> `{cm['budget_10000000']['level']}` (`{cm['budget_10000000']['tokens_used']:,}` tok, ~`{cm['budget_10000000']['bytes_est']:,}` B, `{cm['budget_10000000']['build_ms']} ms`, all `{cm['budget_10000000']['total_sections']:,}` sections).",
+        "- **Map bytes & build time on synthetic workloads (T876 AC4)**: "
+        + "; ".join(
+            f"`{w['workload']}`: index=`{w['index_build_ms']} ms`, entry_map=~`{w.get('map_entry_bytes', 0):,} B`, corpus_map(4k)=~`{w.get('map_corpus_4k_bytes', 0):,} B` (`{w.get('map_corpus_4k_level', '-')}`, `{w.get('map_build_ms', 0)} ms`)"
+            for w in synth["workloads"]
+        ),
         "",
         "### 6. Verified Complete Agent Map Journeys & Real Postgres Corpus Query Parity",
         "",
-        f"- **Entry map**: `{em['tokens']:,}` tokens (~`{em['bytes_est']:,}` B) covering `{em['documents']:,}` docs / `{em['versions']:,}` versions (`{em['stop_reason']}`).",
+        f"- **Entry map**: `{em['tokens']:,}` tokens (~`{em['bytes_est']:,}` B, `{em.get('build_ms', 0)} ms`) covering `{em['documents']:,}` docs / `{em['versions']:,}` versions (`{em['stop_reason']}`).",
         f"- **Full listing**: `{fl['tokens']:,}` tokens (~`{fl['bytes_est']:,}` B) for `{fl['items']:,}` in-force items (`{fl['stop_reason']}`).",
         "",
         "| Scripted Agent Journey | Atlas Tokens | Baseline Tokens | Notes & Reduction | Complete & Verified |",

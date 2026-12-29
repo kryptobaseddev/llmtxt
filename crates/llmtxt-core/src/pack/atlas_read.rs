@@ -13,7 +13,7 @@ use crate::pack::atlas::{
     resolve_document, resolve_version_by_doc_and_ver,
 };
 use crate::pack::chunk::ChunkRef;
-use crate::pack::error::{Limits, PackError, ReadOutcome};
+use crate::pack::error::{Limits, PackError, ReadOutcome, sha256_bytes};
 use crate::pack::index_web::{IndexWeb, VersionIndexRow};
 use crate::pack::reader::PackReader;
 use crate::pack::stage::Source;
@@ -28,7 +28,10 @@ pub struct AddressReadResult {
     pub ambiguous_candidates: Vec<String>,
     pub index_complete: bool,
     pub address: String,
+    /// Exact SHA-256 of the addressed document, section, heading, or block bytes.
     pub sha256: Option<[u8; 32]>,
+    /// Exact SHA-256 of the containing document version.
+    pub doc_sha256: Option<[u8; 32]>,
     pub citation: Option<String>,
     pub superseded: bool,
     pub cold: bool,
@@ -46,6 +49,7 @@ fn not_found_read(address: &str, budget_tokens: usize, index_complete: bool) -> 
         index_complete,
         address: address.to_string(),
         sha256: None,
+        doc_sha256: None,
         citation: None,
         superseded: false,
         cold: false,
@@ -73,6 +77,7 @@ fn ambiguous_read(
         index_complete,
         address: address.to_string(),
         sha256: None,
+        doc_sha256: None,
         citation: None,
         superseded: false,
         cold: false,
@@ -98,7 +103,8 @@ fn error_read(
         ambiguous_candidates: Vec::new(),
         index_complete,
         address: address.to_string(),
-        sha256: Some(ver.sha256),
+        sha256: None,
+        doc_sha256: Some(ver.sha256),
         citation: Some(citation),
         superseded: ver.superseded,
         cold: ver.cold,
@@ -107,6 +113,92 @@ fn error_read(
         tokens_used: header_tokens,
         budget_tokens,
     }
+}
+
+fn heading_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for c in title.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            if separator {
+                out.push('-');
+            }
+            out.push(c);
+            separator = false;
+        } else {
+            separator = !out.is_empty();
+        }
+    }
+    out
+}
+
+/// Resolve structural Markdown / LMD fragments (`#h-<slug>`, `#^<block_id>`, `#b<idx>`,
+/// `#s<idx_or_id>`) against UTF-8 document text using [`crate::lmd::scan`].
+///
+/// Returns `None` when the fragment does not match any section, heading, or block — never falls
+/// back to returning the whole document.
+fn resolve_lmd_fragment(text: &str, frag: &str) -> Option<(usize, usize)> {
+    let doc = crate::lmd::scan(text);
+
+    // 1. Heading address: `#h-<slug>` (returns heading + body until next heading of <= level)
+    if let Some(target_slug) = frag.strip_prefix("h-") {
+        if target_slug.is_empty() {
+            return None;
+        }
+        let target_norm = heading_slug(target_slug);
+        for (i, heading) in doc.headings.iter().enumerate() {
+            if heading_slug(heading.title) == target_norm || heading.title == target_slug {
+                let end = doc.headings[i + 1..]
+                    .iter()
+                    .find(|next| next.level <= heading.level)
+                    .map_or(text.len(), |next| next.span.start);
+                return Some((heading.span.start, end.saturating_sub(heading.span.start)));
+            }
+        }
+        return None;
+    }
+
+    // 2. Explicit LMD block anchor: `#^<block_id>`
+    if let Some(bid) = frag.strip_prefix('^') {
+        if bid.is_empty() {
+            return None;
+        }
+        return doc
+            .block_ids
+            .iter()
+            .find(|b| b.id == bid)
+            .map(|b| (b.block.start, b.block.end.saturating_sub(b.block.start)));
+    }
+
+    // 3. Top-level block index (`#b<idx>`, distinct from `#b<start>..<end>`) or LMD block id (`#b-<sha>`)
+    if let Some(blk) = doc.blocks.iter().find(|b| b.id == frag) {
+        return Some((blk.span.start, blk.span.end.saturating_sub(blk.span.start)));
+    }
+    if let Some(rest) = frag.strip_prefix('b')
+        && !rest.contains("..")
+    {
+        let idx = rest.parse::<usize>().ok()?;
+        let blk = doc.blocks.get(idx)?;
+        return Some((blk.span.start, blk.span.end.saturating_sub(blk.span.start)));
+    }
+
+    // 4. LMD section id or 0-based section index: `#s<idx>`, `#s-<id>`, or exact `section.id`
+    if let Some(sec) = doc.sections.iter().find(|s| s.id.as_ref() == frag) {
+        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
+    }
+    if let Some(rest) = frag.strip_prefix("s-")
+        && let Some(sec) = doc.sections.iter().find(|s| s.id.as_ref() == rest)
+    {
+        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
+    }
+    if let Some(rest) = frag.strip_prefix('s')
+        && let Ok(idx) = rest.parse::<usize>()
+        && let Some(sec) = doc.sections.get(idx)
+    {
+        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
+    }
+
+    None
 }
 
 /// Resolve chunk `seq`'s `(byte_offset, byte_len)` either from `IndexWeb.composition` or directly
@@ -239,8 +331,13 @@ pub fn read_address(
     );
     let header_tokens = estimate_tokens(citation.len());
 
-    // Resolve byte range strictly from fragment: ANY unknown/unresolvable fragment -> NotFound,
-    // and ANY corrupt object_row / chunk metadata -> Error!
+    // Resolve byte range strictly from fragment:
+    // - `#c<seq>` -> chunk span (indexed or fallback via PackReader)
+    // - `#b<start>..<end>` -> byte range
+    // - `#h-<slug>`, `#^<block_id>`, `#b<idx>`, `#s<idx_or_id>` -> LMD heading/block/section span
+    // ANY unknown or unresolvable fragment -> NotFound (never falls back to whole document).
+    // ANY corrupt object_row / pack read failure -> Error.
+    let mut preloaded_doc: Option<Vec<u8>> = None;
     let (range_start, range_len) = match frag {
         None => (0, ver.byte_size as usize),
         Some(f) => {
@@ -263,7 +360,9 @@ pub fn read_address(
                         );
                     }
                 }
-            } else if let Some(rest) = f.strip_prefix('b') {
+            } else if let Some(rest) = f.strip_prefix('b')
+                && rest.contains("..")
+            {
                 let Some((s_str, e_str)) = rest.split_once("..") else {
                     return not_found_read(address, budget_tokens, web.complete);
                 };
@@ -276,8 +375,54 @@ pub fn read_address(
                 let clamped_end = e.min(ver.byte_size as usize);
                 (s, clamped_end - s)
             } else {
-                // Unknown fragment scheme (#h-..., #^..., etc.) MUST return NotFound, never whole doc!
-                return not_found_read(address, budget_tokens, web.complete);
+                // Structural Markdown / LMD address (`#h-...`, `#^...`, `#b<idx>`, `#s...`)
+                let full_bytes = match reader.read(&ver.sha256, source, limits) {
+                    ReadOutcome::Found(b) => b,
+                    ReadOutcome::Absent => {
+                        return not_found_read(address, budget_tokens, web.complete);
+                    }
+                    ReadOutcome::Corrupt(msg) => {
+                        return error_read(
+                            address,
+                            ver,
+                            citation,
+                            header_tokens,
+                            budget_tokens,
+                            web.complete,
+                            format!("corrupt: {msg}"),
+                        );
+                    }
+                    ReadOutcome::Incomplete(msg) => {
+                        return error_read(
+                            address,
+                            ver,
+                            citation,
+                            header_tokens,
+                            budget_tokens,
+                            web.complete,
+                            format!("incomplete: {msg}"),
+                        );
+                    }
+                    ReadOutcome::ExternalNeeded { kind, reason } => {
+                        return error_read(
+                            address,
+                            ver,
+                            citation,
+                            header_tokens,
+                            budget_tokens,
+                            web.complete,
+                            format!("external source needed ({kind}): {reason}"),
+                        );
+                    }
+                };
+                let Ok(text) = std::str::from_utf8(&full_bytes) else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                let Some((s, l)) = resolve_lmd_fragment(text, f) else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                preloaded_doc = Some(full_bytes);
+                (s, l)
             }
         }
     };
@@ -289,7 +434,12 @@ pub fn read_address(
             ambiguous_candidates: Vec::new(),
             index_complete: web.complete,
             address: address.to_string(),
-            sha256: Some(ver.sha256),
+            sha256: if frag.is_none() {
+                Some(ver.sha256)
+            } else {
+                None
+            },
+            doc_sha256: Some(ver.sha256),
             citation: Some(citation),
             superseded: ver.superseded,
             cold: ver.cold,
@@ -304,42 +454,56 @@ pub fn read_address(
         .saturating_sub(header_tokens)
         .saturating_mul(4);
     let fetch_len = range_len.min(max_bytes);
-    let bytes = match reader.read_range(&ver.sha256, range_start, fetch_len, source, limits) {
-        ReadOutcome::Found(b) => b,
-        ReadOutcome::Absent => return not_found_read(address, budget_tokens, web.complete),
-        ReadOutcome::Corrupt(msg) => {
-            return error_read(
-                address,
-                ver,
-                citation,
-                header_tokens,
-                budget_tokens,
-                web.complete,
-                format!("corrupt: {msg}"),
-            );
-        }
-        ReadOutcome::Incomplete(msg) => {
-            return error_read(
-                address,
-                ver,
-                citation,
-                header_tokens,
-                budget_tokens,
-                web.complete,
-                format!("incomplete: {msg}"),
-            );
-        }
-        ReadOutcome::ExternalNeeded { kind, reason } => {
-            return error_read(
-                address,
-                ver,
-                citation,
-                header_tokens,
-                budget_tokens,
-                web.complete,
-                format!("external source needed ({kind}): {reason}"),
-            );
-        }
+    let (bytes, addr_sha256) = if let Some(full_doc) = preloaded_doc {
+        let span_end = range_start.saturating_add(range_len).min(full_doc.len());
+        let span_slice = &full_doc[range_start.min(span_end)..span_end];
+        let full_span_sha = sha256_bytes(span_slice);
+        let out_bytes = span_slice[..fetch_len.min(span_slice.len())].to_vec();
+        (out_bytes, full_span_sha)
+    } else {
+        let b = match reader.read_range(&ver.sha256, range_start, fetch_len, source, limits) {
+            ReadOutcome::Found(b) => b,
+            ReadOutcome::Absent => return not_found_read(address, budget_tokens, web.complete),
+            ReadOutcome::Corrupt(msg) => {
+                return error_read(
+                    address,
+                    ver,
+                    citation,
+                    header_tokens,
+                    budget_tokens,
+                    web.complete,
+                    format!("corrupt: {msg}"),
+                );
+            }
+            ReadOutcome::Incomplete(msg) => {
+                return error_read(
+                    address,
+                    ver,
+                    citation,
+                    header_tokens,
+                    budget_tokens,
+                    web.complete,
+                    format!("incomplete: {msg}"),
+                );
+            }
+            ReadOutcome::ExternalNeeded { kind, reason } => {
+                return error_read(
+                    address,
+                    ver,
+                    citation,
+                    header_tokens,
+                    budget_tokens,
+                    web.complete,
+                    format!("external source needed ({kind}): {reason}"),
+                );
+            }
+        };
+        let sha = if frag.is_none() {
+            ver.sha256
+        } else {
+            sha256_bytes(&b)
+        };
+        (b, sha)
     };
     let truncated = bytes.len() < range_len && fetch_len < range_len;
     let tokens_used = header_tokens + estimate_tokens(bytes.len());
@@ -354,7 +518,8 @@ pub fn read_address(
         ambiguous_candidates: Vec::new(),
         index_complete: web.complete,
         address: address.to_string(),
-        sha256: Some(ver.sha256),
+        sha256: Some(addr_sha256),
+        doc_sha256: Some(ver.sha256),
         citation: Some(citation),
         superseded: ver.superseded,
         cold: ver.cold,
