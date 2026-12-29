@@ -16,7 +16,7 @@
  *
  * Environment variables (see .env.example):
  *   LLMTXT_API_KEY    Bearer token (required)
- *   LLMTXT_API_BASE   API base URL (default: https://api.llmtxt.my)
+ *   LLMTXT_API_BASE   API base URL (required)
  */
 
 import { createIdentity } from 'llmtxt/identity';
@@ -51,7 +51,7 @@ Options:
 
 Environment:
   LLMTXT_API_KEY     Bearer token (required)
-  LLMTXT_API_BASE    API base URL (default: https://api.llmtxt.my)
+  LLMTXT_API_BASE    API base URL (required)
 
 Example:
   LLMTXT_API_KEY=sk-... node index.js \\
@@ -65,7 +65,12 @@ Example:
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 const API_KEY  = process.env.LLMTXT_API_KEY ?? '';
-const API_BASE = (process.env.LLMTXT_API_BASE ?? 'https://api.llmtxt.my').replace(/\/$/, '');
+const API_BASE = process.env.LLMTXT_API_BASE?.trim().replace(/\/$/, '');
+
+if (!API_BASE) {
+  console.error('LLMTXT_API_BASE is required.');
+  process.exit(1);
+}
 
 if (!API_KEY) {
   console.error('[writer-agent] ERROR: LLMTXT_API_KEY env var is required.');

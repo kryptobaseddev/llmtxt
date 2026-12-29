@@ -620,7 +620,7 @@ async function cmdSync(args: CliArgs) {
     console.error(
       'sync requires --from <peer-url-or-path>  (or legacy: --remote <url>)\n' +
       'Examples:\n' +
-      '  llmtxt sync --from https://api.llmtxt.my\n' +
+      '  llmtxt sync --from https://api.example.test\n' +
       '  llmtxt sync --from /path/to/peer.db'
     );
     process.exit(1);
@@ -1933,8 +1933,8 @@ EXAMPLES
   llmtxt export-all --format json --output ./docs/
   llmtxt import ./specs/my-spec.md
   llmtxt search "authentication design"
-  llmtxt sync --remote https://api.llmtxt.my --api-key $API_KEY
-  llmtxt session start --remote https://api.llmtxt.my --api-key $API_KEY
+  llmtxt sync --remote https://api.example.test --api-key $API_KEY
+  llmtxt session start --remote https://api.example.test --api-key $API_KEY
   llmtxt session end
 `.trim());
 }

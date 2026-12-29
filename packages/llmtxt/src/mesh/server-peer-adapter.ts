@@ -1,7 +1,7 @@
 /**
  * server-peer-adapter.ts — P3.11: Server-as-Peer (PostgresChangesetAdapter)
  *
- * Makes api.llmtxt.my join the P2P mesh as an optional peer by translating
+ * Lets a compatible server join the P2P mesh as an optional peer by translating
  * between the cr-sqlite binary changeset wire format used by LocalBackend agents
  * and the Postgres row operations of PostgresBackend.
  *
@@ -125,8 +125,7 @@ export interface PostgresChangesetAdapterOptions {
  *   - cr-sqlite binary changesets (used by LocalBackend for P2P sync), and
  *   - Postgres row operations (used by PostgresBackend for persistence).
  *
- * It is used by the optional POST /mesh/changeset route in apps/backend to
- * allow api.llmtxt.my to participate as a mesh peer.
+ * A server can expose the adapter through POST /mesh/changeset.
  *
  * ## Usage (when fully implemented)
  *
@@ -299,7 +298,7 @@ export interface MeshChangesetResult {
 /**
  * Create a framework-agnostic handler for the POST /mesh/changeset endpoint.
  *
- * Intended usage in apps/backend (Hono):
+ * Example using Hono:
  *
  * ```ts
  * import { createMeshChangesetHandler } from 'llmtxt/mesh/server-peer-adapter';
@@ -320,8 +319,6 @@ export interface MeshChangesetResult {
  *
  * @param options - Route handler options.
  * @returns An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.
- *
- * TODO: Wire into apps/backend/src/routes/ once adapter is fully implemented.
  */
 export function createMeshChangesetHandler(options: MeshChangesetRouteOptions): (
   changesetBytes: Uint8Array,

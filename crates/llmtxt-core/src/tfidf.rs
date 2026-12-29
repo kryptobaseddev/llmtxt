@@ -1,6 +1,6 @@
 //! TF-IDF vectorizer with FNV-1a hashing.
 //!
-//! Ported from `apps/backend/src/utils/embeddings.ts` (`LocalEmbeddingProvider`).
+//! Ported from the TypeScript `LocalEmbeddingProvider`.
 //!
 //! Algorithm (identical to the TS implementation):
 //! 1. Tokenise each document into lowercase word unigrams + bigrams.

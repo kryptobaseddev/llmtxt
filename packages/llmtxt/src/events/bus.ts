@@ -66,8 +66,8 @@ export class EventBus implements EventStream<unknown> {
 // ── External bus adapter ──────────────────────────────────────────────────────
 
 /**
- * Shape of the document event bus used by PostgresBackend (injected from
- * apps/backend realtime layer).  Uses a single `'document'` channel and
+ * Shape of the document event bus used by PostgresBackend (injected by the host).
+ * Uses a single `'document'` channel and
  * emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
  */
 export interface DocumentEventBusLike {
@@ -80,7 +80,7 @@ export interface DocumentEventBusLike {
  * into an `EventSubscriber` that filters by `documentId` slug.
  *
  * `ExternalBusAdapter` does NOT implement `EventPublisher` — publishing on the
- * external bus is owned by the backend service layer (apps/backend), not by
+ * external bus is owned by the backend service layer, not by
  * the SDK.
  *
  * Usage in PostgresBackend:

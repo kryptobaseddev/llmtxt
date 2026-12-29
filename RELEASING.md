@@ -119,12 +119,7 @@ For crate-level changes also update `crates/llmtxt-core/CHANGELOG.md`.
 bash scripts/pre-release-check.sh "$NEW_VERSION"
 ```
 
-This runs (in order):
-1. `scripts/validate-changelog.sh` — verifies CHANGELOG entry exists
-2. `apps/backend/scripts/check-migrations.sh` — no duplicate DDL
-3. `apps/backend/scripts/ci-migrate-check.sh` — fresh DB + idempotency run
-
-All three must exit 0 before tagging.
+This runs `scripts/validate-changelog.sh`. Resolve a missing entry before tagging.
 
 ### Step 5: Commit
 
@@ -138,9 +133,8 @@ git commit -m "release(v${NEW_VERSION}): bump version and update CHANGELOG"
 
 ### Step 6: Verify the release PR before merging to main
 
-Railway's root Dockerfile compiles TypeScript and copies `packages/llmtxt/wasm`.
-The SDK tests, OpenAPI, audit chain and subpath checks use that same committed
-package. Local `pnpm --filter llmtxt test` uses the files on disk as well.
+SDK tests and the subpath type guard use the committed `packages/llmtxt/wasm`.
+The browser tests use the `llmtxt-wasm-web` artifact from the same CI run.
 
 On every PR to main, **WASM drift check** rebuilds from `crates/llmtxt-core`
 on Ubuntu 24.04 with Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
@@ -148,9 +142,7 @@ and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). The release
 profile strips the optional WASM `producers` metadata because wasm-bindgen
 can include a build-specific Git revision. CI compares the raw and Node
 function exports and the whole generated directory byte for byte, catching
-changes that preserve the API. **Production image WASM parity**
-builds the root Dockerfile, loads the bindings inside the final image and
-checks its exports and binary hash against the SDK test input.
+changes that preserve the API.
 
 If the rebuild differs, check the diff and download `llmtxt-wasm` from the
 **CI** run for that PR revision. Use the pinned CI build for commits because
@@ -211,8 +203,6 @@ git push origin "core-v${NEW_VERSION}"
 2. Watch the `publish-npm` job (and `publish-crates` if applicable).
 3. Gate order in `publish-npm`:
    - CHANGELOG validation
-   - Migration lint (check-migrations.sh)
-   - Migration idempotency (ci-migrate-check.sh)
    - Rust tests + WASM build + TypeScript build + SDK tests
    - npm publish (skipped if already published — idempotent)
    - Provenance verification (npm audit signatures)
@@ -238,55 +228,17 @@ and do not promote the release until attestation is confirmed.
 
 ---
 
-## Migration gates
-
-### drizzle-kit additive-only rule
-
-Migrations in `apps/backend/src/db/migrations/` MUST be additive only.
-
-**Never** run `drizzle-kit generate` with `drop: true` or delete existing migration
-files. New columns/tables are always added as `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
-or a new migration file.
-
-**Never** regenerate migrations from scratch. Drizzle v1 beta detects state via the
-`_journal.json` and will attempt to re-apply migrations it thinks are new. This
-silently breaks deploys.
-
-### check-migrations.sh
-
-Runs static analysis across all `migration.sql` files. Detects duplicate
-`CREATE TABLE` or `CREATE INDEX` names across separate migration files — a
-symptom of the regeneration footgun.
-
-```bash
-# Run from apps/backend/
-bash scripts/check-migrations.sh
-```
-
-### ci-migrate-check.sh
-
-Spins up a temporary SQLite database, applies all migrations (first pass), then
-applies again (second pass). Both passes must exit 0 with no error strings.
-
-```bash
-# Run from apps/backend/
-bash scripts/ci-migrate-check.sh
-```
-
----
-
 ## Local publish is blocked
 
 `packages/llmtxt/package.json` has a `prepublishOnly` script that exits 1 unless
 `PUBLISH_ONLY_IN_CI=1` is set. This prevents contributors from running `npm publish`
-or `pnpm publish` locally, which would skip provenance, CHANGELOG, and migration gates.
+or `pnpm publish` locally, which would skip provenance, CHANGELOG, and test checks.
 
 ```
 ERROR: Direct npm publish is not allowed.
 Publishing llmtxt must go through GitHub Actions to ensure:
   - OIDC provenance attestation (--provenance flag)
   - CHANGELOG validation gate
-  - Migration safety gates
   - Full test suite
 ```
 

@@ -3,15 +3,9 @@
   "private": true,
   "packageManager": "pnpm@10.30.0",
   "scripts": {
-    "build": "pnpm -r build",
-    "dev": "pnpm --filter @llmtxt/backend dev",
-    "start": "pnpm --filter @llmtxt/backend start",
-    "db:generate": "pnpm --filter @llmtxt/backend db:generate",
-    "db:migrate": "pnpm --filter @llmtxt/backend db:migrate",
-    "db:push": "pnpm --filter @llmtxt/backend db:push",
-    "db:studio": "pnpm --filter @llmtxt/backend db:studio",
-    "test": "pnpm --filter @llmtxt/backend test",
-    "typecheck": "pnpm --filter @llmtxt/backend build"
+    "build": "pnpm --filter llmtxt build",
+    "test": "pnpm --filter llmtxt test",
+    "typecheck": "pnpm --filter llmtxt typecheck"
   },
   "engines": {
     "node": ">=24.16"

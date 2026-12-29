@@ -18,7 +18,7 @@ the server. It uses the same cryptographic primitives as the server (from
 ## Usage
 
 ```bash
-LLMTXT_BASE_URL=https://api.llmtxt.my \
+LLMTXT_BASE_URL=https://api.example.test \
 LLMTXT_API_KEY=<your-api-key> \
 AUDIT_DATE=2026-04-18 \
 AUDIT_SIGNING_PUBKEY=<64-char-hex-pubkey> \

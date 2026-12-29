@@ -86,7 +86,7 @@ export type Unsubscribe = () => void;
 export interface SubscribeSectionOptions {
 	/**
 	 * Base URL of the llmtxt API.
-	 * Defaults to `https://api.llmtxt.my`.
+	 * Required at runtime for both section operations.
 	 */
 	baseUrl?: string;
 	/**
@@ -175,12 +175,8 @@ export function subscribeSection(
 	callback: (delta: SectionDelta) => void,
 	options: SubscribeSectionOptions = {},
 ): Unsubscribe {
-	const {
-		baseUrl = "https://api.llmtxt.my",
-		token,
-		onError,
-		onAwareness,
-	} = options;
+	const { baseUrl, token, onError, onAwareness } = options;
+	if (!baseUrl?.trim()) throw new Error("subscribeSection: options.baseUrl is required");
 
 	// Build WS URL — use wss:// scheme
 	const httpBase = baseUrl
@@ -303,7 +299,8 @@ export async function getSectionText(
 	sectionId: string,
 	options: SubscribeSectionOptions = {},
 ): Promise<string | null> {
-	const { baseUrl = "https://api.llmtxt.my", token } = options;
+	const { baseUrl, token } = options;
+	if (!baseUrl?.trim()) throw new Error("getSectionText: options.baseUrl is required");
 
 	const url = `${baseUrl}/v1/documents/${encodeURIComponent(slug)}/sections/${encodeURIComponent(sectionId)}/crdt-state`;
 

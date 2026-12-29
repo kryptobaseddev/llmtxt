@@ -5,8 +5,7 @@
  *  - Reads DATABASE_URL_PG env var. If absent, exports a factory that returns
  *    a skip sentinel so the caller can skip the Postgres run gracefully.
  *  - When the env var IS set, creates an isolated schema per test suite run
- *    (test_<random>), applies all migrations except the pgvector one (which
- *    requires a superuser extension that may not be available in test containers),
+ *    (test_<random>), applies the contract fixtures,
  *    then instantiates a PostgresBackend with injected schema + stub Wave B/C deps.
  *  - Returns a cleanup function that drops the isolated schema after the suite.
  *
@@ -31,24 +30,14 @@ import { PostgresBackend } from '../../pg/pg-backend.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// ── Migration paths ─────────────────────────────────────────────────────────
-//
-// All migrations except pgvector (requires superuser extension).
-// Paths are resolved relative to this file; in the compiled output they map to
-// the same relative structure under dist/.
-//
-// We walk up from packages/llmtxt/src/__tests__/helpers/ to the repo root and
-// then into apps/backend/src/db/migrations-pg/.
-
-const BACKEND_ROOT = path.resolve(__dirname, '../../../../../apps/backend/src');
+const PG_FIXTURES = path.resolve(__dirname, '../../../test/pg');
 const MIGRATION_SQL_PATHS = [
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260415210842_swift_roland_deschain/migration.sql'),
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260415235846_square_sentinel/migration.sql'),
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260416000001_w1_constraints/migration.sql'),
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260416000002_event_seq_counter/migration.sql'),
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260416021212_natural_shiva/migration.sql'),
-  path.join(BACKEND_ROOT, 'db/migrations-pg/20260416030000_w3_bft_a2a_inbox/migration.sql'),
-  // pgvector (20260416040000) is intentionally excluded — requires superuser extension.
+  path.join(PG_FIXTURES, '20260415210842_swift_roland_deschain.sql'),
+  path.join(PG_FIXTURES, '20260415235846_square_sentinel.sql'),
+  path.join(PG_FIXTURES, '20260416000001_w1_constraints.sql'),
+  path.join(PG_FIXTURES, '20260416000002_event_seq_counter.sql'),
+  path.join(PG_FIXTURES, '20260416021212_natural_shiva.sql'),
+  path.join(PG_FIXTURES, '20260416030000_w3_bft_a2a_inbox.sql'),
 ];
 
 // ── Availability sentinel ──────────────────────────────────────────────────
@@ -64,13 +53,7 @@ export const PG_AVAILABLE = Boolean(process.env.DATABASE_URL_PG);
 // table) can operate.
 //
 // appendDocumentEventStub: performs the atomic seq counter increment and inserts
-// an event row directly — it mirrors the core logic in apps/backend/src/lib/
-// document-events.ts but is self-contained so the test helper doesn't cross
-// the apps/backend package boundary.
-//
-// NOTE: This stub does NOT compute the SHA-256 hash chain. Chain integrity is
-// exercised by apps/backend integration tests. The contract test only verifies
-// event round-trip (append + query).
+// an event row directly. This contract covers round-tripping, not hashing.
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function appendDocumentEventStub(
@@ -103,9 +86,8 @@ async function appendDocumentEventStub(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { eq, desc, sql: ormSql } = (await import('drizzle-orm' as any)) as any;
 
-  // We need the schema table objects. Import dynamically from apps/backend.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schemaPg = (await import(pathToFileURL(path.join(BACKEND_ROOT, 'db/schema-pg.js')).href as any)) as any;
+  const schemaPg = (await import(pathToFileURL(path.join(PG_FIXTURES, 'schema-pg.ts')).href as any)) as any;
   const { documentEvents, documents } = schemaPg;
 
   // Atomically increment seq counter on the documents row (keyed by slug or id)
@@ -972,7 +954,7 @@ export interface PgBackendHandle {
 
 /**
  * Create an isolated PostgresBackend instance backed by a temporary Postgres
- * schema.  Applies all migrations (except pgvector), injects schema + stubs,
+ * schema.  Applies the test schema, injects schema + stubs,
  * and returns a cleanup callback to drop the schema after the test suite.
  *
  * Throws if DATABASE_URL_PG is not set.
@@ -1001,13 +983,7 @@ export async function createPgBackend(): Promise<PgBackendHandle> {
 
   // Apply migrations in order
   for (const migPath of MIGRATION_SQL_PATHS) {
-    let migrationSql: string;
-    try {
-      migrationSql = await readFile(migPath, 'utf-8');
-    } catch {
-      console.warn(`[test-pg] Migration file not found, skipping: ${migPath}`);
-      continue;
-    }
+    const migrationSql = await readFile(migPath, 'utf-8');
 
     const statements = migrationSql
       .split('--> statement-breakpoint')
@@ -1028,7 +1004,7 @@ export async function createPgBackend(): Promise<PgBackendHandle> {
 
   // Import schema-pg dynamically (avoids cross-package static import during build)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schemaPg = (await import(pathToFileURL(path.join(BACKEND_ROOT, 'db/schema-pg.js')).href as any)) as any;
+  const schemaPg = (await import(pathToFileURL(path.join(PG_FIXTURES, 'schema-pg.ts')).href as any)) as any;
 
   // Create PostgresBackend with the suite connection string
   const inner = new PostgresBackend({

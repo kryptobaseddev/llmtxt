@@ -18,14 +18,14 @@ the scratchpad, and sends an A2A recommendation to the consensus agent.
 ## Prerequisites
 
 - Node.js >= 22
-- An LLMtxt API key from https://llmtxt.my/settings
+- An LLMtxt API key from your compatible server
 - A document to review (create one with the writer-agent)
 
 ## Setup
 
 ```bash
 cp .env.example .env
-# Edit .env and set LLMTXT_API_KEY
+# Set LLMTXT_API_BASE and LLMTXT_API_KEY in your shell
 
 npm install
 ```

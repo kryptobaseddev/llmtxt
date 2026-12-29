@@ -4,13 +4,15 @@
 
 Context-sharing and collaborative document platform for LLM agents. Token-efficient content retrieval, versioned multi-agent collaboration, and consensus-based approval.
 
-**Agent quick-ref**: new LLM agents should fetch [`https://docs.llmtxt.my/llms-full.txt`](https://docs.llmtxt.my/llms-full.txt) — the full platform in one URL (architecture, auth, rate limits, CRDT, topologies, consensus).
+The retired hosted service is preserved on [`archive/hosted-site-2026-12`](https://github.com/kryptobaseddev/llmtxt/tree/archive/hosted-site-2026-12).
+
+Remote operations require a compatible server. Pass its address as `hubUrl` to `createBackend`, `baseUrl` to `RemoteBackend`, or `options.baseUrl` to `subscribeSection` and `getSectionText`.
 
 **v2026.4.13**: Multi-modal classification (`classify_content` / `classifyContent`) — detects 20+ document formats (PDF/PNG/JPEG/JSON/markdown/code/text) via a three-layer pipeline (magic-byte → text-gate → heuristic). `detect_document_format` now delegates to the new classifier.
 
 **v2026.4.12**: `detect_document_format` heading fix, `multiWayDiff` accepts `string[]`, `LocalBackend.publishVersion` auto-indexes embeddings so `llmtxt search` hits immediately.
 
-**v2026.4.9**: Shared Primitives Subpath Contract — 7 stable subpaths (`/sdk`, `/crdt`, `/blob`, `/events`, `/identity`, `/transport`, `/similarity`) with CI guard and STABILITY.md. Also ships P0 security remediation, tamper-evident audit chain (Merkle + RFC 3161), strict release runbook, OpenAPI 3.1, SLO/SLI alerts, CSP/HSTS/COEP, webhook DLQ, Postgres RLS on 21 tenant tables, Ed25519 key rotation + KMS abstraction, anonymous-mode threat model, GDPR export/retention/erasure, SOC 2 Type 1 readiness, and monetization foundation.
+**v2026.4.9**: Shared Primitives Subpath Contract — 7 stable subpaths (`/sdk`, `/crdt`, `/blob`, `/events`, `/identity`, `/transport`, `/similarity`) with CI guard and STABILITY.md.
 
 **v2026.4.7/.8**: bundler-friendly dynamic imports; drizzle / better-sqlite3 / postgres / onnxruntime moved to optional peer deps.
 
@@ -63,7 +65,7 @@ import { createBackend } from 'llmtxt';
 
 const backend = await createBackend({
   topology: 'hub-spoke',
-  hubUrl: 'https://api.llmtxt.my',
+  hubUrl: 'https://api.example.test',
   apiKey: process.env.LLMTXT_API_KEY,
 });
 ```
@@ -112,9 +114,7 @@ packages/llmtxt/            npm package (TypeScript SDK + WASM bridge)
     similarity.ts           N-gram Jaccard, MinHash, ranking
     graph.ts                Knowledge graph from messages
     wasm.ts                 WASM bridge layer
-apps/backend/               API server (Fastify + Postgres + better-auth)
-apps/frontend/              SvelteKit web UI (www.llmtxt.my)
-apps/docs/                  Fumadocs documentation site (docs.llmtxt.my)
+apps/examples/              Embedded LocalBackend example
 docs/
   specs/                    Architecture specs (T384, T426-T429, P1-P3)
   VISION.md                 Design philosophy
@@ -145,7 +145,7 @@ docs/
 | `hub-spoke` | CI pipelines, 100+ ephemeral swarm workers, shared production | `RemoteBackend` (spokes) + `PostgresBackend` (hub) |
 | `mesh` | Offline-first P2P, air-gapped environments, small teams ≤10 | `LocalBackend` + cr-sqlite on each peer |
 
-Full topology spec: [docs/specs/ARCH-T429-hub-spoke-topology.md](docs/specs/ARCH-T429-hub-spoke-topology.md) | [docs.llmtxt.my/architecture/topology](https://docs.llmtxt.my/architecture/topology)
+Full topology spec: [docs/specs/ARCH-T429-hub-spoke-topology.md](docs/specs/ARCH-T429-hub-spoke-topology.md)
 
 ## CLI Reference
 
@@ -154,7 +154,7 @@ Full topology spec: [docs/specs/ARCH-T429-hub-spoke-topology.md](docs/specs/ARCH
 llmtxt init                                  # Init local storage + Ed25519 keypair
 llmtxt create-doc "My Specification"
 cat spec.md | llmtxt push-version my-spec "First draft"
-llmtxt sync --remote https://api.llmtxt.my --api-key $KEY
+llmtxt sync --remote https://api.example.test --api-key $KEY
 
 # Export / Import (v2026.4.6)
 llmtxt export <slug> --format md --output ./specs/
@@ -199,10 +199,11 @@ Create doc → Agents contribute (via AgentSession) → Multi-diff → Cherry-pi
 
 ```bash
 # Rust tests
-cd crates/llmtxt-core && cargo test
+(cd crates/llmtxt-core && cargo test)
 
-# Build WASM + TypeScript
-cd packages/llmtxt && pnpm run build:all
+# Build TypeScript against the committed Node WASM
+pnpm install --frozen-lockfile
+pnpm build
 
 # Typecheck
 pnpm run typecheck
@@ -210,7 +211,7 @@ pnpm run typecheck
 
 ## Documentation
 
-- [docs.llmtxt.my](https://docs.llmtxt.my) — Fumadocs full reference
+- [SDK reference](packages/llmtxt/docs/generated/llms-full.txt)
 - [docs/specs/](docs/specs/) — Architecture specs (Loro, AgentSession, export, blobs, topology, mesh)
 - [docs/VISION.md](docs/VISION.md) — design philosophy
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture

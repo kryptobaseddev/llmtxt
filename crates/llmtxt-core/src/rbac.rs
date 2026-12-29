@@ -3,10 +3,6 @@
 //! Defines the canonical Permission and Role types, plus the
 //! ROLE_PERMISSIONS matrix. These are exported from the SDK so all
 //! consumers share the same definitions.
-//!
-//! The Fastify RBAC middleware (`apps/backend/src/middleware/rbac.ts`)
-//! imports types from `llmtxt` (the SDK) and uses the JSON-serialised
-//! matrix for permission lookups.
 
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;

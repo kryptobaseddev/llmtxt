@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
+
 ### Added
 - `llmtxt/lmd` (experimental): scanning, checked inclusion, safe HTML, citations, guarded edits, agent views, maps and graphs for Linked Markdown. (T857)
 - `llmtxt/lmd/web` (experimental): the same functions for browsers and workers, loaded by an explicit `init`. `llmtxt/fixtures/lmd` holds versioned scan fixtures. (T857)
@@ -67,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **T766**: Auto-generated Postman v2.1 collection (93 requests / 31 folders) under `docs/api/postman/`; CI regenerates on `openapi.json` change.
 - **T767**: Error catalog (`docs/api/error-codes.md`) — 113 error codes across 12 HTTP status codes.
-- **T768**: OpenAPI prod fix — `/openapi.json` and `/docs/api` now return 200 on prod (Dockerfile COPY added); 76 paths, 93 operations, 0 validation errors.
+- **T768**: OpenAPI prod fix — `/openapi.json` and `/docs/api` now return 200 on prod (image copy added); 76 paths, 93 operations, 0 validation errors.
 
 ### Added — Aggregate Documentation (T770)
 
@@ -83,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Multi-Pod Production Verification
 
-- `railway.toml` `replicas = 2`; live cross-pod verification documented in `claudedocs/agent-outputs/T765-prod-multipod-verify.md`.
+- Railway `replicas = 2`; live cross-pod verification documented in `claudedocs/agent-outputs/T765-prod-multipod-verify.md`.
 
 ## [2026.4.10] — 2026-04-19
 
@@ -99,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **T703**: Redis-backed scratchpad durability — scratchpad entries persisted via Redis Streams + consumer group; no data loss on pod churn.
 - **T704**: Enforced leases — `STRICT_LEASES` env flag activates server-side lease validation on every document `PUT`; clients with expired leases receive `423 Locked`.
 - **T705**: TSA token production verification — timestamp tokens are now verified against the live TSA endpoint at read time; `/api/v1/audit/tsa/status` reports TSA reachability and last-token age.
-- **T706**: SLO alerts live Grafana verification + `ops/slo-verification.md` runbook confirming all burn-rate alerts fire correctly under synthetic load.
+- **T706**: SLO alerts live Grafana verification + the archived SLO verification runbook confirming all burn-rate alerts fire correctly under synthetic load.
 
 ### Added — Data & Search (T707-T708)
 
@@ -260,7 +263,7 @@ validates any `Backend` implementation against the full interface contract.
 Covers documents, versions, lifecycle transitions, events, leases, scratchpad,
 A2A, identity, and nonces.
 
-**T334: Fastify LocalBackend plugin** (`apps/backend/src/plugins/local-backend-plugin.ts`)
+**T334: Fastify LocalBackend plugin** (archived backend `local-backend-plugin.ts`)
 — Fastify plugin that decorates the app with `fastify.localBackend`. New routes
 can use the portable SDK without touching the existing Drizzle/Postgres layer.
 
@@ -277,7 +280,7 @@ local documents/events not in remote. State vector exchange for CRDT sections.
 — runnable end-to-end example showing 4 patterns: task attachment docs, BFT
 decision records, A2A coordination, real-time presence.
 
-**T339: Docs** (`apps/docs/content/docs/embed/cleo-pm.mdx`) — documentation
+**T339: Docs** (archived docs `cleo-pm.mdx`) — documentation
 page covering all 4 CLEO + LLMtxt integration patterns with working snippets.
 
 **T340: Subpath exports** — `llmtxt/local`, `llmtxt/remote`, `llmtxt/cli` added
@@ -294,7 +297,7 @@ so the CLI and embedded consumers find migrations at runtime.
 
 ### Changed — SDK-First Refactor (T111)
 
-All 22 violations from `docs/SSOT-AUDIT.md` resolved. `crates/llmtxt-core` is now the canonical Single Source of Truth (SSoT) for all portable primitives. `packages/llmtxt` is a thin WASM wrapper + TypeScript types. `apps/backend` imports only from the SDK — no more direct `node:crypto`, no more pure-TS re-implementations.
+All 22 violations from `docs/SSOT-AUDIT.md` resolved. `crates/llmtxt-core` is now the canonical Single Source of Truth (SSoT) for all portable primitives. `packages/llmtxt` is a thin WASM wrapper + TypeScript types. archived backend imports only from the SDK — no more direct `node:crypto`, no more pure-TS re-implementations.
 
 **Rust primitives added to `crates/llmtxt-core`** (WASM-exported via `packages/llmtxt`):
 - `crypto::sign_webhook_payload` (HMAC-SHA256 for webhook signing) — replaces backend `createHmac`
@@ -345,7 +348,7 @@ T112 (NAPI-RS native bindings) deferred 2026-04-15 pending production benchmark 
 - **frontend**: Version selector dropdown on Content tab with "Version N of M" indicator
 - **frontend**: Token stats clearly label original vs compressed counts
 - **frontend**: Favicons, OG meta tags, Twitter cards, per-page dynamic OG tags
-- **infra**: Cloudflare Configuration Rule bypassing bot detection for api.llmtxt.my
+- **infra**: Cloudflare Configuration Rule bypassing bot detection for the hosted API
 
 ### Changed
 - **backend**: Anonymous sessions can now use lifecycle transitions, approvals, rejections, patches, and signed URL creation

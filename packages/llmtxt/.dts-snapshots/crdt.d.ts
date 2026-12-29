@@ -79,7 +79,7 @@ export type Unsubscribe = () => void;
 export interface SubscribeSectionOptions {
     /**
      * Base URL of the llmtxt API.
-     * Defaults to `https://api.llmtxt.my`.
+     * Required at runtime for both section operations.
      */
     baseUrl?: string;
     /**
