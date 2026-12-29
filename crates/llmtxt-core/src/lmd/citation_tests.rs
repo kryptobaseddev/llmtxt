@@ -288,7 +288,7 @@ fn cite_uses_exact_block_bytes_and_reports_source_spans_in_both_units() {
             String::from_utf16(&units[b.clone()]).unwrap()
         );
     }
-    let renamed = rewrite_references(&source, &BTreeMap::from([("B", "A")]));
+    let renamed = rewrite_references(&source, &BTreeMap::from([("B", "A")])).unwrap();
     assert_eq!(renamed.source, source.replace("B@3", "A@3"));
     for range in [0..0, 1..2, 0..usize::MAX] {
         assert_eq!(cite("B@3", "🦀", range), Err(CiteError::InvalidSpan));

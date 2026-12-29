@@ -144,7 +144,7 @@ fn rewrite_changes_only_original_targets_once() {
         "{inert}[[old#Title|old]] [[ project:old@4#^key |old]]\r![[old| summary ]]\nsupersedes:: [[old]]\n@old #old [[新]]"
     );
     let map = BTreeMap::from([("old", "新"), ("新", "changed")]);
-    let result = rewrite_references(&input, &map);
+    let result = rewrite_references(&input, &map).unwrap();
     assert_eq!(
         result.source,
         format!(
@@ -158,7 +158,7 @@ fn rewrite_changes_only_original_targets_once() {
             map[&input[change.old_span]]
         );
     }
-    let noop = rewrite_references("[[x]]", &BTreeMap::from([("x", "x")]));
+    let noop = rewrite_references("[[x]]", &BTreeMap::from([("x", "x")])).unwrap();
     assert!(noop.changes.is_empty());
 }
 
@@ -244,7 +244,7 @@ fn escaped_examples_protect_labels_too() {
     let input = r"\[[old|@old #old]] \![[old]] \@old \#old [[old]]";
     let doc = scan(input);
     assert_eq!(doc.references.len(), 1);
-    let changed = rewrite_references(input, &BTreeMap::from([("old", "new")]));
+    let changed = rewrite_references(input, &BTreeMap::from([("old", "new")])).unwrap();
     assert_eq!(
         changed.source,
         r"\[[old|@old #old]] \![[old]] \@old \#old [[new]]"

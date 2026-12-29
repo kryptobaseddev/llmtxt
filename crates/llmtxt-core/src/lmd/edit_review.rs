@@ -7,7 +7,7 @@ fn renames_are_atomic_and_scoped_by_kind_and_scheme() {
     let text = "[[foo]] @foo #foo [[task:foo]] ![[foo]]\nrel:: [[foo]]";
     let map = BTreeMap::from([("foo", "bar")]);
     assert_eq!(
-        rewrite_references(text, &map).source,
+        rewrite_references(text, &map).unwrap().source,
         text.replacen("foo", "bar", 1)
     );
     for (kind, scheme, token) in [
@@ -40,7 +40,7 @@ fn renames_are_atomic_and_scoped_by_kind_and_scheme() {
             rewrite_references_in(input, ReferenceKind::Link, None, &map),
             Err(EditConflict::InvalidTarget { .. })
         ));
-        assert_eq!(rewrite_references(input, &map).source, input);
+        assert!(matches!(rewrite_references(input, &map), Err(EditConflict::InvalidTarget { .. })));
     }
     assert!(matches!(
         rewrite_references_in(
@@ -59,7 +59,7 @@ fn html_block_tails_code_and_fences_are_never_renamed() {
     let source = format!("{raw}[[x]]");
     assert_eq!(scan(&source).references.len(), 1);
     assert_eq!(
-        rewrite_references(&source, &BTreeMap::from([("x", "y")])).source,
+        rewrite_references(&source, &BTreeMap::from([("x", "y")])).unwrap().source,
         format!("{raw}[[y]]")
     );
 }
@@ -129,7 +129,7 @@ fn only_scan_utf16_converts_editor_offsets() {
         6
     );
     assert_eq!(lint(source)[0].span, 11..14);
-    let result = rewrite_references(source, &BTreeMap::from([("x", "🦀")]));
+    let result = rewrite_references(source, &BTreeMap::from([("x", "🦀")])).unwrap();
     assert_eq!(result.changes[0].old_span, 8..9);
     assert_eq!(result.changes[0].new_span, 8..12);
     let edit = edit_section(source, "s0", "🦀", &doc.sections[0].sha256).unwrap();

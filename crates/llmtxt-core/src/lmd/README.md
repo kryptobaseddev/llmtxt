@@ -18,7 +18,7 @@ pub fn rewrite_references_in<K: Borrow<str> + Ord, V: AsRef<str>>(
 ) -> Result<Rewrite, EditConflict>
 pub fn rewrite_references<K: Borrow<str> + Ord, V: AsRef<str>>(
     source: &str, mapping: &BTreeMap<K, V>
-) -> Rewrite
+) -> Result<Rewrite, EditConflict>
 pub fn component_manifest(source: &str) -> ComponentManifest<'_>
 pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, CiteError>
 pub fn check_citations<'a>(source: &'a str, resolver: &'a dyn Resolver)
@@ -53,7 +53,7 @@ The block ID is `b-` followed by its full SHA-256. Repeated identical blocks rec
 
 `edit_block` refuses every duplicate hash ID, including the first occurrence, with `Ambiguous`. Supply a complete current block span to `edit_block_at` to choose a specific copy. Both verify the expected SHA-256.
 
-`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. The two-argument convenience call returns the original text and no changes on rejection. The scoped call reports `InvalidTarget` with the offending source span.
+`rewrite_references` maps only bare links. Mapping `foo` to `bar` changes `[[foo]]` and leaves `@foo`, `#foo`, `![[foo]]` and `[[task:foo]]` untouched. Use `rewrite_references_in` with an exact kind and scheme for other namespaces. Both replace local target spans simultaneously and validate that each replacement parses with the same kind, namespace, pin and suffix. Invalid substitutions abort the entire batch. Both calls report `InvalidTarget` with the offending source span.
 
 ### Live block identities
 
