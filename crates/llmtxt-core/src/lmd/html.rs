@@ -9,7 +9,7 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use pulldown_cmark_escape::escape_html;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use url::{Url, form_urlencoded};
 
 pub struct RenderOptions<'a> {
@@ -79,23 +79,23 @@ pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered {
         source.len(),
     );
     let plan = state.checked(source);
-    document(source, &options, Some((&plan, &state.revoked)), "lmd-")
+    document(source, &options, Some(&plan), "lmd-")
 }
 
 fn document(
     source: &str,
     options: &RenderOptions<'_>,
-    checked: Option<(&Plan, &HashSet<String>)>,
+    checked: Option<&Plan>,
     prefix: &str,
 ) -> Rendered {
     let mut diagnostics = lint(source);
     let mut offsets = Vec::new();
     let (clean, children) = match checked {
-        Some((plan, revoked)) => plan.redact(source, revoked, &mut diagnostics, &mut offsets),
+        Some(plan) => plan.redact(source, &mut diagnostics, &mut offsets),
         None => (Cow::Borrowed(source), HashMap::new()),
     };
     let original = match checked {
-        Some((plan, revoked)) => plan.project(source, &clean, revoked, true),
+        Some(plan) => plan.project(source, &clean, true),
         None => scan(source),
     };
     let source = clean.as_ref();
@@ -123,7 +123,6 @@ fn document(
         source,
         &original,
         &children,
-        checked.map(|(_, revoked)| revoked),
         options,
         &mut result.diagnostics,
     );
@@ -319,7 +318,6 @@ fn slots(
     source: &str,
     doc: &LmdDoc<'_>,
     children: &HashMap<usize, Child<'_>>,
-    revoked: Option<&HashSet<String>>,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Slot> {
@@ -368,16 +366,16 @@ fn slots(
         {
             continue;
         }
-        let html = if let (Some(child), Some(revoked)) = (children.get(&r.span.start), revoked) {
+        let html = if let Some(child) = children.get(&r.span.start) {
             let embed = child.embed;
             let start = diagnostics.len();
-            let html = if let Some(card) = embed.card(child.address, revoked, diagnostics) {
+            let html = if let Some(card) = embed.card(child.address, diagnostics) {
                 format!("<p>{}</p>\n", escaped(&card))
             } else {
                 let page = document(
                     &embed.text,
                     options,
-                    Some((&embed.plan, revoked)),
+                    Some(&embed.plan),
                     &format!("lmd-e{}-", embed.index),
                 );
                 diagnostics.extend(page.diagnostics);

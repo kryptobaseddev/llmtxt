@@ -132,7 +132,7 @@ pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> 
     let mut state = Expansion::new(resolver, options, source.len());
     let plan = state.checked(source);
     let mut result = Expanded::default();
-    plan.write(source, &state.revoked, &mut HashSet::new(), &mut result);
+    plan.write(source, &mut HashSet::new(), &mut result);
     result.incomplete = incomplete(&result.diagnostics);
     result
 }
@@ -160,6 +160,8 @@ pub(super) fn incomplete(issues: &[Diagnostic]) -> Option<DiagnosticCode> {
 
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
+/// A render that loses access to a document midway starts over without it.
+const MAX_TRIES: usize = 4;
 
 // Host-only evidence. A verified document may still have a much smaller reader view.
 #[derive(PartialEq, Eq)]
@@ -177,33 +179,29 @@ pub(super) struct Lookup {
     body: Arc<String>,
 }
 
-// Assign remainders in source order, independent of the resolver's answers.
-fn share(total: usize, count: usize, index: usize) -> usize {
-    total / count + usize::from(index < total % count)
-}
-
-#[derive(Clone, Copy, Default)]
-struct Bytes {
-    projected: usize,
-    views: usize,
-    metadata: usize,
-    passages: usize,
-    targets: usize,
-    pins: usize,
-}
-
 pub(super) struct Expansion<'a> {
     resolver: &'a dyn Resolver,
     options: ExpandOptions,
-    bytes: Bytes,
-    embeds_left: usize,
+    projected: usize,
+    remaining: usize,
+    metadata_remaining: usize,
+    attempts: usize,
+    embed_index: usize,
     active: Vec<Arc<str>>,
     calls_left: usize,
+    passage_remaining: usize,
+    target_remaining: usize,
+    pin_remaining: usize,
     cache_remaining: usize,
     cached_bytes: HashMap<Arc<SourceKey>, Arc<String>>,
-    // Suppress inconsistent copies only after a fresh delivery lookup.
     denied_requests: HashSet<String>,
-    pub revoked: HashSet<String>,
+    // Canonical addresses supplied for each request in this try.
+    granted: HashMap<String, HashSet<String>>,
+    // Granted and then refused. Later tries treat these as missing from the start.
+    withdrawn: HashSet<String>,
+    // This try used a document that it later lost, so its output is discarded.
+    tainted: bool,
+    halted: bool,
 }
 
 pub(super) struct Plan(Vec<Occurrence>);
@@ -214,13 +212,14 @@ struct Occurrence {
     line: usize,
     attempted_embed: bool,
     result: Result<Box<Inclusion>, DiagnosticCode>,
+    // Loaded but not shown. It spent budget, so its access is checked again too.
+    unshown: Option<Box<Binding>>,
 }
 
 struct Inclusion {
     binding: Binding,
     pin_checks: Plan,
     pin_text: String,
-    delivery_error: Option<DiagnosticCode>,
     embed: Option<Embed>,
 }
 
@@ -243,7 +242,14 @@ impl Occurrence {
             line: r.line,
             attempted_embed: false,
             result: Err(DiagnosticCode::ResolutionLimit),
+            unshown: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.attempted_embed = false;
+        self.result = Err(DiagnosticCode::ResolutionLimit);
+        self.unshown = None;
     }
 
     // Reborrow exactly one original token, never its new neighbours.
@@ -266,13 +272,10 @@ impl Occurrence {
         r
     }
 
-    fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
+    fn visible(&self) -> Result<&Inclusion, DiagnosticCode> {
         let item = self.result.as_deref().map_err(|code| *code)?;
-        if revoked.contains(&item.binding.address) {
-            return Err(DiagnosticCode::Missing);
-        }
         for check in &item.pin_checks.0 {
-            check.visible(revoked)?;
+            check.visible()?;
         }
         // Do not expose even the outer pin or range of an unsafe excerpt.
         if let Some(embed) = &item.embed
@@ -280,7 +283,7 @@ impl Occurrence {
         {
             for nested in &embed.plan.0 {
                 if nested.span.start < range.start || nested.span.end > range.end {
-                    nested.visible(revoked)?;
+                    nested.visible()?;
                 }
             }
         }
@@ -297,45 +300,24 @@ impl Plan {
         )
     }
 
-    // Keep depth-first HTML IDs, but never number the contents of a withheld embed.
-    fn number_embeds(&mut self, revoked: &HashSet<String>, index: &mut usize) {
-        for item in &mut self.0 {
-            if !item.attempted_embed {
-                continue;
-            }
-            *index += 1;
-            if item.visible(revoked).is_ok()
-                && let Ok(inclusion) = &mut item.result
-                && let Some(embed) = &mut inclusion.embed
-            {
-                embed.index = *index;
-                embed.plan.number_embeds(revoked, index);
-            }
-        }
-    }
-
-    pub(super) fn truncated(&self, revoked: &HashSet<String>) -> bool {
-        self.0.iter().any(|item| match item.visible(revoked) {
+    pub(super) fn truncated(&self) -> bool {
+        self.0.iter().any(|item| match &item.result {
             Err(code) => code.is_limit(),
-            Ok(inclusion) => inclusion
-                .embed
-                .as_ref()
-                .is_some_and(|e| e.plan.truncated(revoked)),
+            Ok(inclusion) => {
+                inclusion.pin_checks.truncated()
+                    || inclusion.embed.as_ref().is_some_and(|e| e.plan.truncated())
+            }
         })
     }
 
-    pub(super) fn reader_spans(
-        &self,
-        revoked: &HashSet<String>,
-        inline: bool,
-    ) -> impl Iterator<Item = Option<super::Span>> {
+    pub(super) fn reader_spans(&self, inline: bool) -> impl Iterator<Item = Option<super::Span>> {
         let mut cursor = 0;
         let mut projected = 0;
         self.0.iter().map(move |item| {
             projected += item.span.start - cursor;
             cursor = item.span.end;
             let start = projected;
-            match item.visible(revoked) {
+            match item.visible() {
                 Err(code) => {
                     projected += code.marker().len();
                     return None;
@@ -355,11 +337,10 @@ impl Plan {
         &self,
         original: &'a str,
         clean: &'a str,
-        revoked: &HashSet<String>,
         inline: bool,
     ) -> LmdDoc<'a> {
         let mut doc = structure(clean);
-        for (item, span) in self.0.iter().zip(self.reader_spans(revoked, inline)) {
+        for (item, span) in self.0.iter().zip(self.reader_spans(inline)) {
             if let Some(span) = span {
                 let mut r = item.reference(original);
                 r.span = span;
@@ -369,27 +350,21 @@ impl Plan {
         doc
     }
 
-    fn write(
-        &self,
-        text: &str,
-        revoked: &HashSet<String>,
-        used: &mut HashSet<Source>,
-        out: &mut Expanded,
-    ) {
+    fn write(&self, text: &str, used: &mut HashSet<Source>, out: &mut Expanded) {
         let mut cursor = 0;
         for item in &self.0 {
             out.text.push_str(&text[cursor..item.span.start]);
-            match item.visible(revoked) {
+            match item.visible() {
                 Ok(inclusion) => {
                     if let Some(embed) = &inclusion.embed {
                         let address = embed.reader_address(&inclusion.binding.address);
                         let offset = out.text.len();
                         let position = out.sources.len();
                         let start = out.diagnostics.len();
-                        if let Some(card) = embed.card(address, revoked, &mut out.diagnostics) {
+                        if let Some(card) = embed.card(address, &mut out.diagnostics) {
                             out.text.push_str(&card);
                         } else {
-                            embed.plan.write(&embed.text, revoked, used, out);
+                            embed.plan.write(&embed.text, used, out);
                         }
                         // Hash after redaction and expansion, keeping parents before children.
                         let source = Source {
@@ -428,7 +403,6 @@ impl Plan {
     pub(super) fn redact<'a>(
         &'a self,
         text: &'a str,
-        revoked: &HashSet<String>,
         diagnostics: &mut Vec<Diagnostic>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> (Cow<'a, str>, HashMap<usize, Child<'a>>) {
@@ -437,7 +411,7 @@ impl Plan {
         let mut cursor = 0;
         let mut limit_reported = false;
         for item in &self.0 {
-            match item.visible(revoked) {
+            match item.visible() {
                 Ok(inclusion) => {
                     if let Some(embed) = &inclusion.embed {
                         let start = clean.len() + (item.span.start - cursor);
@@ -500,20 +474,13 @@ impl Embed {
 
     // A card is derived from the checked document. Its generated address and
     // byte count are never themselves parsed as references.
-    pub(super) fn card(
-        &self,
-        address: &str,
-        revoked: &HashSet<String>,
-        issues: &mut Vec<Diagnostic>,
-    ) -> Option<String> {
+    pub(super) fn card(&self, address: &str, issues: &mut Vec<Diagnostic>) -> Option<String> {
         let span = self.card.as_ref()?;
-        let (clean, _) = self
-            .plan
-            .redact(&self.text, revoked, issues, &mut Vec::new());
+        let (clean, _) = self.plan.redact(&self.text, issues, &mut Vec::new());
         let mut bytes = span.len();
         for item in &self.plan.0 {
             if span.contains(&item.span.start)
-                && let Err(code) = item.visible(revoked)
+                && let Err(code) = item.visible()
             {
                 bytes = bytes.saturating_sub(item.span.len()) + code.marker().len();
             }
@@ -532,125 +499,114 @@ impl<'a> Expansion<'a> {
         Self {
             resolver,
             options,
-            bytes: Bytes {
-                projected,
-                targets: options.max_bytes,
-                passages: options.max_bytes,
-                metadata: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
-                ..Bytes::default()
-            },
-            embeds_left: MAX_EMBEDS,
+            projected,
+            remaining: options.max_bytes,
+            metadata_remaining: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
+            attempts: 0,
+            embed_index: 0,
             active: Vec::new(),
             calls_left: MAX_RESOLUTIONS,
+            passage_remaining: options.max_bytes,
+            target_remaining: options.max_bytes,
+            pin_remaining: options.max_bytes,
             cache_remaining: options.max_bytes,
             cached_bytes: HashMap::new(),
             denied_requests: HashSet::new(),
-            revoked: HashSet::new(),
+            granted: HashMap::new(),
+            withdrawn: HashSet::new(),
+            tainted: false,
+            halted: false,
         }
     }
 
     pub(super) fn checked(&mut self, source: &str) -> Plan {
         let mut plan = Plan::pending(&reader(source).references, 0);
         self.check(&mut [(source, &mut plan)]);
-        plan.number_embeds(&self.revoked, &mut 0);
         plan
     }
 
-    // Only authored occurrences determine shares. An unused share cannot reveal
-    // how much work a missing or subsequently revoked sibling would have done.
+    /// Fill the plans from one consistent view of the reader's access. If a document
+    /// is granted and then refused, its size could show in what its neighbours get.
+    /// Discard that try and start over as if the document had never been granted.
+    /// After the last try nothing is shown.
     pub(super) fn check(&mut self, roots: &mut [(&str, &mut Plan)]) {
-        let mut items: Vec<_> = roots
-            .iter_mut()
-            .flat_map(|(source, plan)| plan.0.iter_mut().map(|item| (*source, item)))
-            .take(MAX_RESOLUTIONS / 2)
-            .collect();
-        let count = items.len();
-        let embeds = items
-            .iter()
-            .filter(|(source, item)| source[item.span.clone()].starts_with("![["))
-            .count();
-        let max = self.options.max_bytes;
-        let growth = max.saturating_sub(self.bytes.projected);
-        let mut allocations = HashMap::new();
-        for (i, (source, item)) in items.iter().enumerate() {
-            // Repeated identical tokens keep their cumulative byte budget.
-            let bytes = allocations
-                .entry(&source[item.span.clone()])
-                .or_insert(Bytes {
-                    projected: self.bytes.projected.max(max),
-                    ..Bytes::default()
-                });
-            let size = share(max, count, i);
-            bytes.targets += size;
-            bytes.passages += size;
-            bytes.views += size;
-            bytes.pins += size;
-            bytes.metadata += share(crate::DEFAULT_MAX_CONTENT_BYTES as usize, count, i);
-            bytes.projected -= share(growth, count, i);
+        let projected = self.projected;
+        for _ in 0..MAX_TRIES {
+            self.attempt(roots);
+            if !self.tainted {
+                return;
+            }
+            for (_, plan) in roots.iter_mut() {
+                plan.0.iter_mut().for_each(Occurrence::reset);
+            }
+            *self = Self {
+                withdrawn: std::mem::take(&mut self.withdrawn),
+                ..Self::new(self.resolver, self.options, projected)
+            };
         }
+    }
 
-        for check in [Check::Admission, Check::Delivery] {
-            let mut budgets = allocations.clone();
-            // Across the entire corpus, check the roots before their children.
-            for nested in [false, true] {
-                let mut embed = 0;
-                for (i, (source, item)) in items.iter_mut().enumerate() {
-                    let token = &source[item.span.clone()];
-                    let bytes = budgets.get_mut(token).unwrap();
-                    self.bytes = *bytes;
-                    let pairs = share(MAX_RESOLUTIONS / 2, count, i);
-                    self.calls_left = 2 * (pairs - usize::from(nested));
-                    self.embeds_left = if token.starts_with("![[") {
-                        let slots = share(MAX_EMBEDS, embeds, embed);
-                        embed += 1;
-                        slots.saturating_sub(usize::from(nested))
-                    } else {
-                        0
-                    };
-                    match (check, nested) {
-                        (Check::Admission, false) => self.admit(source, item, true),
-                        (Check::Delivery, false) => self.recheck(source, item),
-                        (_, true) => self.descend(item, check),
-                    }
-                    *bytes = self.bytes;
+    // One budget spans the whole corpus. Finish each root pass before any
+    // child can spend calls or bytes needed by a later independent sibling.
+    fn attempt(&mut self, roots: &mut [(&str, &mut Plan)]) {
+        for (source, plan) in roots.iter_mut() {
+            self.admit(source, plan, true);
+        }
+        for (_, plan) in roots.iter_mut() {
+            self.descend(plan, Check::Admission);
+        }
+        self.target_remaining = self.options.max_bytes;
+        self.passage_remaining = self.options.max_bytes;
+        self.metadata_remaining = crate::DEFAULT_MAX_CONTENT_BYTES as usize;
+        for (source, plan) in roots.iter_mut() {
+            self.recheck(source, plan);
+        }
+        for (_, plan) in roots {
+            self.descend(plan, Check::Delivery);
+        }
+    }
+
+    fn admit(&mut self, source: &str, plan: &mut Plan, allow_embeds: bool) {
+        for item in &mut plan.0 {
+            if self.calls_left == 0 {
+                break;
+            }
+            let before = self.attempts;
+            let r = item.reference(source);
+            item.result = self
+                .include(&r, allow_embeds, &mut item.unshown)
+                .map(Box::new);
+            item.attempted_embed = self.attempts != before;
+        }
+    }
+
+    fn descend(&mut self, plan: &mut Plan, check: Check) {
+        for item in &mut plan.0 {
+            // HTML scopes follow depth-first attempt order, including failed embeds.
+            if check == Check::Admission && item.attempted_embed {
+                self.embed_index += 1;
+                if let Ok(inclusion) = &mut item.result
+                    && let Some(embed) = &mut inclusion.embed
+                {
+                    embed.index = self.embed_index;
                 }
             }
-        }
-    }
-
-    fn admit(&mut self, source: &str, item: &mut Occurrence, allow_embeds: bool) {
-        let before = self.embeds_left;
-        item.result = self
-            .include(&item.reference(source), allow_embeds)
-            .map(Box::new);
-        item.attempted_embed = self.embeds_left != before;
-    }
-
-    fn descend(&mut self, item: &mut Occurrence, check: Check) {
-        let Ok(inclusion) = &mut item.result else {
-            return;
-        };
-        let (source, children, allow_embeds) = match &mut inclusion.embed {
-            Some(embed) => (&embed.text, &mut embed.plan, embed.allow_embeds),
-            None => (&inclusion.pin_text, &mut inclusion.pin_checks, false),
-        };
-        if !children.0.is_empty() {
-            self.active.push(inclusion.binding.address.as_str().into());
-            for child in &mut children.0 {
+            let Ok(inclusion) = &mut item.result else {
+                continue;
+            };
+            let (source, children, allow_embeds) = match &mut inclusion.embed {
+                Some(embed) => (&embed.text, &mut embed.plan, embed.allow_embeds),
+                None => (&inclusion.pin_text, &mut inclusion.pin_checks, false),
+            };
+            if !children.0.is_empty() {
+                self.active.push(inclusion.binding.address.as_str().into());
                 match check {
-                    Check::Admission if self.calls_left == 0 => break,
-                    Check::Admission => self.admit(source, child, allow_embeds),
-                    Check::Delivery => self.recheck(source, child),
+                    Check::Admission => self.admit(source, children, allow_embeds),
+                    Check::Delivery => self.recheck(source, children),
                 }
+                self.descend(children, check);
+                self.active.pop();
             }
-            for child in &mut children.0 {
-                self.descend(child, check);
-            }
-            self.active.pop();
-        }
-        // A revoked parent cannot cancel reserved checks on other copies.
-        if let Some(code) = inclusion.delivery_error {
-            item.result = Err(code);
         }
     }
 
@@ -658,22 +614,54 @@ impl<'a> Expansion<'a> {
         &mut self,
         r: &Reference<'_>,
         allow_embeds: bool,
+        unshown: &mut Option<Box<Binding>>,
     ) -> Result<Inclusion, DiagnosticCode> {
         let view = if allow_embeds && r.kind == ReferenceKind::Embed {
             Some(self.view(r)?)
         } else {
             None
         };
-        let found = self.lookup(r)?;
+        let found = self.lookup(r);
+        if matches!(found, Err(DiagnosticCode::Missing)) {
+            self.denied_requests.insert(r.address.into());
+        }
+        // The same request was both granted and refused, in either order.
+        if self.denied_requests.contains(r.address)
+            && let Some(addresses) = self.granted.remove(r.address)
+        {
+            self.withdrawn.extend(addresses);
+            self.tainted = true;
+        }
+        let found = found?;
         // Reserve a delivery call before any nested work can spend it.
         self.calls_left = self
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
+        match self.prepare(r, &found, view) {
+            Ok((pin_checks, pin_text, embed)) => Ok(Inclusion {
+                binding: found.binding,
+                pin_checks,
+                pin_text,
+                embed,
+            }),
+            Err(code) => {
+                *unshown = Some(Box::new(found.binding));
+                Err(code)
+            }
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        r: &Reference<'_>,
+        found: &Lookup,
+        view: Option<View>,
+    ) -> Result<(Plan, String, Option<Embed>), DiagnosticCode> {
         let mut pin_checks = Plan(Vec::new());
         let mut pin_text = String::new();
         let embed = if let Some(view) = view {
-            Some(self.select_view(r, &found, view)?)
+            Some(self.select_view(r, found, view)?)
         } else {
             // A link exposes its pin verbatim. The start offset also measures the prefix.
             let end = match r.akb_pin() {
@@ -691,9 +679,8 @@ impl<'a> Expansion<'a> {
                     refs.truncate(self.calls_left + 1);
                     for nested in &refs {
                         let token = &found.body[nested.span.clone()];
-                        self.bytes.pins = self
-                            .bytes
-                            .pins
+                        self.pin_remaining = self
+                            .pin_remaining
                             .checked_sub(token.len())
                             .ok_or(DiagnosticCode::ByteLimit)?;
                         let start = pin_text.len();
@@ -704,33 +691,33 @@ impl<'a> Expansion<'a> {
             }
             None
         };
-        Ok(Inclusion {
-            binding: found.binding,
-            pin_checks,
-            pin_text,
-            delivery_error: None,
-            embed,
-        })
+        Ok((pin_checks, pin_text, embed))
     }
 
-    fn recheck(&mut self, source: &str, item: &mut Occurrence) {
-        let Ok(inclusion) = &item.result else {
-            return;
-        };
-        let r = item.reference(source);
-        let code = match self.resolve_target(&r, Some(&inclusion.binding)) {
-            Ok(fresh)
-                if !self.denied_requests.contains(r.address)
-                    && fresh.binding == inclusion.binding =>
-            {
+    fn recheck(&mut self, source: &str, plan: &Plan) {
+        for item in &plan.0 {
+            if self.halted {
                 return;
             }
-            Ok(_) => DiagnosticCode::Missing,
-            Err(code) => code,
-        };
-        self.revoked.insert(inclusion.binding.address.clone());
-        if let Ok(inclusion) = &mut item.result {
-            inclusion.delivery_error = Some(code);
+            let binding = match (&item.result, &item.unshown) {
+                (Ok(inclusion), _) => &inclusion.binding,
+                (Err(_), Some(binding)) => binding,
+                _ => continue,
+            };
+            match self.resolve_target(&item.reference(source), Some(binding)) {
+                Ok(fresh) if fresh.binding == *binding => continue,
+                // Only a changed document can overrun the budget that admission
+                // stayed within. After an earlier change, this one may be innocent.
+                Err(code) if code.is_limit() => {
+                    self.halted = true;
+                    if self.tainted {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.withdrawn.insert(binding.address.clone());
+            self.tainted = true;
         }
     }
 
@@ -739,11 +726,19 @@ impl<'a> Expansion<'a> {
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
-        let result = self.resolve_target(r, None);
-        if matches!(result, Err(DiagnosticCode::Missing)) {
-            self.denied_requests.insert(r.address.into());
+        self.resolve_target(r, None)
+    }
+
+    // A withdrawn document has to fail before it spends anything but the call.
+    fn grant(&mut self, r: &Reference<'_>, address: &str) -> Result<(), DiagnosticCode> {
+        if self.withdrawn.contains(address) {
+            return Err(DiagnosticCode::Missing);
         }
-        result
+        self.granted
+            .entry(r.address.into())
+            .or_default()
+            .insert(address.into());
+        Ok(())
     }
 
     fn authorize(
@@ -764,9 +759,9 @@ impl<'a> Expansion<'a> {
         {
             return Err(DiagnosticCode::Missing);
         }
-        self.bytes.metadata = self
-            .bytes
-            .metadata
+        self.grant(r, &identity.address)?;
+        self.metadata_remaining = self
+            .metadata_remaining
             .checked_sub(identity.revision.as_ref().map_or(0, String::len))
             .ok_or(DiagnosticCode::ByteLimit)?;
         for field in [
@@ -781,9 +776,8 @@ impl<'a> Expansion<'a> {
             if field.is_empty() {
                 return Err(DiagnosticCode::Missing);
             }
-            self.bytes.metadata = self
-                .bytes
-                .metadata
+            self.metadata_remaining = self
+                .metadata_remaining
                 .checked_sub(field.len())
                 .ok_or(DiagnosticCode::ByteLimit)?;
         }
@@ -795,7 +789,7 @@ impl<'a> Expansion<'a> {
         r: &Reference<'_>,
         admitted: Option<&Binding>,
     ) -> Result<Lookup, DiagnosticCode> {
-        if admitted.is_none() && self.bytes.targets == 0 && r.passage.is_none() {
+        if admitted.is_none() && self.target_remaining == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
         let mut key = None;
@@ -815,14 +809,19 @@ impl<'a> Expansion<'a> {
                 return Err(DiagnosticCode::Missing);
             } else if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
                 let doc = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
-                    self.resolver
+                    let target = self
+                        .resolver
                         .resolve_digest(r)
-                        .ok_or(DiagnosticCode::Missing)?
-                        .verify(r, pin)?
+                        .ok_or(DiagnosticCode::Missing)?;
+                    self.grant(r, target.address())?;
+                    target.verify(r, pin)?
                 } else {
-                    self.resolver
+                    let doc = self
+                        .resolver
                         .resolve_citation(r)
-                        .ok_or(DiagnosticCode::Missing)?
+                        .ok_or(DiagnosticCode::Missing)?;
+                    self.grant(r, &doc.address)?;
+                    doc
                 };
                 if Some(doc.revision.as_str()) != r.revision {
                     return Err(DiagnosticCode::Missing);
@@ -844,15 +843,15 @@ impl<'a> Expansion<'a> {
                 else {
                     return Err(DiagnosticCode::Missing);
                 };
+                self.grant(r, &address)?;
                 (text.into(), address, Some(hash), CitationStatus::Current)
             };
         let successor = match &status {
             CitationStatus::Replaced { successor } => successor.len(),
             _ => 0,
         };
-        self.bytes.metadata = self
-            .bytes
-            .metadata
+        self.metadata_remaining = self
+            .metadata_remaining
             .checked_sub(
                 address
                     .len()
@@ -864,9 +863,8 @@ impl<'a> Expansion<'a> {
             let bytes = body
                 .get(passage.bytes.clone())
                 .ok_or(DiagnosticCode::PassageNotFound)?;
-            self.bytes.passages = self
-                .bytes
-                .passages
+            self.passage_remaining = self
+                .passage_remaining
                 .checked_sub(bytes.len())
                 .ok_or(DiagnosticCode::ByteLimit)?;
             if crate::hash_content(bytes) != passage.sha256 {
@@ -874,11 +872,11 @@ impl<'a> Expansion<'a> {
             }
             Some(Arc::from(bytes))
         } else {
-            if body.len() > self.bytes.targets {
-                self.bytes.targets = 0;
+            if body.len() > self.target_remaining {
+                self.target_remaining = 0;
                 return Err(DiagnosticCode::ByteLimit);
             }
-            self.bytes.targets -= body.len();
+            self.target_remaining -= body.len();
             None
         };
         // A host-provided provenance hash alone cannot prove the body stayed put.
@@ -915,10 +913,10 @@ impl<'a> Expansion<'a> {
         if self.active.len() >= usize::from(self.options.max_depth) {
             return Err(DiagnosticCode::DepthLimit);
         }
-        if self.embeds_left == 0 {
+        if self.attempts >= MAX_EMBEDS {
             return Err(DiagnosticCode::EmbedLimit);
         }
-        self.embeds_left -= 1;
+        self.attempts += 1;
         let view = match r.view {
             None | Some("" | "full") if r.passage.is_some() => View::Full,
             _ if r.passage.is_some() => return Err(DiagnosticCode::UnknownView),
@@ -962,13 +960,12 @@ impl<'a> Expansion<'a> {
         } else {
             select(text, r.fragment, view, &mut card)?
         };
-        let base = self.bytes.projected.saturating_sub(r.span.len());
-        if replacement.len() > self.bytes.views || base > self.options.max_bytes - replacement.len()
-        {
+        let base = self.projected.saturating_sub(r.span.len());
+        if replacement.len() > self.remaining || base > self.options.max_bytes - replacement.len() {
             return Err(DiagnosticCode::ByteLimit);
         }
-        self.bytes.projected = base + replacement.len();
-        self.bytes.views -= replacement.len();
+        self.projected = base + replacement.len();
+        self.remaining -= replacement.len();
         let passage = nested
             .as_ref()
             .zip(r.passage.as_ref())

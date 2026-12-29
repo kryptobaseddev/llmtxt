@@ -3,7 +3,7 @@ use super::expand::{Expansion, Plan, incomplete};
 use super::{Expanded, LmdDoc, ReferenceKind, Resolver, Span, scan};
 use crate::hash_content;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 pub struct Edge<'a> {
@@ -66,7 +66,7 @@ pub fn reader_graph<'a>(docs: &[(&'a str, &'a str)], resolver: &dyn Resolver) ->
 fn check_corpus<'a>(
     corpus: &BTreeMap<&'a str, Document<'a>>,
     resolver: &dyn Resolver,
-) -> (BTreeMap<&'a str, Plan>, HashSet<String>) {
+) -> BTreeMap<&'a str, Plan> {
     let mut state = Expansion::new(resolver, Default::default(), 0);
     let mut plans: BTreeMap<_, _> = corpus
         .iter()
@@ -77,21 +77,21 @@ fn check_corpus<'a>(
         .map(|(from, plan)| (corpus[from].text, plan))
         .collect();
     state.check(&mut roots);
-    (plans, state.revoked)
+    plans
 }
 
 fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>) -> LinkGraph<'a> {
     let corpus = index(docs, resolver.is_some());
-    let (plans, revoked) = resolver
+    let plans = resolver
         .map(|r| check_corpus(&corpus, r))
         .unwrap_or_default();
     let mut graph = LinkGraph {
-        truncated: plans.values().any(|plan| plan.truncated(&revoked)),
+        truncated: plans.values().any(|plan| plan.truncated()),
         ..Default::default()
     };
     let mut dangling = BTreeSet::new();
     for (&from, input) in &corpus {
-        let mut visible = plans.get(from).map(|p| p.reader_spans(&revoked, false));
+        let mut visible = plans.get(from).map(|p| p.reader_spans(false));
         for r in &input.doc.references {
             let span = match &mut visible {
                 Some(spans) => match spans.next() {
@@ -156,21 +156,16 @@ pub fn reader_map(docs: &[(&str, &str)], token_budget: usize, resolver: &dyn Res
         return result;
     }
     let corpus = index(docs, true);
-    let (plans, revoked) = check_corpus(&corpus, resolver);
+    let plans = check_corpus(&corpus, resolver);
     let mut clean = BTreeMap::new();
     for (&address, input) in &corpus {
-        let (text, _) = plans[address].redact(
-            input.text,
-            &revoked,
-            &mut result.diagnostics,
-            &mut Vec::new(),
-        );
+        let (text, _) = plans[address].redact(input.text, &mut result.diagnostics, &mut Vec::new());
         clean.insert(address, text);
     }
     let mut projected = BTreeMap::new();
     for (address, input) in corpus {
         let text = &clean[address];
-        let doc = plans[address].project(input.text, text, &revoked, false);
+        let doc = plans[address].project(input.text, text, false);
         let fragments = doc.fragments(text.len());
         projected.insert(
             address,

@@ -735,7 +735,8 @@ fn embedded_scopes_recheck_and_stop_cycles() {
     let resolver = Counting {
         text: "## Notes\n\nHello ^config\n\n[block](#^config)\n\n![[ext]]",
         calls: Default::default(),
-        limit: 8,
+        // Three roots and two cycles, each checked twice.
+        limit: 10,
     };
     let result = render_html(
         "## Notes\n\n[[ext]] ![[ext]] tail ![[ext]]",
