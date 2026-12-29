@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `llmtxt/lmd` (experimental): `scan`, `lint`, `expand`, `renderHtml`, `map` and `graph` for Linked Markdown. (T857)
-- `llmtxt/lmd/web` (experimental): the same functions for browsers and workers, loaded by an explicit `init`. `llmtxt/fixtures/lmd/v1` holds versioned scan fixtures. (T857)
+- `llmtxt/lmd` (experimental): scanning, checked inclusion, safe HTML, citations, guarded edits, agent views, maps and graphs for Linked Markdown. (T857)
+- `llmtxt/lmd/web` (experimental): the same functions for browsers and workers, loaded by an explicit `init`. `llmtxt/fixtures/lmd` holds versioned scan fixtures. (T857)
 - `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
 
 ## [2026.5.15] - 2026-05-29

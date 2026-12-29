@@ -14,10 +14,14 @@
  *
  * @module lmd/web
  */
+// `build:all` generates this package. It is not committed, and a build of the
+// Node entry alone, as in the Docker images, works without it.
+// @ts-ignore
 import instantiate, * as wasmModule from '../../wasm-web/llmtxt_core.js';
 import { createLmd } from './api.js';
 
-export type * from './api.js';
+export type * from './types.js';
+export { utf16Span } from './api.js';
 
 /**
  * Where {@link init} gets the WASM: a URL to fetch, its bytes, or a compiled
@@ -53,7 +57,34 @@ export function init(source: InitSource): Promise<void> {
   return pending;
 }
 
-export const { scan, lint, expand, renderHtml, map, graph } = createLmd(() => {
+export const {
+  scan,
+  lint,
+  componentManifest,
+  expand,
+  renderHtml,
+  checkCitations,
+  cite,
+  akbPin,
+  lookupSubject,
+  map,
+  readerMap,
+  graph,
+  readerGraph,
+  read,
+  editSection,
+  editBlock,
+  editBlockAt,
+  rewriteReferences,
+  editTrackedSection,
+  editTrackedBlock,
+  rewriteTrackedReferences,
+  leaves,
+  recordLeaf,
+  humanView,
+  agentView,
+  fromAgentView,
+} = createLmd(() => {
   if (!ready) throw new Error('llmtxt/lmd/web: await init() before calling this function');
   return wasmModule;
 });

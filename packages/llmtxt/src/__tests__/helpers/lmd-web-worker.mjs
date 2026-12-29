@@ -19,15 +19,29 @@ registerHooks({
 });
 
 function exercise(lmd, source) {
-  const resolved = { guide: { text: '**🍎** [[more]]', address: 'guide', hash: '1' } };
+  const docs = [['a', source]];
+  const resolver = {
+    resolve: ({ address }) =>
+      address === 'doc' ? { text: '**🍎** [[more]]', address, hash: '1' } : null,
+  };
+  const { blocks, sections } = lmd.scan(source);
+  const [first] = blocks;
+  const edit = lmd.editBlock(source, first.id, 'é\n', first.sha256, 'utf16');
   return {
     utf8: lmd.scan(source),
     utf16: lmd.scan(source, 'utf16'),
     lint: lmd.lint(source + '\u200b', 'utf16'),
-    expanded: lmd.expand(source, { resolved }),
-    rendered: lmd.renderHtml(source, { resolved, toc: true }),
-    map: lmd.map([['a', source]], 1000),
-    graph: lmd.graph([['a', source]]),
+    manifest: lmd.componentManifest(source, 'utf16'),
+    expanded: lmd.expand(source, resolver),
+    rendered: lmd.renderHtml(source, { resolver, toc: true }),
+    citations: lmd.checkCitations(source, resolver),
+    map: lmd.map(docs, 1000),
+    readerMap: lmd.readerMap(docs, 1000, resolver),
+    graph: lmd.graph(docs, 'utf16'),
+    readerGraph: lmd.readerGraph(docs, resolver),
+    read: lmd.read(docs, `a#${sections[0].id}`),
+    edit,
+    record: lmd.humanView([lmd.recordLeaf('r', { n: 1 })]),
   };
 }
 

@@ -41,7 +41,7 @@ pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 
 ## Editing
 
-`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
+`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other Rust functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
 
 Top-level blocks include paragraphs, headings, lists, tables, block quotes, thematic breaks, frontmatter, HTML, fenced code, components and `cleo-html`. A list or quote owns its children. The `other` kind covers unclassified content such as indented code, standalone separators, a BOM and blank lines. Concatenating all block slices reconstructs the input exactly.
 
@@ -220,7 +220,20 @@ const { references } = lmd.scan(source, 'utf16');
 
 `init` accepts a URL to fetch, the bytes (`BufferSource`) or a compiled `WebAssembly.Module`, and has no default. Serve the file as `application/wasm` from your own origin. With a Content Security Policy, allow `'wasm-unsafe-eval'` in `script-src`. Each worker calls `init` itself. Repeated calls share the first successful load.
 
-Pass `'utf16'` to `scan` or `lint` to index JavaScript strings. Spans in all other results are UTF-8 bytes. `llmtxt/fixtures/lmd/v1/manifest.json` lists source files with their SHA-256 digests and the expected `scan` output in both units. Decode the sources without dropping the byte order mark, for example with `new TextDecoder('utf-8', { ignoreBOM: true })`.
+Names use camel case. Methods of `BlockIdMap` become `editTrackedSection`, `editTrackedBlock` and `rewriteTrackedReferences`. An `EditConflict` arrives as `{ ok: false, conflict }` and other errors are thrown.
+
+`expand`, `renderHtml`, `checkCitations`, `readerMap` and `readerGraph` take a `Resolver` with **synchronous** methods, because the engine asks again before delivery. A method that answers from data fetched earlier limits the second check to the age of that data. Results are safe for the reader. Pass `onDiagnostics` to receive the editor-only reasons separately.
+
+| Spans | Functions |
+| --- | --- |
+| In the unit you pass, `'utf8'` by default | `scan`, `lint`, `componentManifest`, `checkCitations`, `cite`, `graph`, all edits and rewrites, `fromAgentView` |
+| Always UTF-8 bytes | `Passage.bytes`, `BlockIdMap` including `preserved`, diagnostics from `onDiagnostics`, `Rendered.frontmatter`, `readerGraph` |
+
+`utf16Span(text, span)` converts a UTF-8 span when you hold the text that it indexes. Build a `BlockIdMap` from a `'utf8'` scan.
+
+JavaScript turns the record value `1.0` into `1` and rounds integers above 2^53. `humanView` and `agentView` refuse a leaf changed that way. Pass `{ source, ids }` to `agentView` to avoid the round trip.
+
+The npm package includes the fixtures below `llmtxt/fixtures/lmd/`, starting at `manifest.json`.
 
 T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
 
