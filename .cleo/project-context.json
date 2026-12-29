@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "1.0.0",
+  "detectedAt": "2026-04-15T06:52:02.285Z",
+  "projectTypes": [
+    "node"
+  ],
+  "primaryType": "node",
+  "monorepo": true,
+  "build": {
+    "command": "pnpm run build"
+  },
+  "directories": {
+    "tests": "tests",
+    "docs": "docs"
+  },
+  "conventions": {
+    "importStyle": "commonjs"
+  },
+  "llmHints": {
+    "commonPatterns": [
+      "Use pnpm for all package operations",
+      "Use CommonJS require/module.exports",
+      "This is a monorepo — respect package boundaries"
+    ],
+    "avoidPatterns": [
+      "Do not use npm — this project uses pnpm",
+      "Use pnpm dlx instead of npx",
+      "Do not use ES module import/export syntax",
+      "Do not import across package boundaries without explicit dependencies"
+    ]
+  }
+}
