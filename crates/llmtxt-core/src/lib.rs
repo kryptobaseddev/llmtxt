@@ -138,6 +138,9 @@ pub use a2a::A2AMessage;
 #[cfg(feature = "crdt")]
 pub mod crdt;
 
+#[cfg(feature = "pack")]
+pub mod pack;
+
 pub mod canonical;
 pub use canonical::{FrontmatterMeta, canonical_frontmatter, canonical_frontmatter_wasm};
 
