@@ -114,6 +114,7 @@ fn manifest_aliases_dedup_and_zero_block_listing() {
             mime: "text/markdown".to_string(),
             sha256: s1,
             byte_size: shared_body.len() as u64,
+            cold: false,
         });
         let s_other = builder.add_version(
             "T868",
@@ -477,6 +478,7 @@ fn history_1000_edits_chain_measurement_and_pure_repack() {
                 version_uid: ver.clone(),
                 parent_version_uid: parent.clone(),
                 mime: "text/markdown".to_string(),
+                cold: false,
             }],
         })
         .collect();

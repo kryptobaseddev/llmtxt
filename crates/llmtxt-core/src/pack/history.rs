@@ -295,6 +295,7 @@ fn repack_into_builder(
                 mime: alias.mime.clone(),
                 sha256: sha,
                 byte_size,
+                cold: alias.cold,
             });
         }
     }

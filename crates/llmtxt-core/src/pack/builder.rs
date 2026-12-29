@@ -197,6 +197,7 @@ impl PackBuilder {
             mime: mime.into(),
             sha256,
             byte_size,
+            cold: false,
         });
         sha256
     }

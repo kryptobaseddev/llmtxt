@@ -17,6 +17,8 @@
 //! - **Read-only `CLEODOC1` importer**: imports Cleo task packs without ever writing that format.
 //! - **Memory-safe & deterministic**: zero `unsafe`, bounded [`Limits`], typed [`ReadOutcome`].
 
+pub mod atlas;
+mod atlas_read;
 pub mod builder;
 pub mod chunk;
 pub mod cleodoc_import;
@@ -24,6 +26,7 @@ pub mod codec;
 pub mod error;
 pub mod history;
 pub mod ids;
+pub mod index_web;
 pub mod manifest;
 pub mod reader;
 mod reader_ext;
@@ -37,7 +40,15 @@ pub mod wrt;
 mod tests;
 #[cfg(test)]
 mod tests_t868;
+#[cfg(test)]
+mod tests_t875;
 
+pub use atlas::{
+    AddressReadResult, EntryMapResult, EntryPointLine, KindCount, LinkItem, LinksResult,
+    ListFilter, ListLine, ListResult, LookupResult, OutlineEntry, OutlineResult, SearchHit,
+    SearchOptions, SearchResult, StopReason, backlinks, entry, estimate_tokens, links, list,
+    lookup, outline, read_address, search_atlas,
+};
 pub use builder::{PackBuilder, PackOptions, PackProfile, PackStats};
 pub use chunk::{ChunkRef, DocKind};
 pub use cleodoc_import::{
@@ -53,6 +64,10 @@ pub use codec::{
 pub use error::{Limits, PackError, ReadOutcome, SourceError, sha256_bytes};
 pub use history::{LooseObject, repack, repack_flat};
 pub use ids::IdentifierRow;
+pub use index_web::{
+    BlockIndexRow, CompositionRow, DocumentIndexRow, IdentOccurrenceRow, IndexTableSizes, IndexWeb,
+    StampedRefRow, VersionIndexRow, pack_digest,
+};
 pub use manifest::{ManifestAlias, ManifestRow, RefEdgeRow, SearchIndexRow};
 pub use reader::{PackReader, VerifiedObject};
 pub use search::{SearchIndexConfig, VocabFreeHybridIndex};
