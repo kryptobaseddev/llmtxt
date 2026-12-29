@@ -2096,3 +2096,34 @@ fn object_pages_too_large_to_cache_spend_the_decode_budget() {
         Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
     ));
 }
+
+#[test]
+fn a_full_cache_keeps_the_object_page_a_scan_is_using() {
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    let mut state = 1u32;
+    let bodies = 40 * 4096;
+    for _ in 0..40 {
+        let body: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b'a' + (state >> 24) as u8 % 26
+            })
+            .collect();
+        builder.add_object(body);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    // The block fits, but the block and all of its chunks together do not.
+    reader.limits.max_cache_bytes = bodies * 5 / 4;
+    // One decode of each block, chunk and page, with room to spare.
+    reader.limits.max_decode_bytes = bodies * 2 + (64 << 10);
+    reader.for_each_object(None, |_, _| Ok(())).unwrap();
+    assert_eq!(reader.blocks_decoded(), 1);
+    reader.search(b"not in this pack", None).unwrap();
+}

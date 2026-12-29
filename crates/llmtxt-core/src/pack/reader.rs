@@ -929,12 +929,12 @@ impl PackReader {
         Ok(())
     }
 
+    // Scans walk object pages in order, so older pages go first. The latest page
+    // goes last: every following object in the scan still needs it.
     fn evict_caches_for(&mut self, incoming: usize, max_bytes: usize) {
         while self.cache_bytes() + incoming > max_bytes {
-            if let Some(old_pid) = self.object_page_order.pop_front() {
-                if let Some((_, sz)) = self.object_page_cache.remove(&old_pid) {
-                    self.object_page_bytes = self.object_page_bytes.saturating_sub(sz);
-                }
+            if self.object_page_order.len() > 1 {
+                self.evict_object_page();
             } else if let Some(old_cid) = self.chunk_cache_order.pop_front() {
                 if let Some(v) = self.chunk_cache.remove(&old_cid) {
                     self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(v.len());
@@ -943,10 +943,20 @@ impl PackReader {
                 if let Some(v) = self.block_cache.remove(&old_bid) {
                     self.block_cache_bytes = self.block_cache_bytes.saturating_sub(v.len());
                 }
-            } else {
+            } else if !self.evict_object_page() {
                 break;
             }
         }
+    }
+
+    fn evict_object_page(&mut self) -> bool {
+        let Some(page_id) = self.object_page_order.pop_front() else {
+            return false;
+        };
+        if let Some((_, size)) = self.object_page_cache.remove(&page_id) {
+            self.object_page_bytes = self.object_page_bytes.saturating_sub(size);
+        }
+        true
     }
 
     pub(crate) fn get_block_bounded(
