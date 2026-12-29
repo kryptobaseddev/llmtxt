@@ -26,11 +26,7 @@ import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
 import { compressOptions } from "./lib/compression.js";
 import { registerPostgresBackendPlugin } from "./plugins/postgres-backend-plugin.js";
-import { apiRoutes } from "./routes/api.js";
-import { documentEventRoutes } from "./routes/document-events.js";
-import { lifecycleRoutes } from "./routes/lifecycle.js";
 import { v1Routes } from "./routes/v1/index.js";
-import { versionRoutes } from "./routes/versions.js";
 
 export interface BuildFastifyAppOptions {
 	logger?: boolean;
@@ -60,19 +56,6 @@ export async function buildFastifyApp(
 	await app.register(compress, compressOptions);
 	await app.register(websocket);
 
-	// Register the routes that the SSE integration test exercises.
-	// Scoped under /api/v1 to match the production URL prefix used by the test.
-	await app.register(
-		async (scope) => {
-			await scope.register(apiRoutes);
-			await scope.register(versionRoutes);
-			await scope.register(lifecycleRoutes);
-			await scope.register(documentEventRoutes);
-		},
-		{ prefix: "/api/v1" },
-	);
-
-	// Also register the full v1 route bundle so all paths work.
 	await app.register(v1Routes, { prefix: "/api/v1" });
 
 	return app;

@@ -11,11 +11,10 @@
 
 import { describe, it, before, after } from 'node:test';
 import { strictEqual, ok, match } from 'node:assert';
-import { DATABASE_PROVIDER } from '../db/index.js';
-import { db } from '../db/index.js';
-import { documents, versions } from '../db/schema.js';
+import { DATABASE_PROVIDER, db } from '../db/index.js';
+import { documents, users, versions } from '../db/schema-pg.js';
 import { eq, sql as drizzleSql } from 'drizzle-orm';
-import { compress, tfidfEmbedBatch, cosineSimilarity } from 'llmtxt';
+import { compress, generateId, hashContent, tfidfEmbedBatch, cosineSimilarity } from 'llmtxt';
 
 // Only run if explicitly enabled and using Postgres
 const SKIP = process.env.SEMANTIC_BACKEND !== 'pgvector' || DATABASE_PROVIDER !== 'postgresql';
@@ -168,72 +167,47 @@ Combine salt and pepper for defense in depth.`,
     },
   ];
 
-  let testDocIds: Map<string, string> = new Map();
+  const ownerId = `pgvector-test-${generateId()}`;
 
   before(async () => {
-    // Skip setup if not running this test
-    if (SKIP) return;
-
-    console.log('Setting up test documents for pgvector semantic search...');
-
-    // Create test documents
+    const now = new Date();
+    await db.insert(users).values({
+      id: ownerId, email: `${ownerId}@test.local`, createdAt: now, updatedAt: now,
+    });
     for (const doc of TEST_DOCS) {
-      const docId = `test-pgvector-${doc.slug}-${Date.now()}`;
-
-      // Compress content
+      const docId = generateId();
       const compressedData = await compress(doc.content);
+      const contentHash = hashContent(doc.content);
 
-      // Insert document
       await db.insert(documents).values({
         id: docId,
-        slug: doc.slug,
-        title: doc.slug.replace(/-/g, ' ').toUpperCase(),
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        ownerId: 'test-user',
+        slug: `${ownerId}-${doc.slug}`,
+        ownerId,
+        format: 'markdown',
+        contentHash,
         compressedData,
-        status: 'ACTIVE',
+        originalSize: Buffer.byteLength(doc.content),
+        compressedSize: compressedData.length,
+        createdAt: now.getTime(),
       });
-
-      // Insert version
       await db.insert(versions).values({
-        id: `ver-${docId}-1`,
+        id: generateId(),
         documentId: docId,
         versionNumber: 1,
-        content: doc.content,
         compressedData,
-        authorId: 'test-user',
-        createdAt: new Date(),
+        contentHash,
+        createdBy: ownerId,
+        createdAt: now.getTime(),
       });
-
-      testDocIds.set(doc.slug, docId);
-      console.log(`  ✓ Created document: ${doc.slug}`);
     }
-
-    // Compute and store embeddings for each document
-    console.log('Computing and storing embeddings...');
-    // Note: Embeddings are computed by the backend on-demand via EmbeddingProvider
-    // For this test, we skip pre-computing embeddings and let the route handlers do it
-    // when semantic search is executed. The key verification is the pgvector extension
-    // and index existence, not the embedding computation itself.
-
-    // Note: In production, embeddings are computed and stored by the backend
-    // when documents are updated. For this test, we focus on verifying the
-    // pgvector extension and table schema are in place, not the embedding computation.
   });
 
   after(async () => {
-    // Skip cleanup if not running this test
-    if (SKIP) return;
-
-    console.log('Cleaning up test documents...');
-    for (const docId of testDocIds.values()) {
-      try {
-        await db.delete(documents).where(eq(documents.id, docId));
-        console.log(`  ✓ Deleted document: ${docId}`);
-      } catch (err) {
-        console.log(`  ⚠ Failed to delete ${docId}: ${err instanceof Error ? err.message : String(err)}`);
-      }
+    try {
+      await db.delete(documents).where(eq(documents.ownerId, ownerId));
+      await db.delete(users).where(eq(users.id, ownerId));
+    } finally {
+      await db.$client.end();
     }
   });
 
@@ -242,10 +216,9 @@ Combine salt and pepper for defense in depth.`,
     if (SKIP) return;
 
     try {
-      const result = await db.execute(
+      const rows = await db.execute(
         drizzleSql`SELECT extversion FROM pg_extension WHERE extname='vector'`
       );
-      const rows = result.rows as Array<Record<string, unknown>>;
       ok(rows.length > 0, 'pgvector extension not found in pg_extension');
       console.log(`  ✓ pgvector active: ${rows[0].extversion}`);
     } catch (err) {
@@ -260,16 +233,15 @@ Combine salt and pepper for defense in depth.`,
     if (SKIP) return;
 
     try {
-      const result = await db.execute(
+      const rows = await db.execute(
         drizzleSql`
-          SELECT column_name, data_type
+          SELECT column_name, udt_name
           FROM information_schema.columns
-          WHERE table_name='section_embeddings' AND column_name='embedding'
+          WHERE table_schema=current_schema() AND table_name='section_embeddings' AND column_name='embedding'
         `
       );
-      const rows = result.rows as Array<Record<string, unknown>>;
       ok(rows.length > 0, 'section_embeddings.embedding column not found');
-      match(String(rows[0].data_type), /vector/i, 'embedding column should be vector type');
+      match(String(rows[0].udt_name), /^vector$/i, 'embedding column should be vector type');
       console.log(`  ✓ section_embeddings table ready`);
     } catch (err) {
       throw new Error(
@@ -339,14 +311,13 @@ Combine salt and pepper for defense in depth.`,
     if (SKIP) return;
 
     try {
-      const result = await db.execute(
+      const rows = await db.execute(
         drizzleSql`
           SELECT indexname FROM pg_indexes
-          WHERE tablename='section_embeddings' AND indexname LIKE '%ivfflat%'
+          WHERE schemaname=current_schema() AND tablename='section_embeddings' AND indexname LIKE '%ivfflat%'
         `
       );
 
-      const rows = result.rows as Array<Record<string, unknown>>;
       ok(rows.length > 0, 'IVFFlat index not found on section_embeddings');
 
       console.log(`  ✓ IVFFlat index available: ${rows[0].indexname}`);

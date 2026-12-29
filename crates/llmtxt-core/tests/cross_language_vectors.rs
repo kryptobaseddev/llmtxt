@@ -161,8 +161,8 @@ fn test_patch_diff_vectors() {
             "case '{name}': patch should contain @@ markers"
         );
 
-        let applied =
-            llmtxt_core::apply_patch(original, &patch).expect(&format!("case '{name}': apply"));
+        let applied = llmtxt_core::apply_patch(original, &patch)
+            .unwrap_or_else(|err| panic!("case '{name}': apply: {err}"));
         assert_eq!(applied, modified, "case '{name}': roundtrip mismatch");
     }
 
@@ -193,7 +193,7 @@ fn test_patch_diff_vectors() {
         for (version_str, expected_content) in expectations {
             let version: u32 = version_str.parse().expect("version number");
             let result = reconstruct_version(base, &patches_json, version)
-                .expect(&format!("case '{name}': reconstruct v{version}"));
+                .unwrap_or_else(|err| panic!("case '{name}': reconstruct v{version}: {err}"));
             assert_eq!(
                 result,
                 expected_content.as_str().expect("expected content"),

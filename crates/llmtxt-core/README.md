@@ -39,6 +39,7 @@ llmtxt-core = "2026.4"
 - **Loro CRDT** (replaces Yrs): `crdt_new_doc`, `crdt_encode_state_as_update`, `crdt_apply_update`, `crdt_merge_updates`, `crdt_state_vector`, `crdt_diff_update`
 - `canonical_frontmatter` serializer for deterministic document export frontmatter
 - `blob_name_validate` for attachment name validation (path traversal prevention)
+- **LTXP v2 Pack Engine** (feature `pack`, optional `pack-xz` / `pack-zlib` / `pack-preflate` / `pack-full`): deterministic pure bytes-in/bytes-out pack writer (`PackBuilder`), bounded streaming/paged reader (`PackReader`), and paged consolidation (`repack_flat`). `Limits::max_total_alloc` bounds what a reader allocates at one time — never the total archive size; eager materialization (`PackTables::from_flat_bytes` / `decode_tables_blob`) charges all materialized object pages cumulatively against that same budget and returns `PackError::TooLargeForEagerDecode` when a valid pack should be read through the paged `PackReader` instead (see `src/pack/FORMAT.md`).
 - WASM-exported functions for TypeScript consumers
 
 ## Example
