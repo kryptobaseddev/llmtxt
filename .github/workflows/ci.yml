@@ -72,6 +72,10 @@ jobs:
         working-directory: packages/llmtxt
         run: pnpm run build:all
 
+      - name: Measure package entry points
+        working-directory: packages/llmtxt
+        run: node scripts/entry-points.mjs
+
       - name: Typecheck
         working-directory: packages/llmtxt
         run: pnpm run typecheck
