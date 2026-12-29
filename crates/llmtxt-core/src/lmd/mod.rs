@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "pack")]
+pub(crate) use address::resolve_fragment;
 pub use agent::{AgentViewOptions, agent_view, from_agent_view};
 pub use blocks::{Block, BlockKind, Fence};
 pub use citations::{

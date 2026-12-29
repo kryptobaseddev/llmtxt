@@ -115,90 +115,15 @@ fn error_read(
     }
 }
 
-fn heading_slug(title: &str) -> String {
-    let mut out = String::new();
-    let mut separator = false;
-    for c in title.to_lowercase().chars() {
-        if c.is_alphanumeric() {
-            if separator {
-                out.push('-');
-            }
-            out.push(c);
-            separator = false;
-        } else {
-            separator = !out.is_empty();
-        }
-    }
-    out
-}
-
-/// Resolve structural Markdown / LMD fragments (`#h-<slug>`, `#^<block_id>`, `#b<idx>`,
-/// `#s<idx_or_id>`) against UTF-8 document text using [`crate::lmd::scan`].
+/// Resolve structural Markdown / LMD fragments (`#s0`, `#h-<slug>`, `#h-<slug>~n`,
+/// `#^<block_id>`, `#b<idx>`, `#b-<hash>`, or heading slug/title) directly via
+/// [`crate::lmd::resolve_fragment`] (the language module's own section and fragment rules).
 ///
 /// Returns `None` when the fragment does not match any section, heading, or block — never falls
 /// back to returning the whole document.
 fn resolve_lmd_fragment(text: &str, frag: &str) -> Option<(usize, usize)> {
-    let doc = crate::lmd::scan(text);
-
-    // 1. Heading address: `#h-<slug>` (returns heading + body until next heading of <= level)
-    if let Some(target_slug) = frag.strip_prefix("h-") {
-        if target_slug.is_empty() {
-            return None;
-        }
-        let target_norm = heading_slug(target_slug);
-        for (i, heading) in doc.headings.iter().enumerate() {
-            if heading_slug(heading.title) == target_norm || heading.title == target_slug {
-                let end = doc.headings[i + 1..]
-                    .iter()
-                    .find(|next| next.level <= heading.level)
-                    .map_or(text.len(), |next| next.span.start);
-                return Some((heading.span.start, end.saturating_sub(heading.span.start)));
-            }
-        }
-        return None;
-    }
-
-    // 2. Explicit LMD block anchor: `#^<block_id>`
-    if let Some(bid) = frag.strip_prefix('^') {
-        if bid.is_empty() {
-            return None;
-        }
-        return doc
-            .block_ids
-            .iter()
-            .find(|b| b.id == bid)
-            .map(|b| (b.block.start, b.block.end.saturating_sub(b.block.start)));
-    }
-
-    // 3. Top-level block index (`#b<idx>`, distinct from `#b<start>..<end>`) or LMD block id (`#b-<sha>`)
-    if let Some(blk) = doc.blocks.iter().find(|b| b.id == frag) {
-        return Some((blk.span.start, blk.span.end.saturating_sub(blk.span.start)));
-    }
-    if let Some(rest) = frag.strip_prefix('b')
-        && !rest.contains("..")
-    {
-        let idx = rest.parse::<usize>().ok()?;
-        let blk = doc.blocks.get(idx)?;
-        return Some((blk.span.start, blk.span.end.saturating_sub(blk.span.start)));
-    }
-
-    // 4. LMD section id or 0-based section index: `#s<idx>`, `#s-<id>`, or exact `section.id`
-    if let Some(sec) = doc.sections.iter().find(|s| s.id.as_ref() == frag) {
-        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
-    }
-    if let Some(rest) = frag.strip_prefix("s-")
-        && let Some(sec) = doc.sections.iter().find(|s| s.id.as_ref() == rest)
-    {
-        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
-    }
-    if let Some(rest) = frag.strip_prefix('s')
-        && let Ok(idx) = rest.parse::<usize>()
-        && let Some(sec) = doc.sections.get(idx)
-    {
-        return Some((sec.span.start, sec.span.end.saturating_sub(sec.span.start)));
-    }
-
-    None
+    let span = crate::lmd::resolve_fragment(text, frag)?;
+    Some((span.start, span.end.saturating_sub(span.start)))
 }
 
 /// Resolve chunk `seq`'s `(byte_offset, byte_len)` either from `IndexWeb.composition` or directly

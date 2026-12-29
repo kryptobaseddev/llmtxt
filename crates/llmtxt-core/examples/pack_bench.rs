@@ -1764,6 +1764,61 @@ fn run_atlas_public_bench(
 
     let mut reader = PackReader::from_tables(tables).map_err(|e| e.to_string())?;
 
+    // Exhaustive T876 AC2 verification on EVERY section of EVERY UTF-8 document in the public corpus:
+    // `read_address` must return the EXACT bytes and SHA-256 of `llmtxt_core::lmd::scan(text).sections`.
+    let t_lmd_verify = Instant::now();
+    let mut lmd_docs_checked = 0usize;
+    let mut lmd_sections_checked = 0usize;
+    for d in &web_def.documents {
+        let doc_bytes = match reader.read(&d.head_sha256, None, &Limits::default()) {
+            ReadOutcome::Found(b) => b,
+            other => {
+                return Err(format!(
+                    "lmd section verification failed reading {}: {other:?}",
+                    d.doc_id
+                ));
+            }
+        };
+        let Ok(text) = std::str::from_utf8(&doc_bytes) else {
+            continue;
+        };
+        let scanned = llmtxt_core::lmd::scan(text);
+        lmd_docs_checked += 1;
+        let doc_budget = estimate_tokens(doc_bytes.len()) + 256;
+        for sec in &scanned.sections {
+            let addr = format!("{}#{}", d.doc_id, sec.id);
+            let res = read_address(
+                &web_def,
+                &mut reader,
+                &addr,
+                doc_budget,
+                None,
+                None,
+                &Limits::default(),
+            );
+            let expected_bytes = &doc_bytes[sec.span.clone()];
+            if res.stop_reason != StopReason::Complete {
+                return Err(format!(
+                    "lmd section check failed for {addr}: expected Complete, got {:?} ({:?})",
+                    res.stop_reason, res.error
+                ));
+            }
+            if res.bytes != expected_bytes {
+                return Err(format!(
+                    "lmd section check byte mismatch for {addr}: got {} B, expected {} B",
+                    res.bytes.len(),
+                    expected_bytes.len()
+                ));
+            }
+            let expected_sha = sha256_bytes(expected_bytes);
+            if res.sha256 != Some(expected_sha) {
+                return Err(format!("lmd section check sha256 mismatch for {addr}"));
+            }
+            lmd_sections_checked += 1;
+        }
+    }
+    let lmd_verify_ms = t_lmd_verify.elapsed().as_secs_f64() * 1000.0;
+
     // Measure entry map, full listing, and budgeted level-degrading corpus_map (T876 AC1 & AC4)
     let t_ent = Instant::now();
     let ent = entry(&web_def, 1_000_000, false, None);
@@ -2195,6 +2250,12 @@ fn run_atlas_public_bench(
         "ltxp_pack_ratio": round2(raw_bytes as f64 / pack_bytes.max(1) as f64),
         "documents": web_def.documents.len(),
         "versions": web_def.versions.len(),
+        "lmd_section_verification": {
+            "documents_checked": lmd_docs_checked,
+            "sections_checked": lmd_sections_checked,
+            "all_exact_match": true,
+            "elapsed_ms": round2(lmd_verify_ms),
+        },
         "totals_side_by_side": {
             "raw_bytes": raw_bytes,
             "plain_zstd3_bytes": zstd3_per_obj_total,
