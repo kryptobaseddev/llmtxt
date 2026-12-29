@@ -19,6 +19,8 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { Loro } from "loro-crdt";
+import { crdt_merge_updates_wasm } from "../../wasm/llmtxt_core.js";
 
 import {
 	crdt_apply_to_local_doc,
@@ -113,6 +115,12 @@ describe("crdt_encode_state_as_update", () => {
 // ── 3. crdt_apply_update ────────────────────────────────────────────────────
 
 describe("crdt_apply_update", () => {
+	it("leaves the state byte-for-byte unchanged on an empty update", () => {
+		for (const state of [Buffer.alloc(0), crdt_new_doc(), crdt_make_state("preserve me")]) {
+			assert.deepEqual(crdt_apply_update(state, Buffer.alloc(0)), state);
+		}
+	});
+
 	it("applies a Loro snapshot to empty state and returns new state", () => {
 		const update = crdt_make_state("hello");
 		const newState = crdt_apply_update(Buffer.alloc(0), update);
@@ -139,6 +147,60 @@ describe("crdt_apply_update", () => {
 // ── 4. crdt_merge_updates ───────────────────────────────────────────────────
 
 describe("crdt_merge_updates", () => {
+	it("preserves both concurrent edits to a shared 32 KiB base (issue #17)", () => {
+		const content = "x".repeat(32 * 1024);
+		const base = crdt_make_state(content);
+		const fork = new Loro();
+		fork.import(base);
+		const from = fork.version();
+		fork.getText("content").insert(0, "first ");
+		const a = Buffer.from(fork.export({ mode: "update", from }));
+		const b = crdt_make_incremental_update(base, " last");
+
+		assert.throws(() => crdt_merge_updates([a, b]));
+		assert.throws(() => crdt_merge_updates([a, b], crdt_make_state("unrelated")));
+		assert.throws(() => crdt_apply_update(Buffer.alloc(0), a));
+		const sequential = crdt_apply_update(crdt_apply_update(base, a), b);
+		assert.equal(crdt_get_text(sequential), `first ${content} last`);
+		for (const updates of [[a, b], [b, a]]) {
+			const merged = crdt_merge_updates(updates, base);
+			assert.equal(crdt_get_text(merged), crdt_get_text(sequential));
+			assert.ok(crdt_state_vector(merged).length > 1);
+		}
+	});
+
+	it("WASM reads u32 LE frames and rejects missing dependencies and truncated tails", () => {
+		const frame = (blob: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32LE(blob.length);
+			return Buffer.concat([len, blob]);
+		};
+		const base = crdt_make_state("base");
+		const a = crdt_make_incremental_update(base, " edit-A");
+		const b = crdt_make_incremental_update(base, " edit-B");
+		const deltas = Buffer.concat([frame(a), frame(b)]);
+		const packed = Buffer.concat([frame(base), deltas]);
+		const merged = Buffer.from(crdt_merge_updates_wasm(packed));
+		assert.equal(crdt_get_text(merged), crdt_get_text(crdt_merge_updates([a, b], base)));
+		assert.throws(() => crdt_merge_updates_wasm(deltas));
+		assert.throws(() => crdt_merge_updates_wasm(packed.subarray(0, -1)));
+		assert.throws(() => crdt_merge_updates_wasm(Buffer.concat([packed, Buffer.of(1)])));
+	});
+
+	it("accepts a temporarily pending edit when a later frame supplies its dependency", () => {
+		const base = crdt_make_state("base");
+		const first = crdt_make_incremental_update(base, " first");
+		const next = crdt_make_incremental_update(crdt_apply_update(base, first), " next");
+		assert.throws(() => crdt_merge_updates([next], base));
+		assert.equal(crdt_get_text(crdt_merge_updates([next, first], base)), "base first next");
+	});
+
+	it("rejects empty or corrupt frames even after a valid snapshot", () => {
+		const base = crdt_make_state("base");
+		assert.throws(() => crdt_merge_updates([Buffer.alloc(0)], base));
+		assert.throws(() => crdt_merge_updates([Buffer.of(1, 2, 3)], base));
+	});
+
 	it("empty array returns empty Loro snapshot", () => {
 		const merged = crdt_merge_updates([]);
 		assertLoroMagic(merged, "empty merge result");

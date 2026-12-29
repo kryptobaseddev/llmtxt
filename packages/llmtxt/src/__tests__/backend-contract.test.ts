@@ -28,6 +28,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import type { Backend } from '../core/backend.js';
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 import { PG_AVAILABLE, createPgBackend } from './helpers/test-pg.js';
 import {
@@ -727,7 +728,7 @@ function runContractSuite(label: string, factory: BackendFactory) {
         // The VersionVector must be usable as a diff_update input
         const snapshotBlob = Buffer.from(state.snapshotBase64, 'base64');
         const selfDiff = crdt_diff_update(snapshotBlob, svBytes);
-        // Applying self-diff must not change content
+        assert.ok(selfDiff.length > 0, 'a valid self-diff encodes a Loro update even with no new edits');
         const afterSelfDiff = crdt_apply_update(snapshotBlob, selfDiff);
         assert.equal(
           crdt_get_text(afterSelfDiff as Buffer),
@@ -888,20 +889,6 @@ runContractSuite('LocalBackend', async () => {
 // Skip strategy (DR-P2-01): if @vlcn.io/crsqlite is not available (hasCRR=false),
 // CRR-dependent assertions are skipped. The "not loaded" error path is always tested.
 
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = makeTempDir();
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await b.open();
-    return b.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    try { await b.close(); } catch { /* ignore */ }
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-  }
-}
-
 describe('[T410] Contract: getChangesSince + applyChanges — LocalBackend', () => {
   let crSqliteAvail = false;
 
@@ -912,21 +899,12 @@ describe('[T410] Contract: getChangesSince + applyChanges — LocalBackend', () 
     }
   });
 
-  it('getChangesSince(0n) after a document create returns non-empty Uint8Array', async () => {
+  it('getChangesSince(0n) after a document create returns non-empty Uint8Array', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
     const dir = makeTempDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     await backend.open();
     try {
-      if (!backend.hasCRR) {
-        // hasCRR=false path: must throw CrSqliteNotLoadedError (not crash).
-        await assert.rejects(
-          () => backend.getChangesSince(0n),
-          (err: Error) => err.name === 'CrSqliteNotLoadedError' || err.message.includes('crsqlite'),
-          'getChangesSince must throw CrSqliteNotLoadedError when hasCRR=false'
-        );
-        return;
-      }
-
       // hasCRR=true: write a document, then verify changeset is non-empty.
       await backend.createDocument({ title: 'Contract getChangesSince test', createdBy: 'agent-t410' });
       const changeset = await backend.getChangesSince(0n);
@@ -939,16 +917,13 @@ describe('[T410] Contract: getChangesSince + applyChanges — LocalBackend', () 
     }
   });
 
-  it('applyChanges round-trip: doc created in A is visible in B after apply', async () => {
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping applyChanges round-trip');
-      return;
-    }
+  it('applyChanges round-trip: doc created in A is visible in B after apply', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const dirA = makeTempDir();
     const dirB = makeTempDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
 
@@ -980,16 +955,13 @@ describe('[T410] Contract: getChangesSince + applyChanges — LocalBackend', () 
     }
   });
 
-  it('applyChanges twice with the same changeset is idempotent (no duplicates, no errors)', async () => {
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping idempotency contract test');
-      return;
-    }
+  it('applyChanges twice with the same changeset is idempotent (no duplicates, no errors)', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const dirA = makeTempDir();
     const dirB = makeTempDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
 

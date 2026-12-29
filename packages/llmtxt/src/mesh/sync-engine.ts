@@ -12,7 +12,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
-import type { AgentIdentity } from '../identity.js';
+import { type AgentIdentity, verifySignature } from '../identity.js';
 import type { Backend } from '../core/backend.js';
 import type { PeerTransport } from '../transport/index.js';
 
@@ -61,6 +61,20 @@ interface ChangesetEnvelope {
   sig: string;
   /** Last db_version known by sender for THIS peer's state (bigint as string). */
   sinceVersion: string;
+  /** Optional signed receipt for the last successfully applied changeset. */
+  appliedSig?: string;
+}
+
+// An incoming change advances our local DB clock, even across unsent writes.
+// Only a receipt from the intended peer can advance the outbound cursor.
+interface SyncProgress extends PeerSyncState {
+  confirmed: bigint;
+  sent?: { through: bigint; hash: string; recipient: string };
+  appliedSig?: string;
+}
+
+function receipt(sender: string, hash: string): Uint8Array {
+  return new TextEncoder().encode(`llmtxt:applied:v1:${sender}:${hash}`);
 }
 
 // ── Mesh State Persistence ────────────────────────────────────────
@@ -113,7 +127,7 @@ export class SyncEngine extends EventEmitter {
   private readonly maxPeerFailures: number;
 
   /** Per-peer sync state (agentId → PeerSyncState). */
-  private readonly peerState: Map<string, PeerSyncState> = new Map();
+  private readonly peerState: Map<string, SyncProgress> = new Map();
 
   private syncTimer?: ReturnType<typeof setInterval>;
   private running = false;
@@ -243,11 +257,19 @@ export class SyncEngine extends EventEmitter {
     const state = this._getPeerState(peer.agentId);
 
     try {
-      // Step 1: Get local changes since last sync with this peer.
-      const localChanges = await this.backend.getChangesSince(state.lastSyncVersion);
+      // Capture a lower bound BEFORE reading changes. Never trust a restored
+      // inbound clock as proof of delivery, even for a legacy peer without receipts.
+      const since = state.confirmed;
+      const through = state.appliedSig ? state.lastSyncVersion : 0n;
+      const localChanges = await this.backend.getChangesSince(since);
 
       if (localChanges.length > 0) {
-        const envelope = await this._buildEnvelope(localChanges, state.lastSyncVersion);
+        const envelope = await this._buildEnvelope(localChanges, since);
+        envelope.appliedSig = state.appliedSig;
+        state.sent = {
+          through, hash: envelope.integrityHash,
+          recipient: Buffer.from(peer.pubkeyBase64, 'base64').toString('hex'),
+        };
         const envelopeBytes = this._serializeEnvelope(envelope);
 
         await this.transport.sendChangeset(peer.agentId, peer.address, envelopeBytes);
@@ -314,6 +336,14 @@ export class SyncEngine extends EventEmitter {
       const state = this._getPeerState(peerId);
       state.lastSyncVersion = newVersion;
       state.failureCount = 0;
+      state.appliedSig = Buffer.from(
+        await this.identity.sign(receipt(envelope.from, actualHash))
+      ).toString('hex');
+      const sent = state.sent;
+      if (sent && typeof envelope.appliedSig === 'string' && envelope.appliedSig.length === 128 &&
+          await verifySignature(receipt(this.identity.pubkeyHex, sent.hash), envelope.appliedSig, sent.recipient)) {
+        if (sent.through > state.confirmed) state.confirmed = sent.through;
+      }
 
       await this._saveMeshState();
       this.emit('applied', { peerId, newVersion, bytes: changesetBytes.length });
@@ -393,10 +423,10 @@ export class SyncEngine extends EventEmitter {
 
   // ── Peer State ─────────────────────────────────────────────────
 
-  private _getPeerState(agentId: string): PeerSyncState {
+  private _getPeerState(agentId: string): SyncProgress {
     let state = this.peerState.get(agentId);
     if (!state) {
-      state = { lastSyncVersion: 0n, failureCount: 0 };
+      state = { lastSyncVersion: 0n, failureCount: 0, confirmed: 0n };
       this.peerState.set(agentId, state);
     }
     return state;
