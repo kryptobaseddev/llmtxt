@@ -216,6 +216,11 @@ pub enum PackError {
         expected: [u8; 32],
         actual: [u8; 32],
     },
+    /// Embedded or external IndexWeb digest did not match the opened pack's canonical digest.
+    IndexDigestMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
     /// Encountered a stage identifier that is not registered in this reader.
     UnknownStage(String),
     /// Encountered a block codec identifier that is not registered in this reader.
@@ -264,6 +269,12 @@ impl fmt::Display for PackError {
             PackError::ObjectDigestMismatch { expected, actual } => write!(
                 f,
                 "object SHA-256 mismatch: expected {}, got {}",
+                hex::encode(expected),
+                hex::encode(actual)
+            ),
+            PackError::IndexDigestMismatch { expected, actual } => write!(
+                f,
+                "index_web pack_digest mismatch: expected {}, got {}",
                 hex::encode(expected),
                 hex::encode(actual)
             ),

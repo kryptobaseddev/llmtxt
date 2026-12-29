@@ -15,6 +15,13 @@ use std::sync::Arc;
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
 
+    /// Select a separate byte store for current, immutable documents only.
+    /// Route selection must be stable. Deny in authorize, never by falling back
+    /// to a combined resolver. Keep section objects on resolve_digest.
+    fn immutable_source(&self, _reference: &Reference<'_>) -> Option<&dyn ImmutableSource> {
+        None
+    }
+
     /// Supply the same canonical address as resolve for the same record.
     /// Return None for missing or forbidden revisions.
     fn resolve_citation(&self, _reference: &Reference<'_>) -> Option<CitationTarget> {
@@ -26,6 +33,38 @@ pub trait Resolver {
     fn resolve_digest(&self, reference: &Reference<'_>) -> Option<DigestTarget> {
         self.resolve_citation(reference).map(DigestTarget::Document)
     }
+}
+
+/// Host-only identifiers, never bearer credentials. All fields participate in
+/// byte reuse and must match again at delivery.
+#[derive(PartialEq, Eq, Hash)]
+pub struct SourceKey {
+    pub project: String,
+    pub subject: String,
+    pub binding: String,
+    pub route: String,
+    pub version: String,
+    pub grant: String,
+    /// Exact UTF-8 passage range, or None for the whole document.
+    pub range: Option<Span>,
+    /// Reader-safe canonical address shared by all routes to the same record.
+    pub address: String,
+    /// Revision actually served for a pinned request, independent of version ID.
+    pub revision: Option<String>,
+}
+
+/// A fresh access check is mandatory even when the bytes are already available.
+pub trait ImmutableSource {
+    /// Return the exact authorized identity, or None for missing or denied.
+    fn authorize(&self, reference: &Reference<'_>, check: Check) -> Option<SourceKey>;
+    /// Load the complete immutable UTF-8 document identified by this key.
+    fn load(&self, key: &SourceKey) -> Option<String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Admission,
+    Delivery,
 }
 
 #[derive(Debug)]
@@ -125,6 +164,7 @@ const MAX_RESOLUTIONS: usize = 1024;
 // Host-only evidence. A verified document may still have a much smaller reader view.
 #[derive(PartialEq, Eq)]
 pub(super) struct Binding {
+    key: Option<Arc<SourceKey>>,
     address: String,
     supplied_hash: Option<String>,
     body_hash: String,
@@ -134,7 +174,7 @@ pub(super) struct Binding {
 pub(super) struct Lookup {
     pub binding: Binding,
     pub text: Option<Arc<str>>,
-    body: String,
+    body: Arc<String>,
 }
 
 pub(super) struct Expansion<'a> {
@@ -144,10 +184,15 @@ pub(super) struct Expansion<'a> {
     remaining: usize,
     metadata_remaining: usize,
     attempts: usize,
+    embed_index: usize,
     active: Vec<Arc<str>>,
     calls_left: usize,
     passage_remaining: usize,
     target_remaining: usize,
+    pin_remaining: usize,
+    cache_remaining: usize,
+    cached_bytes: HashMap<Arc<SourceKey>, Arc<String>>,
+    // Suppress inconsistent copies only after a fresh delivery lookup.
     denied_requests: HashSet<String>,
     pub revoked: HashSet<String>,
 }
@@ -155,14 +200,18 @@ pub(super) struct Expansion<'a> {
 pub(super) struct Plan(Vec<Occurrence>);
 
 struct Occurrence {
-    span: super::Span,
+    span: Span,
+    source_offset: usize,
     line: usize,
+    attempted_embed: bool,
     result: Result<Box<Inclusion>, DiagnosticCode>,
 }
 
 struct Inclusion {
     binding: Binding,
     pin_checks: Plan,
+    pin_text: String,
+    delivery_error: Option<DiagnosticCode>,
     embed: Option<Embed>,
 }
 
@@ -171,11 +220,23 @@ pub(super) struct Embed {
     card: Option<Span>,
     passage: Option<Span>,
     private_pin: bool,
+    allow_embeds: bool,
     pub index: usize,
     pub plan: Plan,
 }
 
 impl Occurrence {
+    // Until admission, an unchecked token must project as incomplete.
+    fn pending(r: &Reference<'_>, start: usize) -> Self {
+        Self {
+            span: start..start + r.span.len(),
+            source_offset: r.span.start - start,
+            line: r.line,
+            attempted_embed: false,
+            result: Err(DiagnosticCode::ResolutionLimit),
+        }
+    }
+
     // Reborrow exactly one original token, never its new neighbours.
     fn reference<'a>(&self, source: &'a str) -> Reference<'a> {
         let mut refs = Vec::new();
@@ -186,7 +247,14 @@ impl Occurrence {
             self.line,
             &mut refs,
         );
-        refs.pop().expect("planned reference in immutable source")
+        let mut r = refs.pop().expect("planned reference in immutable source");
+        if self.source_offset != 0 {
+            r.map_source_spans(|span| {
+                span.start += self.source_offset;
+                span.end += self.source_offset;
+            });
+        }
+        r
     }
 
     fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
@@ -212,6 +280,14 @@ impl Occurrence {
 }
 
 impl Plan {
+    pub(super) fn pending(refs: &[Reference<'_>], offset: usize) -> Self {
+        Self(
+            refs.iter()
+                .map(|r| Occurrence::pending(r, r.span.start - offset))
+                .collect(),
+        )
+    }
+
     pub(super) fn truncated(&self) -> bool {
         self.0.iter().any(|item| match &item.result {
             Err(code) => code.is_limit(),
@@ -434,33 +510,90 @@ impl<'a> Expansion<'a> {
             remaining: options.max_bytes,
             metadata_remaining: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
             attempts: 0,
+            embed_index: 0,
             active: Vec::new(),
             calls_left: MAX_RESOLUTIONS,
             passage_remaining: options.max_bytes,
             target_remaining: options.max_bytes,
+            pin_remaining: options.max_bytes,
+            cache_remaining: options.max_bytes,
+            cached_bytes: HashMap::new(),
             denied_requests: HashSet::new(),
             revoked: HashSet::new(),
         }
     }
 
     pub(super) fn checked(&mut self, source: &str) -> Plan {
-        let refs = reader(source).references;
-        let mut plan = self.prepare(&refs, true);
-        self.start_delivery();
-        self.recheck(source, &mut plan);
+        let mut plan = Plan::pending(&reader(source).references, 0);
+        self.check(&mut [(source, &mut plan)]);
         plan
     }
 
-    pub(super) fn prepare(&mut self, refs: &[Reference<'_>], allow_embeds: bool) -> Plan {
-        let mut items = Vec::with_capacity(refs.len());
-        for r in refs {
-            items.push(Occurrence {
-                span: r.span.clone(),
-                line: r.line,
-                result: self.include(r, allow_embeds).map(Box::new),
-            });
+    // One budget spans the whole corpus. Finish each root pass before any
+    // child can spend calls or bytes needed by a later independent sibling.
+    pub(super) fn check(&mut self, roots: &mut [(&str, &mut Plan)]) {
+        for (source, plan) in roots.iter_mut() {
+            self.admit(source, plan, true);
         }
-        Plan(items)
+        for (_, plan) in roots.iter_mut() {
+            self.descend(plan, Check::Admission);
+        }
+        self.target_remaining = self.options.max_bytes;
+        self.passage_remaining = self.options.max_bytes;
+        self.metadata_remaining = crate::DEFAULT_MAX_CONTENT_BYTES as usize;
+        for (source, plan) in roots.iter_mut() {
+            self.recheck(source, plan);
+        }
+        for (_, plan) in roots {
+            self.descend(plan, Check::Delivery);
+        }
+    }
+
+    fn admit(&mut self, source: &str, plan: &mut Plan, allow_embeds: bool) {
+        for item in &mut plan.0 {
+            if self.calls_left == 0 {
+                break;
+            }
+            let before = self.attempts;
+            item.result = self
+                .include(&item.reference(source), allow_embeds)
+                .map(Box::new);
+            item.attempted_embed = self.attempts != before;
+        }
+    }
+
+    fn descend(&mut self, plan: &mut Plan, check: Check) {
+        for item in &mut plan.0 {
+            // HTML scopes follow depth-first attempt order, including failed embeds.
+            if check == Check::Admission && item.attempted_embed {
+                self.embed_index += 1;
+                if let Ok(inclusion) = &mut item.result
+                    && let Some(embed) = &mut inclusion.embed
+                {
+                    embed.index = self.embed_index;
+                }
+            }
+            let Ok(inclusion) = &mut item.result else {
+                continue;
+            };
+            let (source, children, allow_embeds) = match &mut inclusion.embed {
+                Some(embed) => (&embed.text, &mut embed.plan, embed.allow_embeds),
+                None => (&inclusion.pin_text, &mut inclusion.pin_checks, false),
+            };
+            if !children.0.is_empty() {
+                self.active.push(inclusion.binding.address.as_str().into());
+                match check {
+                    Check::Admission => self.admit(source, children, allow_embeds),
+                    Check::Delivery => self.recheck(source, children),
+                }
+                self.descend(children, check);
+                self.active.pop();
+            }
+            // A revoked parent cannot cancel reserved checks on other copies.
+            if let Some(code) = inclusion.delivery_error {
+                item.result = Err(code);
+            }
+        }
     }
 
     fn include(
@@ -480,6 +613,7 @@ impl<'a> Expansion<'a> {
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
         let mut pin_checks = Plan(Vec::new());
+        let mut pin_text = String::new();
         let embed = if let Some(view) = view {
             Some(self.select_view(r, &found, view)?)
         } else {
@@ -495,9 +629,18 @@ impl<'a> Expansion<'a> {
                     if self.active.len() >= usize::from(self.options.max_depth) {
                         return Err(DiagnosticCode::DepthLimit);
                     }
-                    self.active.push(found.binding.address.as_str().into());
-                    pin_checks = self.prepare(&refs, false);
-                    self.active.pop();
+                    // One extra unchecked token suffices to withhold an oversized pin.
+                    refs.truncate(self.calls_left + 1);
+                    for nested in &refs {
+                        let token = &found.body[nested.span.clone()];
+                        self.pin_remaining = self
+                            .pin_remaining
+                            .checked_sub(token.len())
+                            .ok_or(DiagnosticCode::ByteLimit)?;
+                        let start = pin_text.len();
+                        pin_text.push_str(token);
+                        pin_checks.0.push(Occurrence::pending(nested, start));
+                    }
                 }
             }
             None
@@ -505,43 +648,32 @@ impl<'a> Expansion<'a> {
         Ok(Inclusion {
             binding: found.binding,
             pin_checks,
+            pin_text,
+            delivery_error: None,
             embed,
         })
     }
 
-    pub(super) fn start_delivery(&mut self) {
-        self.target_remaining = self.options.max_bytes;
-        self.passage_remaining = self.options.max_bytes;
-        self.metadata_remaining = crate::DEFAULT_MAX_CONTENT_BYTES as usize;
-    }
-
-    // No output is committed until all occurrences, including nested ones,
-    // have had their delivery check. A late denial invalidates earlier copies.
-    pub(super) fn recheck(&mut self, source: &str, plan: &mut Plan) {
+    fn recheck(&mut self, source: &str, plan: &mut Plan) {
         for item in &mut plan.0 {
             let Ok(inclusion) = &item.result else {
                 continue;
             };
             let r = item.reference(source);
-            let code = match self.resolve_target(&r) {
+            let code = match self.resolve_target(&r, Some(&inclusion.binding)) {
                 Ok(fresh)
                     if !self.denied_requests.contains(r.address)
                         && fresh.binding == inclusion.binding =>
                 {
-                    if let Ok(inclusion) = &mut item.result {
-                        if let Some(embed) = &mut inclusion.embed {
-                            self.recheck(&embed.text, &mut embed.plan);
-                        } else {
-                            self.recheck(&fresh.body, &mut inclusion.pin_checks);
-                        }
-                    }
                     continue;
                 }
                 Ok(_) => DiagnosticCode::Missing,
                 Err(code) => code,
             };
             self.revoked.insert(inclusion.binding.address.clone());
-            item.result = Err(code);
+            if let Ok(inclusion) = &mut item.result {
+                inclusion.delivery_error = Some(code);
+            }
         }
     }
 
@@ -550,19 +682,79 @@ impl<'a> Expansion<'a> {
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
-        let result = self.resolve_target(r);
+        let result = self.resolve_target(r, None);
         if matches!(result, Err(DiagnosticCode::Missing)) {
             self.denied_requests.insert(r.address.into());
         }
         result
     }
 
-    fn resolve_target(&mut self, r: &Reference<'_>) -> Result<Lookup, DiagnosticCode> {
-        if self.target_remaining == 0 && r.passage.is_none() {
+    fn authorize(
+        &mut self,
+        store: &dyn ImmutableSource,
+        r: &Reference<'_>,
+        admitted: Option<&Binding>,
+    ) -> Result<SourceKey, DiagnosticCode> {
+        let check = if admitted.is_some() {
+            Check::Delivery
+        } else {
+            Check::Admission
+        };
+        let identity = store.authorize(r, check).ok_or(DiagnosticCode::Missing)?;
+        if identity.range.as_ref() != r.passage.as_ref().map(|p| &p.bytes)
+            || identity.revision.as_deref() != r.revision
+            || admitted.is_some_and(|old| old.key.as_deref() != Some(&identity))
+        {
+            return Err(DiagnosticCode::Missing);
+        }
+        self.metadata_remaining = self
+            .metadata_remaining
+            .checked_sub(identity.revision.as_ref().map_or(0, String::len))
+            .ok_or(DiagnosticCode::ByteLimit)?;
+        for field in [
+            &identity.project,
+            &identity.subject,
+            &identity.binding,
+            &identity.route,
+            &identity.version,
+            &identity.grant,
+            &identity.address,
+        ] {
+            if field.is_empty() {
+                return Err(DiagnosticCode::Missing);
+            }
+            self.metadata_remaining = self
+                .metadata_remaining
+                .checked_sub(field.len())
+                .ok_or(DiagnosticCode::ByteLimit)?;
+        }
+        Ok(identity)
+    }
+
+    fn resolve_target(
+        &mut self,
+        r: &Reference<'_>,
+        admitted: Option<&Binding>,
+    ) -> Result<Lookup, DiagnosticCode> {
+        if admitted.is_none() && self.target_remaining == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
+        let mut key = None;
         let (body, address, supplied_hash, status) =
-            if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
+            if let Some(store) = self.resolver.immutable_source(r) {
+                let identity = self.authorize(store, r, admitted)?;
+                let text = self
+                    .cached_bytes
+                    .get(&identity)
+                    .cloned()
+                    .or_else(|| store.load(&identity).map(Arc::new))
+                    .ok_or(DiagnosticCode::Missing)?;
+                let address = identity.address.clone();
+                key = Some(Arc::new(identity));
+                (text, address, None, CitationStatus::Current)
+            } else if admitted.is_some_and(|old| old.key.is_some()) {
+                return Err(DiagnosticCode::Missing);
+            } else if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
                 let doc = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
                     self.resolver
                         .resolve_digest(r)
@@ -583,7 +775,7 @@ impl<'a> Expansion<'a> {
                         successor: successor.into(),
                     },
                 };
-                (doc.text, doc.address, None, status)
+                (doc.text.into(), doc.address, None, status)
             } else {
                 let Resolution::Found {
                     text,
@@ -593,7 +785,7 @@ impl<'a> Expansion<'a> {
                 else {
                     return Err(DiagnosticCode::Missing);
                 };
-                (text, address, Some(hash), CitationStatus::Current)
+                (text.into(), address, Some(hash), CitationStatus::Current)
             };
         let successor = match &status {
             CitationStatus::Replaced { successor } => successor.len(),
@@ -630,8 +822,24 @@ impl<'a> Expansion<'a> {
         };
         // A host-provided provenance hash alone cannot prove the body stayed put.
         let body_hash = crate::hash_content(&body);
+        if let Some(identity) = &key {
+            if let Some(AkbPin::Digest(pin)) = r.akb_pin()
+                && body_hash != pin
+            {
+                return Err(DiagnosticCode::DigestMismatch);
+            }
+            if admitted.is_none()
+                && body.capacity() <= self.cache_remaining
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.cached_bytes.entry(identity.clone())
+            {
+                self.cache_remaining -= body.capacity();
+                slot.insert(body.clone());
+            }
+        }
         Ok(Lookup {
             binding: Binding {
+                key,
                 address,
                 supplied_hash,
                 body_hash,
@@ -670,7 +878,7 @@ impl<'a> Expansion<'a> {
         view: View,
     ) -> Result<Embed, DiagnosticCode> {
         let address = &found.binding.address;
-        let text = &found.body;
+        let text = found.body.as_str();
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
@@ -699,35 +907,29 @@ impl<'a> Expansion<'a> {
         }
         self.projected = base + replacement.len();
         self.remaining -= replacement.len();
-        let index = self.attempts;
-        self.active.push(address.as_str().into());
         let passage = nested
             .as_ref()
             .zip(r.passage.as_ref())
             .map(|((start, _), p)| p.bytes.start - start..p.bytes.end - start);
         let plan = if let Some((start, refs)) = nested {
-            let mut plan = self.prepare(&refs, false);
-            for item in &mut plan.0 {
-                item.span = item.span.start - start..item.span.end - start;
-            }
-            plan
+            Plan::pending(&refs, start)
         } else {
-            self.prepare(&reader(&replacement).references, view == View::Full)
+            Plan::pending(&reader(&replacement).references, 0)
         };
-        self.active.pop();
         if matches!(r.akb_pin(), Some(AkbPin::Digest(_)))
             || address
                 .rsplit_once('@')
                 .is_some_and(|(_, pin)| super::citations::digest(pin))
         {
-            private_pin |= card.is_some() || replacement != text.as_str() || !plan.0.is_empty();
+            private_pin |= card.is_some() || replacement != text || !plan.0.is_empty();
         }
         Ok(Embed {
             text: replacement.into_owned(),
             card,
+            allow_embeds: passage.is_none() && view == View::Full,
             passage,
             private_pin,
-            index,
+            index: 0,
             plan,
         })
     }

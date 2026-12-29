@@ -182,6 +182,7 @@ The last three outcomes include the verified passage in `text` when a range was 
 ```rust
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+    fn immutable_source(&self, reference: &Reference<'_>) -> Option<&dyn ImmutableSource> { None }
     fn resolve_citation(&self, reference: &Reference<'_>) -> Option<CitationTarget> { None }
     fn resolve_digest(&self, reference: &Reference<'_>) -> Option<DigestTarget> {
         self.resolve_citation(reference).map(DigestTarget::Document)
@@ -197,6 +198,12 @@ pub enum Resolution {
 The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. Refuse stale or ambiguous requests at the host boundary. Authorized navigation stays intact in expanded text. Each withheld reference becomes `…` in text and HTML, including on cycles and unknown views. A resource limit instead yields `⟨incomplete⟩` and the serialized `incomplete` field names the first limit (for example, `resolutionLimit`). Oversized HTML input has an empty body and `byteLimit`. The authored source never changes.
 
 `expand`, resolver-backed `render_html`, `reader_map` and `reader_graph` check each occurrence at load and check successful inclusions again before delivery. Two identical authorized references take four calls. Two refusals take two. A denial or changed binding at delivery suppresses all affected copies and their provenance across aliases of the same canonical address. An earlier grant never authorizes another occurrence. Supply the same stable, reader-safe `address` on `Resolution::Found`, `CitationTarget` and `DigestTarget::Section` whenever they bind to the same source. For example, when `doc` and a passage in `doc@3` name the same record, both routes return the same address. The engine still checks the requested revision separately.
+
+In both passes the engine checks all top-level references in source order before descending into embeds and pins. Corpus readers do this across documents in address order. Each admission reserves a delivery check. With two admitted roots, at most 510 successful nested checks and their delivery checks fit. An unchecked nested reference withholds the enclosing pin.
+
+Hosts that separate authorization from loading can opt into `Resolver::immutable_source` for current immutable documents. Select the store by route. Use the combined methods for sections, mutable sources and revision history. The default keeps every combined lookup. A split store must call its live access policy in `ImmutableSource::authorize` for every occurrence at `Check::Admission` and again at `Check::Delivery`. Return `None` there for missing or refused requests. Never signal a refusal by changing the store selection.
+
+Return a `SourceKey` containing the project, subject, binding, route, immutable version, non-secret grant identifier, exact passage range, canonical address and served revision. The key must uniquely identify the authorized bytes across all stores in the request. Use `None` for an absent range or revision. Delivery requires the same key. Only `load` can be skipped, and only after fresh authorization. The engine retains up to `max_bytes` of verified document bytes for one operation. It charges byte limits and checks fingerprints on every use. Pending pin tokens have their own `max_bytes` cap.
 
 `Expanded.sources` lists unique pairs of reader address and SHA-256 in first-use order. `Source.hash` covers exactly the UTF-8 text the embed contributes to `Expanded.text`, after redaction and nested expansion. This applies to full documents, outlines, summaries, blocks, sections, passages and the formatted card itself. Card sizes count projected bytes. Different views of one record can have different hashes. The fetched body digest and host-supplied hash stay internal to delivery verification. For a partial digest embed or a pin that could fingerprint nested references, the reader drops the digest suffix from the displayed address and omits the raw pin from headings, navigation, graph and map. The authorized child still renders inline.
 

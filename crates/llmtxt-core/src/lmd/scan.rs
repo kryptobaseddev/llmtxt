@@ -217,23 +217,18 @@ fn frontmatter(text: &str) -> Option<usize> {
 
 // CLEO splits the raw text, even inside Markdown literals. Keep the separating
 // newline on the preceding span so concatenation needs no synthesized bytes.
-pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
+pub(super) fn section_spans(source: &str) -> Vec<(String, &str, Span)> {
     let mut counts = HashMap::new();
     let mut sections = Vec::new();
     if !source.starts_with("## ") {
-        sections.push(Section {
-            id: "s0".into(),
-            sha256: String::new(),
-            title: "",
-            span: 0..source.len(),
-        });
+        sections.push(("s0".to_string(), "", 0..source.len()));
     }
     let mut offset = 0;
     // CLEO splits on LF alone. A lone CR remains in the heading for slugging.
     for line in source.split_inclusive('\n') {
         if let Some(heading) = line.strip_prefix("## ") {
             if let Some(prev) = sections.last_mut() {
-                prev.span.end = offset;
+                prev.2.end = offset;
             }
             let base = format!("h-{}", slug(heading));
             let count = counts.entry(base.clone()).or_insert(0usize);
@@ -243,19 +238,23 @@ pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
             } else {
                 format!("{base}~{count}")
             };
-            sections.push(Section {
-                id: id.into(),
-                sha256: String::new(),
-                title: heading.trim(),
-                span: offset..source.len(),
-            });
+            sections.push((id, heading.trim(), offset..source.len()));
         }
         offset += line.len();
     }
-    for section in &mut sections {
-        section.sha256 = crate::hash_content(&source[section.span.clone()]);
-    }
     sections
+}
+
+pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
+    section_spans(source)
+        .into_iter()
+        .map(|(id, title, span)| Section {
+            id: id.into(),
+            sha256: crate::hash_content(&source[span.clone()]),
+            title,
+            span,
+        })
+        .collect()
 }
 
 pub(super) fn letter_or_number(c: char) -> bool {

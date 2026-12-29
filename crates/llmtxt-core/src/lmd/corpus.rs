@@ -68,14 +68,15 @@ fn check_corpus<'a>(
     resolver: &dyn Resolver,
 ) -> (BTreeMap<&'a str, Plan>, HashSet<String>) {
     let mut state = Expansion::new(resolver, Default::default(), 0);
-    let mut plans = BTreeMap::new();
-    for (&from, input) in corpus {
-        plans.insert(from, state.prepare(&input.doc.references, true));
-    }
-    state.start_delivery();
-    for (from, plan) in &mut plans {
-        state.recheck(corpus[from].text, plan);
-    }
+    let mut plans: BTreeMap<_, _> = corpus
+        .iter()
+        .map(|(&from, input)| (from, Plan::pending(&input.doc.references, 0)))
+        .collect();
+    let mut roots: Vec<_> = plans
+        .iter_mut()
+        .map(|(from, plan)| (corpus[from].text, plan))
+        .collect();
+    state.check(&mut roots);
     (plans, state.revoked)
 }
 

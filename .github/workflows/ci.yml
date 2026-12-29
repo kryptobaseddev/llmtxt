@@ -13,11 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
-
       - name: Check formatting
         working-directory: crates/llmtxt-core
         run: cargo fmt --check
@@ -32,7 +27,7 @@ jobs:
 
       - name: Clippy (pack-full)
         working-directory: crates/llmtxt-core
-        run: cargo clippy --features pack-full --lib --example ltxp -- -D warnings
+        run: cargo clippy --features pack-full --lib --example ltxp --example pack_bench -- -D warnings
 
       - name: Run pack tests (pack-full)
         working-directory: crates/llmtxt-core
@@ -62,6 +57,68 @@ jobs:
         run: |
           cargo build --target wasm32-unknown-unknown
           cargo build --target wasm32-unknown-unknown --features pack
+
+  sql-index-schema:
+    name: SQL Index Schema (SQLite + Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: llmtxt_index_test
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify INDEX_SCHEMA.md DDL and all 5 SQL queries on SQLite and Postgres
+        env:
+          DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_index_test
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          python3 bench/compression-challenge/verify_sql_schema.py \
+            --schema-md crates/llmtxt-core/src/pack/INDEX_SCHEMA.md \
+            --postgres-url "$DATABASE_URL_PG"
+
+  wasm:
+    name: WASM drift check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/verify-wasm
+
+  image:
+    name: Production image WASM parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build the Railway Dockerfile from the checkout
+        run: docker build -t llmtxt-ci .
+
+      - name: Compare image exports and WASM bytes with the SDK test input
+        run: |
+          node scripts/wasm-exports.mjs > sdk.txt
+          docker run --rm -i llmtxt-ci node --input-type=module < scripts/wasm-exports.mjs > image.txt
+          diff -u sdk.txt image.txt
+          sha256sum packages/llmtxt/wasm/llmtxt_core_bg.wasm | tee sdk.sha256
+          docker run --rm -i llmtxt-ci sha256sum --check < sdk.sha256
 
   typescript:
     name: TypeScript (build + typecheck)
@@ -101,19 +158,12 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build WASM + TypeScript
+      - name: Build TypeScript against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build
 
       - name: Report WASM size
         working-directory: packages/llmtxt
@@ -127,7 +177,9 @@ jobs:
         # DATABASE_URL_PG is set above via job-level env so both backends run.
         # LocalBackend always runs; PostgresBackend runs via the service container.
         working-directory: packages/llmtxt
-        run: pnpm run test
+        run: |
+          sha256sum wasm/llmtxt_core_bg.wasm
+          pnpm run test
 
       - name: Lint (backend)
         working-directory: apps/backend
@@ -190,19 +242,12 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build WASM (required by llmtxt SDK)
+      - name: Build SDK against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build
 
       - name: Regenerate OpenAPI spec
         working-directory: apps/backend

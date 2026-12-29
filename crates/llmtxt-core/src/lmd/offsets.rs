@@ -34,18 +34,7 @@ impl Offsets {
     }
 
     pub(super) fn reference(&self, r: &mut Reference<'_>) {
-        self.span(&mut r.span);
-        self.span(&mut r.target_span);
-        self.optional(&mut r.fragment_span);
-        self.optional(&mut r.revision_span);
-        self.optional(&mut r.label_span);
-        self.optional(&mut r.view_span);
-        if let Some(p) = &mut r.passage {
-            self.span(&mut p.span);
-            self.span(&mut p.start_span);
-            self.span(&mut p.end_span);
-            self.span(&mut p.sha256_span);
-        }
+        r.map_source_spans(|span| self.span(span));
     }
 
     pub(super) fn component(&self, c: &mut Component<'_>) {
@@ -53,6 +42,31 @@ impl Offsets {
         self.span(&mut c.opening);
         self.span(&mut c.body);
         self.optional(&mut c.closing);
+    }
+}
+
+impl Reference<'_> {
+    // The passage byte range belongs to the target, never to the citing source.
+    pub(super) fn map_source_spans(&mut self, convert: impl Fn(&mut Span)) {
+        convert(&mut self.span);
+        convert(&mut self.target_span);
+        for span in [
+            &mut self.fragment_span,
+            &mut self.revision_span,
+            &mut self.label_span,
+            &mut self.view_span,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            convert(span);
+        }
+        if let Some(p) = &mut self.passage {
+            convert(&mut p.span);
+            convert(&mut p.start_span);
+            convert(&mut p.end_span);
+            convert(&mut p.sha256_span);
+        }
     }
 }
 
