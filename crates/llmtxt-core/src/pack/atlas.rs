@@ -3,10 +3,12 @@
 //! Design invariants:
 //! - Pure functions over rows with zero I/O and zero Markdown parsing.
 //! - Every call takes a token budget (`estimate_tokens(bytes) = bytes.div_ceil(4)`), returns
-//!   `tokens_used`, a `next_cursor` when more results exist, and reports any budget stop as
-//!   [`StopReason::BudgetLimit`] (never as `"none"` / empty complete!).
-//! - Strict authorization isolation via `allowed_ids: Option<&HashSet<String>>`: when provided,
-//!   any id outside `allowed_ids` never influences any result, snippet, link, backlink, or count.
+//!   `tokens_used`, a `next_cursor` when more results exist, reports any budget stop as
+//!   [`StopReason::BudgetLimit`] (never as `"none"` / empty complete), and surfaces read or
+//!   search failures as [`StopReason::Error`] (never silent empty `Complete`).
+//! - Every result exposes `index_complete` from [`IndexWeb::complete`] so callers know when an
+//!   index rebuild had skipped objects.
+//! - Strict authorization isolation via `allowed_ids: Option<&HashSet<String>>`.
 //! - Cold items (`cold == true`) are excluded unless explicitly requested; superseded versions
 //!   are explicitly marked (`superseded: true`).
 
@@ -29,12 +31,14 @@ pub const fn estimate_tokens(bytes: usize) -> usize {
 /// Explicit reason a budgeted agent-map call stopped returning items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// All matching items were returned.
+    /// All matching items were returned completely.
     Complete,
     /// Stopped because `budget_tokens` was reached; more items remain (see `next_cursor`).
     BudgetLimit,
-    /// Requested identifier or address was not found (or not in `allowed_ids`).
+    /// Requested identifier, version, or fragment address was not found (or not in `allowed_ids`).
     NotFound,
+    /// Underlying pack read or search failed (see `error` field); never conflated with `Complete`.
+    Error,
 }
 
 pub(crate) fn is_allowed(
@@ -67,6 +71,8 @@ pub(crate) fn hex_prefix4(sha: &[u8; 32]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupResult {
     pub stop_reason: StopReason,
+    pub error: Option<String>,
+    pub index_complete: bool,
     pub doc_id: Option<String>,
     pub version_uid: Option<String>,
     pub sha256: Option<[u8; 32]>,
@@ -112,6 +118,8 @@ pub fn lookup(
     let Some(ver) = found_ver else {
         return LookupResult {
             stop_reason: StopReason::NotFound,
+            error: None,
+            index_complete: web.complete,
             doc_id: None,
             version_uid: None,
             sha256: None,
@@ -135,6 +143,8 @@ pub fn lookup(
     if budget_tokens < header_tokens {
         return LookupResult {
             stop_reason: StopReason::BudgetLimit,
+            error: None,
+            index_complete: web.complete,
             doc_id: Some(ver.doc_id.clone()),
             version_uid: Some(ver.version_uid.clone()),
             sha256: Some(ver.sha256),
@@ -154,7 +164,74 @@ pub fn lookup(
     let want_len = (ver.byte_size as usize).min(max_body_bytes);
     let body = match reader.read_range(&ver.sha256, 0, want_len, source, limits) {
         ReadOutcome::Found(b) => b,
-        _ => Vec::new(),
+        ReadOutcome::Absent => {
+            return LookupResult {
+                stop_reason: StopReason::NotFound,
+                error: Some("object absent from pack".to_string()),
+                index_complete: web.complete,
+                doc_id: Some(ver.doc_id.clone()),
+                version_uid: Some(ver.version_uid.clone()),
+                sha256: Some(ver.sha256),
+                citation: Some(citation),
+                superseded: ver.superseded,
+                cold: ver.cold,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: header_tokens,
+                budget_tokens,
+            };
+        }
+        ReadOutcome::Corrupt(msg) => {
+            return LookupResult {
+                stop_reason: StopReason::Error,
+                error: Some(format!("corrupt: {msg}")),
+                index_complete: web.complete,
+                doc_id: Some(ver.doc_id.clone()),
+                version_uid: Some(ver.version_uid.clone()),
+                sha256: Some(ver.sha256),
+                citation: Some(citation),
+                superseded: ver.superseded,
+                cold: ver.cold,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: header_tokens,
+                budget_tokens,
+            };
+        }
+        ReadOutcome::Incomplete(msg) => {
+            return LookupResult {
+                stop_reason: StopReason::Error,
+                error: Some(format!("incomplete: {msg}")),
+                index_complete: web.complete,
+                doc_id: Some(ver.doc_id.clone()),
+                version_uid: Some(ver.version_uid.clone()),
+                sha256: Some(ver.sha256),
+                citation: Some(citation),
+                superseded: ver.superseded,
+                cold: ver.cold,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: header_tokens,
+                budget_tokens,
+            };
+        }
+        ReadOutcome::ExternalNeeded { kind, reason } => {
+            return LookupResult {
+                stop_reason: StopReason::Error,
+                error: Some(format!("external source needed ({kind}): {reason}")),
+                index_complete: web.complete,
+                doc_id: Some(ver.doc_id.clone()),
+                version_uid: Some(ver.version_uid.clone()),
+                sha256: Some(ver.sha256),
+                citation: Some(citation),
+                superseded: ver.superseded,
+                cold: ver.cold,
+                body: Vec::new(),
+                truncated: false,
+                tokens_used: header_tokens,
+                budget_tokens,
+            };
+        }
     };
     let truncated = (body.len() as u64) < ver.byte_size;
     let tokens_used = header_tokens + estimate_tokens(body.len());
@@ -165,6 +242,8 @@ pub fn lookup(
         } else {
             StopReason::Complete
         },
+        error: None,
+        index_complete: web.complete,
         doc_id: Some(ver.doc_id.clone()),
         version_uid: Some(ver.version_uid.clone()),
         sha256: Some(ver.sha256),
@@ -202,6 +281,7 @@ pub struct EntryPointLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryMapResult {
     pub pack_digest: [u8; 32],
+    pub index_complete: bool,
     pub total_documents: u32,
     pub total_versions: u32,
     pub kind_counts: Vec<KindCount>,
@@ -269,73 +349,70 @@ pub fn entry(
         });
     }
 
-    // Named entry points: highest filtered links_in, tie-break doc_id ASC
     let mut by_links = visible_docs.clone();
     by_links.sort_by(|a, b| {
-        let ia = in_c.get(&a.doc_id).copied().unwrap_or(0);
-        let ib = in_c.get(&b.doc_id).copied().unwrap_or(0);
-        ib.cmp(&ia).then_with(|| a.doc_id.cmp(&b.doc_id))
+        let la =
+            in_c.get(&a.doc_id).copied().unwrap_or(0) + out_c.get(&a.doc_id).copied().unwrap_or(0);
+        let lb =
+            in_c.get(&b.doc_id).copied().unwrap_or(0) + out_c.get(&b.doc_id).copied().unwrap_or(0);
+        lb.cmp(&la)
+            .then_with(|| b.version_count.cmp(&a.version_count))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
-
     let mut entry_points = Vec::new();
-    if stop_reason == StopReason::Complete {
-        for d in by_links.iter().take(10) {
-            let line = EntryPointLine {
-                doc_id: d.doc_id.clone(),
-                head_version_uid: d.head_version_uid.clone(),
-                size: d.head_size,
-                hash_prefix: hex_prefix4(&d.head_sha256),
-                links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
-                links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
-                cold: d.cold,
-            };
-            let cost = estimate_tokens(line.doc_id.len() + line.head_version_uid.len() + 36);
-            if tokens_used + cost > budget_tokens {
-                stop_reason = StopReason::BudgetLimit;
-                break;
-            }
-            tokens_used += cost;
-            entry_points.push(line);
+    for d in by_links.into_iter().take(10) {
+        let cost = estimate_tokens(d.doc_id.len() + d.head_version_uid.len() + 32);
+        if tokens_used + cost > budget_tokens {
+            stop_reason = StopReason::BudgetLimit;
+            break;
         }
+        tokens_used += cost;
+        entry_points.push(EntryPointLine {
+            doc_id: d.doc_id.clone(),
+            head_version_uid: d.head_version_uid.clone(),
+            size: d.head_size,
+            hash_prefix: hex_prefix4(&d.head_sha256),
+            links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
+            links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
+            cold: d.cold,
+        });
     }
 
-    // Recently updated: highest updated_rank DESC, tie-break doc_id ASC
     let mut by_recent = visible_docs.clone();
     by_recent.sort_by(|a, b| {
         b.updated_rank
             .cmp(&a.updated_rank)
+            .then_with(|| b.version_count.cmp(&a.version_count))
             .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
     let mut recent = Vec::new();
-    if stop_reason == StopReason::Complete {
-        for d in by_recent.iter().take(10) {
-            let line = EntryPointLine {
-                doc_id: d.doc_id.clone(),
-                head_version_uid: d.head_version_uid.clone(),
-                size: d.head_size,
-                hash_prefix: hex_prefix4(&d.head_sha256),
-                links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
-                links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
-                cold: d.cold,
-            };
-            let cost = estimate_tokens(line.doc_id.len() + line.head_version_uid.len() + 36);
-            if tokens_used + cost > budget_tokens {
-                stop_reason = StopReason::BudgetLimit;
-                break;
-            }
-            tokens_used += cost;
-            recent.push(line);
+    for d in by_recent.into_iter().take(10) {
+        let cost = estimate_tokens(d.doc_id.len() + d.head_version_uid.len() + 32);
+        if tokens_used + cost > budget_tokens {
+            stop_reason = StopReason::BudgetLimit;
+            break;
         }
+        tokens_used += cost;
+        recent.push(EntryPointLine {
+            doc_id: d.doc_id.clone(),
+            head_version_uid: d.head_version_uid.clone(),
+            size: d.head_size,
+            hash_prefix: hex_prefix4(&d.head_sha256),
+            links_in: in_c.get(&d.doc_id).copied().unwrap_or(0),
+            links_out: out_c.get(&d.doc_id).copied().unwrap_or(0),
+            cold: d.cold,
+        });
     }
 
     let next_cursor = if stop_reason == StopReason::BudgetLimit {
-        Some(entry_points.len().to_string())
+        Some("1".to_string())
     } else {
         None
     };
 
     EntryMapResult {
         pack_digest: web.pack_digest,
+        index_complete: web.complete,
         total_documents: visible_docs.len() as u32,
         total_versions,
         kind_counts,
@@ -351,21 +428,21 @@ pub fn entry(
 /// Filter options for [`list`].
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
-    /// Optional match against `kind`, `mime`, or `task` area.
+    /// Optional kind/MIME or task/area prefix filter.
     pub kind_or_area: Option<String>,
-    /// Include cold-flagged items (default: `false`).
+    /// Include cold archive items (default `false`).
     pub include_cold: bool,
-    /// Include superseded historical versions (default: `false`).
+    /// Include superseded historical versions (default `false`; heads only by default).
     pub include_superseded: bool,
 }
 
-/// One line returned by [`list`].
+/// One row line in [`ListResult`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListLine {
-    pub address: String,
     pub doc_id: String,
     pub version_uid: String,
-    pub status: &'static str,
+    pub address: String,
+    pub status: String,
     pub superseded: bool,
     pub cold: bool,
     pub size: u64,
@@ -374,9 +451,10 @@ pub struct ListLine {
     pub links_out: u32,
 }
 
-/// Result of [`list`].
+/// Paginated, budgeted result of [`list`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListResult {
+    pub index_complete: bool,
     pub items: Vec<ListLine>,
     pub total_matching: usize,
     pub tokens_used: usize,
@@ -385,8 +463,7 @@ pub struct ListResult {
     pub next_cursor: Option<String>,
 }
 
-/// List matching records within `budget_tokens`: in-force first, superseded marked, cold excluded
-/// unless requested.
+/// List matching documents or versions with explicit status, cold/superseded handling, cursor, and token budget.
 pub fn list(
     web: &IndexWeb,
     filter: &ListFilter,
@@ -395,31 +472,20 @@ pub fn list(
     allowed_ids: Option<&HashSet<String>>,
 ) -> ListResult {
     let (in_c, out_c) = filtered_link_counts(web, allowed_ids);
-    let mut rows: Vec<&VersionIndexRow> = web
+    let mut matching: Vec<&VersionIndexRow> = web
         .versions
         .iter()
         .filter(|v| {
-            if !filter.include_cold && v.cold {
-                return false;
-            }
-            if !filter.include_superseded && v.superseded {
-                return false;
-            }
-            if !is_allowed(allowed_ids, &v.doc_id, &v.sha256) {
-                return false;
-            }
-            if let Some(ref ka) = filter.kind_or_area {
-                let task = v.doc_id.split('/').next().unwrap_or("");
-                if v.mime != *ka && task != *ka {
-                    return false;
-                }
-            }
-            true
+            (filter.include_cold || !v.cold)
+                && (filter.include_superseded || !v.superseded)
+                && is_allowed(allowed_ids, &v.doc_id, &v.sha256)
+                && filter.kind_or_area.as_deref().is_none_or(|ka| {
+                    v.mime == ka || v.doc_id.starts_with(&format!("{ka}/")) || v.doc_id.contains(ka)
+                })
         })
         .collect();
 
-    // In-force first, non-cold first, then doc_id ASC, seq_rank DESC
-    rows.sort_by(|a, b| {
+    matching.sort_by(|a, b| {
         a.superseded
             .cmp(&b.superseded)
             .then_with(|| a.cold.cmp(&b.cold))
@@ -427,27 +493,25 @@ pub fn list(
             .then_with(|| b.seq_rank.cmp(&a.seq_rank))
     });
 
-    let total_matching = rows.len();
+    let total_matching = matching.len();
     let start = parse_cursor(cursor).min(total_matching);
     let mut items = Vec::new();
     let mut tokens_used = 0usize;
     let mut stop_reason = StopReason::Complete;
     let mut next_idx = start;
 
-    for v in &rows[start..] {
-        let address = format!("{}@{}", v.doc_id, v.version_uid);
-        let status = if v.cold {
-            "cold"
-        } else if v.superseded {
-            "superseded"
-        } else {
-            "in_force"
+    for v in &matching[start..] {
+        let status = match (v.cold, v.superseded) {
+            (true, true) => "cold,superseded",
+            (true, false) => "cold",
+            (false, true) => "superseded",
+            (false, false) => "in-force",
         };
         let line = ListLine {
-            address: address.clone(),
             doc_id: v.doc_id.clone(),
             version_uid: v.version_uid.clone(),
-            status,
+            address: format!("{}@{}", v.doc_id, v.version_uid),
+            status: status.to_string(),
             superseded: v.superseded,
             cold: v.cold,
             size: v.byte_size,
@@ -472,6 +536,7 @@ pub fn list(
     };
 
     ListResult {
+        index_complete: web.complete,
         items,
         total_matching,
         tokens_used,
@@ -486,7 +551,7 @@ pub fn list(
 pub struct OutlineEntry {
     pub address: String,
     pub chunk_seq: u32,
-    pub offset: u32,
+    pub byte_offset: u32,
     pub byte_len: u32,
     pub hash_prefix: String,
     pub changed_since: bool,
@@ -495,6 +560,7 @@ pub struct OutlineEntry {
 /// Result of [`outline`]: structural chunks/blocks of a document with change markers since a version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineResult {
+    pub index_complete: bool,
     pub doc_id: String,
     pub version_uid: String,
     pub since_version: Option<String>,
@@ -507,7 +573,77 @@ pub struct OutlineResult {
     pub next_cursor: Option<String>,
 }
 
-/// Pure outline over `IndexWeb` rows (`versions` + `composition` — zero block decompression!).
+/// Compute chunk IDs changed between `since_version` and `head_version` using either full
+/// `composition` (when present for `since_version`) or compact `version_changes` chain deltas!
+fn changed_chunks_since(
+    web: &IndexWeb,
+    doc: &DocumentIndexRow,
+    since_version: &str,
+) -> Option<HashSet<u32>> {
+    let head_chunks: Vec<_> = web
+        .composition
+        .iter()
+        .filter(|c| c.object_sha256 == doc.head_sha256)
+        .collect();
+    let target_ver = web
+        .versions
+        .iter()
+        .find(|v| v.doc_id == doc.doc_id && v.version_uid == since_version)?;
+
+    // Fast path 1: Full composition present for `since_version`
+    let prev_comp: HashSet<u32> = web
+        .composition
+        .iter()
+        .filter(|c| c.object_sha256 == target_ver.sha256)
+        .map(|c| c.chunk_id)
+        .collect();
+    if !prev_comp.is_empty() || target_ver.byte_size == 0 {
+        let changed: HashSet<u32> = head_chunks
+            .iter()
+            .filter(|c| !prev_comp.contains(&c.chunk_id))
+            .map(|c| c.chunk_id)
+            .collect();
+        return Some(changed);
+    }
+
+    // Fast path 2: Walk compact `version_changes` deltas from `head` back to `since_version`!
+    // Every chunk added along the path `since_version -> ... -> head` that still appears in `head`
+    // (and wasn't already present in `since_version`) is changed!
+    let mut cur_set: HashSet<u32> = head_chunks.iter().map(|c| c.chunk_id).collect();
+    let vc_by_ver: HashMap<&str, &crate::pack::index_web::VersionChangeRow> = web
+        .version_changes
+        .iter()
+        .filter(|vc| vc.doc_id == doc.doc_id)
+        .map(|vc| (vc.version_uid.as_str(), vc))
+        .collect();
+
+    let mut cur_ver = doc.head_version_uid.as_str();
+    let mut guard = 0usize;
+    while cur_ver != since_version {
+        guard += 1;
+        if guard > web.versions.len() + 1 {
+            return None;
+        }
+        let vc = vc_by_ver.get(cur_ver)?;
+        // Invert the transition `parent -> cur`: remove added chunks, restore removed chunks!
+        for &cid in &vc.added_chunk_ids {
+            cur_set.remove(&cid);
+        }
+        for &cid in &vc.removed_chunk_ids {
+            cur_set.insert(cid);
+        }
+        cur_ver = vc.parent_version_uid.as_deref()?;
+    }
+    // `cur_set` is now the exact chunk set of `since_version`!
+    let changed: HashSet<u32> = head_chunks
+        .iter()
+        .filter(|c| !cur_set.contains(&c.chunk_id))
+        .map(|c| c.chunk_id)
+        .collect();
+    Some(changed)
+}
+
+/// Pure outline over `IndexWeb` rows (`versions` + HEAD `composition` + `version_changes` — zero block decompression!).
 pub fn outline(
     web: &IndexWeb,
     doc_id: &str,
@@ -521,6 +657,7 @@ pub fn outline(
             && is_allowed(allowed_ids, &d.doc_id, &d.head_sha256)
     }) else {
         return OutlineResult {
+            index_complete: web.complete,
             doc_id: doc_id.to_string(),
             version_uid: String::new(),
             since_version: since_version.map(str::to_string),
@@ -540,30 +677,19 @@ pub fn outline(
         .filter(|c| c.object_sha256 == doc.head_sha256)
         .collect();
 
-    let prev_chunk_ids: Option<HashSet<u32>> = since_version.and_then(|sv| {
-        web.versions
-            .iter()
-            .find(|v| v.doc_id == doc.doc_id && v.version_uid == sv)
-            .map(|v| {
-                web.composition
-                    .iter()
-                    .filter(|c| c.object_sha256 == v.sha256)
-                    .map(|c| c.chunk_id)
-                    .collect()
-            })
-    });
+    let changed_set = since_version.and_then(|sv| changed_chunks_since(web, doc, sv));
 
     let all_entries: Vec<OutlineEntry> = head_chunks
         .iter()
         .map(|c| {
-            let changed = match &prev_chunk_ids {
-                Some(prev) => !prev.contains(&c.chunk_id),
+            let changed = match &changed_set {
+                Some(cs) => cs.contains(&c.chunk_id),
                 None => false,
             };
             OutlineEntry {
                 address: format!("{}@{}#c{}", doc.doc_id, doc.head_version_uid, c.chunk_seq),
                 chunk_seq: c.chunk_seq,
-                offset: c.offset,
+                byte_offset: c.byte_offset,
                 byte_len: c.byte_len,
                 hash_prefix: hex::encode(c.chunk_sha_prefix),
                 changed_since: changed,
@@ -597,6 +723,7 @@ pub fn outline(
     };
 
     OutlineResult {
+        index_complete: web.complete,
         doc_id: doc.doc_id.clone(),
         version_uid: doc.head_version_uid.clone(),
         since_version: since_version.map(str::to_string),

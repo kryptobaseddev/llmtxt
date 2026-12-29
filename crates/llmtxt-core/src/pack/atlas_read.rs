@@ -1,8 +1,17 @@
 //! Address reads, budgeted literal search, and forward/reverse link traversal for [`crate::pack::atlas`] (T875 / T876).
+//!
+//! Strict non-silent failure invariants (T876 AC2):
+//! - Any unrecognized or unresolvable `#fragment` (`#h-...`, `#^...`, out-of-range `#cN`, invalid `#b...`)
+//!   returns `StopReason::NotFound` — NEVER falls back to returning the whole document.
+//! - Any failed pack read (`Corrupt`, `Incomplete`, `ExternalNeeded`) returns `StopReason::Error`
+//!   with `error: Some(...)` — NEVER `StopReason::Complete` with empty bytes.
+//! - Any failed search or hit read in `search_atlas` returns `StopReason::Error` — NEVER swallows
+//!   errors into zero hits marked `Complete`.
 
 use crate::pack::atlas::{
     StopReason, estimate_tokens, hex_prefix4, is_allowed, is_id_allowed, parse_cursor,
 };
+use crate::pack::chunk::ChunkRef;
 use crate::pack::error::{Limits, ReadOutcome};
 use crate::pack::index_web::{IndexWeb, VersionIndexRow};
 use crate::pack::reader::PackReader;
@@ -14,6 +23,8 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressReadResult {
     pub stop_reason: StopReason,
+    pub error: Option<String>,
+    pub index_complete: bool,
     pub address: String,
     pub sha256: Option<[u8; 32]>,
     pub citation: Option<String>,
@@ -25,9 +36,11 @@ pub struct AddressReadResult {
     pub budget_tokens: usize,
 }
 
-fn not_found_read(address: &str, budget_tokens: usize) -> AddressReadResult {
+fn not_found_read(address: &str, budget_tokens: usize, index_complete: bool) -> AddressReadResult {
     AddressReadResult {
         stop_reason: StopReason::NotFound,
+        error: None,
+        index_complete,
         address: address.to_string(),
         sha256: None,
         citation: None,
@@ -40,8 +53,75 @@ fn not_found_read(address: &str, budget_tokens: usize) -> AddressReadResult {
     }
 }
 
+fn error_read(
+    address: &str,
+    ver: &VersionIndexRow,
+    citation: String,
+    header_tokens: usize,
+    budget_tokens: usize,
+    index_complete: bool,
+    msg: String,
+) -> AddressReadResult {
+    AddressReadResult {
+        stop_reason: StopReason::Error,
+        error: Some(msg),
+        index_complete,
+        address: address.to_string(),
+        sha256: Some(ver.sha256),
+        citation: Some(citation),
+        superseded: ver.superseded,
+        cold: ver.cold,
+        bytes: Vec::new(),
+        truncated: false,
+        tokens_used: header_tokens,
+        budget_tokens,
+    }
+}
+
+/// Resolve chunk `seq`'s `(byte_offset, byte_len)` either from `IndexWeb.composition` or directly
+/// from `PackReader`'s chunk table when `composition` is head-only/minimal.
+fn resolve_chunk_span(
+    web: &IndexWeb,
+    reader: &mut PackReader,
+    sha256: &[u8; 32],
+    seq: u32,
+) -> Option<(usize, usize)> {
+    if let Some(comp) = web
+        .composition
+        .iter()
+        .find(|c| c.object_sha256 == *sha256 && c.chunk_seq == seq)
+    {
+        return Some((comp.byte_offset as usize, comp.byte_len as usize));
+    }
+    // Fallback to PackReader's chunk recipe (supports Minimal/Default profiles on historical versions!)
+    let obj = reader.object_row(sha256).ok()?;
+    let slice = obj.slice_chunks.first()?;
+    let mut off = 0usize;
+    for (idx, cr) in slice.iter().enumerate() {
+        let len = match *cr {
+            ChunkRef::Local(cid) => {
+                let loc = reader.chunks.get(cid as usize)?;
+                if loc.decoded_len > 0 {
+                    loc.decoded_len as usize
+                } else {
+                    loc.len as usize
+                }
+            }
+            ChunkRef::BorrowedExternal { len, .. } => len as usize,
+        };
+        if idx as u32 == seq {
+            return Some((off, len));
+        }
+        off = off.saturating_add(len);
+    }
+    None
+}
+
 /// Read exact bytes for an address (`<doc_id>`, `<doc_id>@<ver>`, `<doc_id>@<ver>#c<seq>`,
 /// `<doc_id>@<ver>#b<start>..<end>`, or `<64-hex-sha256>`), honoring `allowed_ids` & `budget_tokens`.
+///
+/// Any unrecognized or unresolvable `#fragment` returns [`StopReason::NotFound`].
+/// Any failed pack read returns [`StopReason::Error`] (never `Complete` with empty bytes).
 pub fn read_address(
     web: &IndexWeb,
     reader: &mut PackReader,
@@ -89,40 +169,38 @@ pub fn read_address(
     };
 
     let Some(ver) = target_ver else {
-        return not_found_read(address, budget_tokens);
+        return not_found_read(address, budget_tokens, web.complete);
     };
 
-    // Resolve byte range from fragment (`c<chunk_seq>` or `b<start>..<end>`)
-    let (range_start, range_len) = match frag.and_then(|f| {
-        if let Some(rest) = f.strip_prefix('c') {
-            Some(('c', rest))
-        } else {
-            f.strip_prefix('b').map(|rest| ('b', rest))
+    // Resolve byte range strictly from fragment: ANY unknown/unresolvable fragment -> NotFound!
+    let (range_start, range_len) = match frag {
+        None => (0, ver.byte_size as usize),
+        Some(f) => {
+            if let Some(rest) = f.strip_prefix('c') {
+                let Ok(seq) = rest.parse::<u32>() else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                let Some((s, l)) = resolve_chunk_span(web, reader, &ver.sha256, seq) else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                (s, l)
+            } else if let Some(rest) = f.strip_prefix('b') {
+                let Some((s_str, e_str)) = rest.split_once("..") else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_str.parse::<usize>()) else {
+                    return not_found_read(address, budget_tokens, web.complete);
+                };
+                if e < s || (s as u64) > ver.byte_size {
+                    return not_found_read(address, budget_tokens, web.complete);
+                }
+                let clamped_end = e.min(ver.byte_size as usize);
+                (s, clamped_end - s)
+            } else {
+                // Unknown fragment scheme (#h-..., #^..., etc.) MUST return NotFound, never whole doc!
+                return not_found_read(address, budget_tokens, web.complete);
+            }
         }
-    }) {
-        Some(('c', rest)) => {
-            let Ok(seq) = rest.parse::<u32>() else {
-                return not_found_read(address, budget_tokens);
-            };
-            let Some(comp) = web
-                .composition
-                .iter()
-                .find(|c| c.object_sha256 == ver.sha256 && c.chunk_seq == seq)
-            else {
-                return not_found_read(address, budget_tokens);
-            };
-            (comp.offset as usize, comp.byte_len as usize)
-        }
-        Some(('b', rest)) => {
-            let Some((s_str, e_str)) = rest.split_once("..") else {
-                return not_found_read(address, budget_tokens);
-            };
-            let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_str.parse::<usize>()) else {
-                return not_found_read(address, budget_tokens);
-            };
-            (s, e.saturating_sub(s))
-        }
-        _ => (0, ver.byte_size as usize),
     };
 
     let citation = format!(
@@ -135,6 +213,8 @@ pub fn read_address(
     if budget_tokens < header_tokens {
         return AddressReadResult {
             stop_reason: StopReason::BudgetLimit,
+            error: None,
+            index_complete: web.complete,
             address: address.to_string(),
             sha256: Some(ver.sha256),
             citation: Some(citation),
@@ -153,7 +233,40 @@ pub fn read_address(
     let fetch_len = range_len.min(max_bytes);
     let bytes = match reader.read_range(&ver.sha256, range_start, fetch_len, source, limits) {
         ReadOutcome::Found(b) => b,
-        _ => Vec::new(),
+        ReadOutcome::Absent => return not_found_read(address, budget_tokens, web.complete),
+        ReadOutcome::Corrupt(msg) => {
+            return error_read(
+                address,
+                ver,
+                citation,
+                header_tokens,
+                budget_tokens,
+                web.complete,
+                format!("corrupt: {msg}"),
+            );
+        }
+        ReadOutcome::Incomplete(msg) => {
+            return error_read(
+                address,
+                ver,
+                citation,
+                header_tokens,
+                budget_tokens,
+                web.complete,
+                format!("incomplete: {msg}"),
+            );
+        }
+        ReadOutcome::ExternalNeeded { kind, reason } => {
+            return error_read(
+                address,
+                ver,
+                citation,
+                header_tokens,
+                budget_tokens,
+                web.complete,
+                format!("external source needed ({kind}): {reason}"),
+            );
+        }
     };
     let truncated = bytes.len() < range_len && fetch_len < range_len;
     let tokens_used = header_tokens + estimate_tokens(bytes.len());
@@ -164,6 +277,8 @@ pub fn read_address(
         } else {
             StopReason::Complete
         },
+        error: None,
+        index_complete: web.complete,
         address: address.to_string(),
         sha256: Some(ver.sha256),
         citation: Some(citation),
@@ -214,16 +329,18 @@ pub struct SearchHit {
 /// Result of [`search_atlas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
+    pub index_complete: bool,
     pub hits: Vec<SearchHit>,
     pub total_matching: usize,
     pub tokens_used: usize,
     pub budget_tokens: usize,
     pub stop_reason: StopReason,
+    pub error: Option<String>,
     pub next_cursor: Option<String>,
 }
 
 /// Exact literal search over the pack, filtered by `allowed_ids`, cold/superseded flags,
-/// and `budget_tokens`. Never reports a budget stop as empty/`Complete`.
+/// and `budget_tokens`. Never reports a budget stop or reader error as empty/`Complete`.
 pub fn search_atlas(
     web: &IndexWeb,
     reader: &mut PackReader,
@@ -233,7 +350,21 @@ pub fn search_atlas(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> SearchResult {
-    let raw_hits = reader.search(literal, source).unwrap_or_default();
+    let raw_hits = match reader.search(literal, source) {
+        Ok(h) => h,
+        Err(err) => {
+            return SearchResult {
+                index_complete: web.complete,
+                hits: Vec::new(),
+                total_matching: 0,
+                tokens_used: 0,
+                budget_tokens: options.budget_tokens,
+                stop_reason: StopReason::Error,
+                error: Some(err.to_string()),
+                next_cursor: None,
+            };
+        }
+    };
     let hit_set: HashSet<[u8; 32]> = raw_hits.into_iter().collect();
 
     let mut matching_vers: Vec<&VersionIndexRow> = web
@@ -264,7 +395,18 @@ pub fn search_atlas(
     for v in &matching_vers[start..] {
         let body = match reader.read(&v.sha256, source, limits) {
             ReadOutcome::Found(b) => b,
-            _ => continue,
+            other => {
+                return SearchResult {
+                    index_complete: web.complete,
+                    hits,
+                    total_matching,
+                    tokens_used,
+                    budget_tokens: options.budget_tokens,
+                    stop_reason: StopReason::Error,
+                    error: Some(format!("failed to read search hit {}: {other:?}", v.doc_id)),
+                    next_cursor: None,
+                };
+            }
         };
         let match_offset = finder.find(&body).unwrap_or(0);
         let chunk_frag = web
@@ -272,8 +414,8 @@ pub fn search_atlas(
             .iter()
             .find(|c| {
                 c.object_sha256 == v.sha256
-                    && (match_offset as u32) >= c.offset
-                    && (match_offset as u32) < c.offset.saturating_add(c.byte_len)
+                    && (match_offset as u32) >= c.byte_offset
+                    && (match_offset as u32) < c.byte_offset.saturating_add(c.byte_len)
             })
             .map(|c| format!("#c{}", c.chunk_seq))
             .unwrap_or_default();
@@ -309,11 +451,13 @@ pub fn search_atlas(
     };
 
     SearchResult {
+        index_complete: web.complete,
         hits,
         total_matching,
         tokens_used,
         budget_tokens: options.budget_tokens,
         stop_reason,
+        error: None,
         next_cursor,
     }
 }
@@ -329,6 +473,7 @@ pub struct LinkItem {
 /// Result of [`links`] or [`backlinks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinksResult {
+    pub index_complete: bool,
     pub items: Vec<LinkItem>,
     pub total_matching: usize,
     pub tokens_used: usize,
@@ -348,6 +493,7 @@ fn query_links_dir(
 ) -> LinksResult {
     if !is_id_allowed(allowed_ids, address) {
         return LinksResult {
+            index_complete: web.complete,
             items: Vec::new(),
             total_matching: 0,
             tokens_used: 0,
@@ -403,6 +549,7 @@ fn query_links_dir(
     };
 
     LinksResult {
+        index_complete: web.complete,
         items,
         total_matching,
         tokens_used,

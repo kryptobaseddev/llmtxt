@@ -63,6 +63,35 @@ jobs:
           cargo build --target wasm32-unknown-unknown
           cargo build --target wasm32-unknown-unknown --features pack
 
+  sql-index-schema:
+    name: SQL Index Schema (SQLite + Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: llmtxt_index_test
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify INDEX_SCHEMA.md DDL and all 5 SQL queries on SQLite and Postgres
+        env:
+          DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_index_test
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          python3 bench/compression-challenge/verify_sql_schema.py \
+            --schema-md crates/llmtxt-core/src/pack/INDEX_SCHEMA.md \
+            --postgres-url "$DATABASE_URL_PG"
+
   typescript:
     name: TypeScript (build + typecheck)
     runs-on: ubuntu-latest

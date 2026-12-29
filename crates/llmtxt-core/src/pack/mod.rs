@@ -67,8 +67,9 @@ pub use error::{Limits, PackError, ReadOutcome, SharedStr, SourceError, sha256_b
 pub use history::{LooseObject, repack, repack_flat};
 pub use ids::IdentifierRow;
 pub use index_web::{
-    BlockIndexRow, CompositionRow, DocumentIndexRow, IdentOccurrenceRow, IndexTableSizes, IndexWeb,
-    StampedRefRow, VersionIndexRow, pack_digest,
+    BlockIndexRow, CompositionRow, DocumentIndexRow, IdentOccurrenceRow, IndexBuildOptions,
+    IndexProfile, IndexTableSizes, IndexWeb, SkippedObject, StampedRefRow, VersionChangeRow,
+    VersionIndexRow, pack_digest,
 };
 pub use manifest::{ManifestAlias, ManifestRow, RefEdgeRow, SearchIndexRow};
 pub use reader::{PackReader, VerifiedObject};

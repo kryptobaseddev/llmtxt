@@ -42,11 +42,11 @@ fn build_atlas_fixture() -> (PackTables, Vec<u8>, Vec<RefEdgeRow>, [u8; 32], [u8
         b"# Old Work Report\n\nContains phrase atlas-unique-finding in cold archive.\n".to_vec();
     let sha_cold = b.add_object(doc3_cold.clone());
     b.add_manifest_row(ManifestRow {
-        task: "T875".to_string(),
-        slug: "cold-report".to_string(),
+        task: "T875".into(),
+        slug: "cold-report".into(),
         version_uid: "v1".to_string(),
         parent_version_uid: None,
-        mime: "text/markdown".to_string(),
+        mime: "text/markdown".into(),
         sha256: sha_cold,
         byte_size: doc3_cold.len() as u64,
         cold: true,
@@ -69,21 +69,21 @@ fn build_atlas_fixture() -> (PackTables, Vec<u8>, Vec<RefEdgeRow>, [u8; 32], [u8
         RefEdgeRow {
             from_id: "T875/beta".to_string(),
             to_id: "T875/alpha".to_string(),
-            kind: "depends".to_string(),
+            kind: "depends".into(),
         },
         RefEdgeRow {
             from_id: "SECRET/private".to_string(),
             to_id: "T875/alpha".to_string(),
-            kind: "depends".to_string(),
+            kind: "depends".into(),
         },
         RefEdgeRow {
             from_id: "T875/alpha".to_string(),
             to_id: "SECRET/private".to_string(),
-            kind: "mentions".to_string(),
+            kind: "mentions".into(),
         },
     ];
     for e in &host_refs {
-        b.add_ref_edge(e.from_id.clone(), e.to_id.clone(), e.kind.clone());
+        b.add_ref_edge(e.from_id.clone(), e.to_id.clone(), e.kind.as_str());
     }
 
     let (tables, _) = b.build_tables().expect("build tables");
@@ -432,4 +432,240 @@ fn atlas_strict_allowed_ids_isolation() {
     let lk = links(&web, "T875/alpha", None, None, 512, Some(&allowed));
     assert_eq!(lk.total_matching, 0);
     assert!(lk.items.is_empty());
+}
+
+#[test]
+fn index_web_default_profile_outline_matches_full_and_shrinks_composition() {
+    let (tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web_default = IndexWeb::rebuild_with_options(
+        &tables,
+        &host_refs,
+        None,
+        &Limits::default(),
+        IndexBuildOptions {
+            profile: IndexProfile::Default,
+            strict: true,
+        },
+    )
+    .expect("default rebuild");
+    let web_full = IndexWeb::rebuild_with_options(
+        &tables,
+        &host_refs,
+        None,
+        &Limits::default(),
+        IndexBuildOptions {
+            profile: IndexProfile::Full,
+            strict: true,
+        },
+    )
+    .expect("full rebuild");
+
+    assert!(web_default.complete);
+    assert!(web_full.complete);
+    assert!(
+        web_default.composition.len() < web_full.composition.len(),
+        "Default profile must materialize HEAD-only composition ({} < {})",
+        web_default.composition.len(),
+        web_full.composition.len()
+    );
+    assert!(
+        !web_default.version_changes.is_empty(),
+        "Default profile must populate compact version_changes deltas"
+    );
+    assert!(
+        web_default.compact_table_byte_sizes().total_bytes
+            < web_full.table_byte_sizes().total_bytes,
+        "compact Default index must be smaller than raw Full rows"
+    );
+
+    // outline(doc, Some("v1")) must return identical changed_since markers under Default & Full!
+    let out_def = outline(&web_default, "T875/alpha", Some("v1"), None, 4096, None);
+    let out_full = outline(&web_full, "T875/alpha", Some("v1"), None, 4096, None);
+    assert_eq!(out_def.stop_reason, StopReason::Complete);
+    assert_eq!(out_def.entries, out_full.entries);
+    assert_eq!(out_def.changed_count, out_full.changed_count);
+    assert!(out_def.changed_count >= 1);
+}
+
+/// T876 AC2 fix 1: Unknown or unresolvable `#fragment` (`#h-...`, `#^...`, out-of-range `#cN`,
+/// invalid `#b...`) MUST return `StopReason::NotFound` and empty bytes — NEVER the whole document.
+#[test]
+fn atlas_unknown_fragment_returns_not_found_never_whole_doc() {
+    let (tables, flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+
+    for bad_addr in [
+        "T875/alpha@v2#h-intro",
+        "T875/alpha@v2#^block-1",
+        "T875/alpha@v2#c9999",
+        "T875/alpha@v2#cnotanumber",
+        "T875/alpha@v2#b100..50",
+        "T875/alpha@v2#b999999..1000005",
+        "T875/alpha@v2#bfoo..bar",
+        "T875/alpha@v2#unknown",
+    ] {
+        let res = read_address(
+            &web,
+            &mut reader,
+            bad_addr,
+            4096,
+            None,
+            None,
+            &Limits::default(),
+        );
+        assert_eq!(
+            res.stop_reason,
+            StopReason::NotFound,
+            "address {bad_addr} must return NotFound, got {:?}",
+            res.stop_reason
+        );
+        assert!(
+            res.bytes.is_empty(),
+            "address {bad_addr} must return empty bytes, never whole doc"
+        );
+    }
+}
+
+/// T876 AC2 fix 2: Failed underlying pack reads (`Corrupt`, `ExternalNeeded`, etc.) in `lookup`
+/// and `read_address` MUST return `StopReason::Error` with `error: Some(...)` — NEVER `Complete`.
+#[test]
+fn atlas_failed_read_returns_error_never_empty_complete() {
+    let (mut tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+
+    // Corrupt every block's compressed payload so decompression / block SHA-256 fails!
+    for blk in &mut tables.blocks {
+        if let Some(last) = blk.data.last_mut() {
+            *last ^= 0xFF;
+        }
+    }
+    let mut corrupt_reader = PackReader::from_tables(tables).unwrap();
+
+    let lk = lookup(
+        &web,
+        &mut corrupt_reader,
+        "T875/alpha",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(lk.stop_reason, StopReason::Error);
+    assert!(lk.error.is_some());
+    assert!(lk.body.is_empty());
+
+    let ra = read_address(
+        &web,
+        &mut corrupt_reader,
+        "T875/alpha@v2",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(ra.stop_reason, StopReason::Error);
+    assert!(ra.error.is_some());
+    assert!(ra.bytes.is_empty());
+}
+
+/// T876 AC2 fix 3: `search_atlas` MUST return `StopReason::Error` when `reader.search` or hit
+/// reads fail — NEVER swallow errors into 0 hits marked `Complete`.
+#[test]
+fn atlas_search_reader_failure_returns_error_never_empty_complete() {
+    let (mut tables, _flat, host_refs, _, _) = build_atlas_fixture();
+    let web = IndexWeb::rebuild(&tables, &host_refs, None, &Limits::default()).unwrap();
+
+    for blk in &mut tables.blocks {
+        if let Some(last) = blk.data.last_mut() {
+            *last ^= 0xFF;
+        }
+    }
+    let mut corrupt_reader = PackReader::from_tables(tables).unwrap();
+
+    let sr = search_atlas(
+        &web,
+        &mut corrupt_reader,
+        b"atlas-unique-finding",
+        &SearchOptions::default(),
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(sr.stop_reason, StopReason::Error);
+    assert!(sr.error.is_some());
+}
+
+/// T876 AC2 fix 4: `IndexWeb::rebuild` MUST NOT silently skip unreadable objects — it records
+/// them explicitly in `skipped` with `complete == false` (surfaced via `index_complete == false`
+/// on Atlas results), and `IndexWeb::rebuild_strict` fails immediately with an error.
+#[test]
+fn index_web_rebuild_surfaces_skipped_objects_and_strict_fails() {
+    let mut b = PackBuilder::new(PackOptions::live());
+    b.add_version(
+        "T875",
+        "local-doc",
+        "v1",
+        None,
+        "text/markdown",
+        b"Local packed content.\n".to_vec(),
+    );
+    let ext_body = b"External-only payload requiring Source to read.\n".to_vec();
+    let ext_sha = b.add_external_object("blob", b"ext-doc-1".to_vec(), ext_body.clone());
+    b.add_manifest_row(ManifestRow {
+        task: "T875".into(),
+        slug: "ext-doc".into(),
+        version_uid: "v1".to_string(),
+        parent_version_uid: None,
+        mime: "text/markdown".into(),
+        sha256: ext_sha,
+        byte_size: ext_body.len() as u64,
+        cold: false,
+    });
+    let (tables, _) = b.build_tables().unwrap();
+
+    // Non-strict rebuild without Source: records skipped object explicitly, marks complete=false!
+    let web = IndexWeb::rebuild(&tables, &[], None, &Limits::default()).unwrap();
+    assert!(
+        !web.complete,
+        "rebuild with skipped object must set complete=false"
+    );
+    assert_eq!(web.skipped.len(), 1);
+    assert_eq!(web.skipped[0].object_sha256, ext_sha);
+
+    // Every Atlas result surfaces index_complete == false!
+    let ent = entry(&web, 4096, false, None);
+    assert!(!ent.index_complete);
+    let ls = list(&web, &ListFilter::default(), None, 4096, None);
+    assert!(!ls.index_complete);
+    let out = outline(&web, "T875/local-doc", None, None, 4096, None);
+    assert!(!out.index_complete);
+
+    let mut reader = PackReader::from_tables(tables.clone()).unwrap();
+    let lk_ext = lookup(
+        &web,
+        &mut reader,
+        "T875/ext-doc",
+        4096,
+        None,
+        None,
+        &Limits::default(),
+    );
+    assert_eq!(lk_ext.stop_reason, StopReason::Error);
+    assert!(!lk_ext.index_complete);
+    assert!(lk_ext.error.is_some());
+
+    // Strict rebuild without Source MUST return Err!
+    let strict_res = IndexWeb::rebuild_strict(
+        &tables,
+        &[],
+        None,
+        &Limits::default(),
+        IndexProfile::Default,
+    );
+    assert!(
+        matches!(strict_res, Err(PackError::ExternalSourceRequired { .. })),
+        "rebuild_strict must fail when an object is unreadable, got {:?}",
+        strict_res.err()
+    );
 }

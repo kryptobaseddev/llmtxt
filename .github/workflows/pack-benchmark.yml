@@ -16,6 +16,20 @@ jobs:
     name: Pack Public & Synthetic Benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: llmtxt_bench
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
     steps:
       - uses: actions/checkout@v4
 
@@ -36,8 +50,11 @@ jobs:
           git clone https://github.com/kryptobaseddev/cleo /tmp/cleo-public
           git -C /tmp/cleo-public cat-file -e 91df3cd66bd5866ffc904d6a3838b40c77845f74^{commit}
 
-      - name: Run public corpus harness, synthetic workloads, and Atlas token benchmarks
+      - name: Run public corpus harness, synthetic workloads, SQLite/Postgres sizing, and Atlas token benchmarks
+        env:
+          DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_bench
         run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
           python3 bench/compression-challenge/run_public_ci_bench.py \
             --repo /tmp/cleo-public \
             --manifest-json bench/compression-challenge/public-cleo-manifest.json \
@@ -45,7 +62,8 @@ jobs:
             --ltxp-full /tmp/bench-bins/ltxp-full \
             --pack-bench /tmp/bench-bins/pack_bench \
             --work-dir /tmp/pack-bench-work \
-            --out-dir /tmp/pack-bench-results
+            --out-dir /tmp/pack-bench-results \
+            --postgres-url "$DATABASE_URL_PG"
 
       - name: Upload benchmark JSON artifacts
         if: always()

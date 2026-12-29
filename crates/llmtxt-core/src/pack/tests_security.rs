@@ -881,6 +881,7 @@ fn hostile_manifest_string_clone_bomb_rejected_at_small_bound() {
             mime: big_mime.clone(),
             sha256: sha,
             byte_size: 14,
+            cold: false,
         })
         .collect();
 

@@ -4,6 +4,11 @@ Every index table below is **optional**, **rebuildable** from the pack (`IndexWe
 
 Column types use `TEXT`, `INTEGER`, `BIGINT`, and `BLOB` (replace `BLOB` with `BYTEA` in Postgres; `INTEGER` booleans `0`/`1` work identically in both SQLite and Postgres).
 
+Three index profiles are supported:
+- **`IndexProfile::Minimal`**: omits `composition` and `version_changes` (rebuilt on demand from pack object recipes).
+- **`IndexProfile::Default`** *(recommended)*: indexes HEAD (latest) versions in `composition` and `ident_refs` plus compact `version_changes` chunk deltas and Tier-0 `search_index` (keeps compact index web `< 15%` of pack size; `lookup`, `entry`, `outline`, and `backlinks` unchanged; literal search over old versions decodes historical blocks on demand).
+- **`IndexProfile::Full`**: materializes every historical version in `composition`, `ident_refs`, and `search_index`.
+
 ---
 
 ## 1. Portable DDL (SQLite & Postgres)
@@ -49,13 +54,23 @@ CREATE TABLE composition (
     chunk_seq        INTEGER NOT NULL,
     chunk_id         INTEGER NOT NULL,
     block_id         INTEGER NOT NULL,
-    offset           INTEGER NOT NULL,
+    byte_offset      INTEGER NOT NULL,
     byte_len         INTEGER NOT NULL,
     chunk_sha_prefix BLOB    NOT NULL, -- 4-byte SHA-256 prefix of uncompressed chunk
     PRIMARY KEY (pack_digest, object_sha256, chunk_seq)
 );
 CREATE INDEX idx_composition_chunk ON composition (pack_digest, chunk_id);
 CREATE INDEX idx_composition_block ON composition (pack_digest, block_id);
+
+CREATE TABLE version_changes (
+    pack_digest        BLOB NOT NULL,
+    doc_id             TEXT NOT NULL,
+    version_uid        TEXT NOT NULL,
+    parent_version_uid TEXT,
+    added_chunk_ids    BLOB NOT NULL, -- sorted delta-varint u32 chunk_ids added since parent
+    removed_chunk_ids  BLOB NOT NULL, -- sorted delta-varint u32 chunk_ids removed since parent
+    PRIMARY KEY (pack_digest, doc_id, version_uid)
+);
 
 CREATE TABLE blocks (
     pack_digest BLOB    NOT NULL,
@@ -177,7 +192,7 @@ ORDER BY shared_objects DESC;
 ### 5. What changed between two versions?
 ```sql
 -- Chunks present in version B that were NOT in version A (added/modified blocks):
-SELECT c_new.chunk_seq, c_new.offset, c_new.byte_len, c_new.chunk_sha_prefix
+SELECT c_new.chunk_seq, c_new.byte_offset, c_new.byte_len, c_new.chunk_sha_prefix
 FROM versions v_new
 JOIN composition c_new
   ON c_new.pack_digest = v_new.pack_digest
