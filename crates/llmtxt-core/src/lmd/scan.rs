@@ -416,7 +416,7 @@ fn contains(spans: &[Span], at: usize) -> bool {
         .is_some_and(|s| s.start <= at)
 }
 
-fn heading_parts(heading: &str, start: usize) -> (Span, Span) {
+pub(super) fn heading_parts(heading: &str, start: usize) -> (Span, Span) {
     let trimmed_range = |text: &str, end: usize| {
         let at = end - text.trim_start().len();
         at..at + text.trim().len()

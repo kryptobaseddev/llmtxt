@@ -38,7 +38,7 @@ pub struct TrackedEdit<T> {
 }
 
 impl BlockIdMap {
-    fn validate(&self, source: &str, blocks: &[Block]) -> Result<(), EditConflict> {
+    pub(super) fn validate(&self, source: &str, blocks: &[Block]) -> Result<(), EditConflict> {
         let current_sha256 = hash_content(source);
         if self.base_sha256 != current_sha256 {
             return Err(EditConflict::BaseMismatch { current_sha256 });
@@ -91,7 +91,13 @@ impl BlockIdMap {
     ) -> Result<TrackedEdit<Rewrite>, EditConflict> {
         let doc = scan(source);
         self.validate(source, &doc.blocks)?;
-        let edit = edit::rewrite(source, mapping, doc.references);
+        self.track_rewrite(edit::rewrite(source, mapping, doc.references))
+    }
+
+    pub(super) fn track_rewrite(
+        &self,
+        edit: Rewrite,
+    ) -> Result<TrackedEdit<Rewrite>, EditConflict> {
         let blocks = scan(&edit.source).blocks;
         let changes = &edit.changes;
         let (preserved, deleted) =

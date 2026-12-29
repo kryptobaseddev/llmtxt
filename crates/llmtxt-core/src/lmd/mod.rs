@@ -2,13 +2,16 @@
 //! source. Lines are one-based. Malformed extensions remain ordinary Markdown.
 
 mod address;
+mod agent;
 mod blocks;
 mod citations;
 mod corpus;
 mod edit;
 mod expand;
+mod handles;
 mod html;
 mod identity;
+mod leaf;
 mod offsets;
 mod reference;
 mod scan;
@@ -18,6 +21,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use agent::{AgentViewOptions, agent_view, from_agent_view};
 pub use blocks::{Block, BlockKind, Fence};
 pub use citations::{
     AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, Passage, RevisionState,
@@ -31,6 +35,7 @@ pub use edit::{
 pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
 pub use identity::{BlockAnchor, BlockIdMap, TrackedEdit};
+pub use leaf::{Leaf, LeafContent, human_view, leaves};
 pub use offsets::scan_utf16;
 pub use scan::scan;
 
@@ -189,6 +194,8 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod agent_tests;
 #[cfg(test)]
 mod citation_tests;
 #[cfg(test)]

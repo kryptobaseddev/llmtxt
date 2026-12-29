@@ -20,6 +20,7 @@ pub struct SectionEdit {
 pub enum EditConflict {
     UnknownSection,
     UnknownBlock,
+    InvalidView,
     BaseMismatch { current_sha256: String },
     InvalidIdentity { id: String },
     Ambiguous { ids: Vec<String> },
