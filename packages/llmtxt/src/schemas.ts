@@ -4,7 +4,8 @@
  * Includes predefined schemas for common LLM payloads and
  * request/response validation helpers.
  */
-import { z } from 'zod';
+import type { z } from 'zod';
+import { zodSchema } from './deferred-schema.js';
 
 // ── Format Schemas ──────────────────────────────────────────────
 
@@ -15,14 +16,14 @@ import { z } from 'zod';
  * Matches objects, arrays, strings, numbers, booleans, and null. Used as
  * the baseline structural check before optional predefined-schema enforcement.
  */
-export const jsonFormatSchema = z.union([
+export const jsonFormatSchema = zodSchema(z => z.union([
   z.record(z.string(), z.unknown()),
   z.array(z.unknown()),
   z.string(),
   z.number(),
   z.boolean(),
   z.null(),
-]);
+]));
 
 /**
  * Schema that accepts any string value (plain text or markdown).
@@ -31,7 +32,7 @@ export const jsonFormatSchema = z.union([
  * No structural constraints beyond being a string. Used by
  * {@link validateText} in the validation layer.
  */
-export const textFormatSchema = z.string();
+export const textFormatSchema = zodSchema(z => z.string());
 
 /**
  * Schema for markdown content, stored as a plain string.
@@ -41,7 +42,7 @@ export const textFormatSchema = z.string();
  * distinct export so callers can signal intent when working with
  * markdown-specific pipelines.
  */
-export const markdownFormatSchema = z.string();
+export const markdownFormatSchema = zodSchema(z => z.string());
 
 // ── Predefined Content Schemas ──────────────────────────────────
 
@@ -53,10 +54,10 @@ export const markdownFormatSchema = z.string();
  * and a `content` string, matching the format used by OpenAI and
  * Anthropic APIs.
  */
-export const promptMessageSchema = z.object({
+export const promptMessageSchema = zodSchema(z => z.object({
   role: z.enum(['system', 'user', 'assistant']),
   content: z.string(),
-});
+}));
 
 /**
  * Schema for the standard LLM prompt format (OpenAI / Anthropic style).
@@ -66,12 +67,12 @@ export const promptMessageSchema = z.object({
  * `messages` array of {@link promptMessageSchema} entries, and optional
  * `temperature` (0-2) and `max_tokens` (positive integer) fields.
  */
-export const promptV1Schema = z.object({
+export const promptV1Schema = zodSchema(z => z.object({
   system: z.string().optional(),
   messages: z.array(promptMessageSchema).min(1, 'At least one message is required'),
   temperature: z.number().min(0).max(2).optional(),
   max_tokens: z.number().int().positive().optional(),
-});
+}));
 
 // ── Schema Registry ─────────────────────────────────────────────
 
@@ -146,12 +147,12 @@ export function getPredefinedSchema(name: string): z.ZodType | undefined {
  * `format` (defaults to `"text"`), optional `schema` name for predefined
  * validation, and optional arbitrary `metadata`.
  */
-export const compressRequestSchema = z.object({
+export const compressRequestSchema = zodSchema(z => z.object({
   content: z.string().min(1, 'Content is required'),
   format: z.enum(['json', 'text', 'markdown']).optional().default('text'),
   schema: z.string().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
-});
+}));
 
 /**
  * Schema for incoming content decompression requests.
@@ -160,9 +161,9 @@ export const compressRequestSchema = z.object({
  * Validates that the request includes a non-empty `slug` identifying the
  * stored document to decompress.
  */
-export const decompressRequestSchema = z.object({
+export const decompressRequestSchema = zodSchema(z => z.object({
   slug: z.string().min(1, 'Document slug is required'),
-});
+}));
 
 /**
  * Schema for incoming content search requests.
@@ -171,10 +172,10 @@ export const decompressRequestSchema = z.object({
  * Validates that the request includes a non-empty `query` string and at
  * least one document `slug` to search within.
  */
-export const searchRequestSchema = z.object({
+export const searchRequestSchema = zodSchema(z => z.object({
   query: z.string().min(1, 'Search query is required'),
   slugs: z.array(z.string().min(1)).min(1, 'At least one slug is required'),
-});
+}));
 
 // ── Type Exports ────────────────────────────────────────────────
 

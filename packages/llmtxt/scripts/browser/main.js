@@ -5,7 +5,7 @@ import { hashContent } from 'llmtxt/hash';
 const text = location.pathname;
 identityFromSeed(new Uint8Array(32)).then(async identity => {
   document.querySelector('output').value = JSON.stringify({
-    publicKey: identity.publicKeyHex,
+    publicKey: identity.pubkeyHex,
     digestMatches: hashContent(text) === await bodyHashHex(text),
     score: contentSimilarity(text, 'test entry'),
     fingerprint: minHashFingerprint(text),

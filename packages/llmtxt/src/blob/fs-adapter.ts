@@ -57,7 +57,7 @@ function newId(): string {
 
 /** Convert a row from blob_attachments to a BlobAttachment record. */
 function rowToAttachment(
-	row: typeof import("../local/schema-local.js").blobAttachments.$inferSelect,
+	row: typeof import("./table.js").blobAttachments.$inferSelect,
 ): BlobAttachment {
 	return {
 		id: row.id,

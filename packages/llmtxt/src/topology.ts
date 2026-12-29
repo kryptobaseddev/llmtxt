@@ -8,7 +8,7 @@
  *
  * @module topology
  */
-import { z } from 'zod';
+import { zodSchema } from './deferred-schema.js';
 
 // ── Error class ─────────────────────────────────────────────────────────────
 
@@ -147,13 +147,13 @@ export type TopologyConfig = StandaloneConfig | HubSpokeConfig | MeshConfig;
 /**
  * Zod schema for {@link StandaloneConfig}.
  */
-export const standaloneConfigSchema = z.object({
+export const standaloneConfigSchema = zodSchema(z => z.object({
   topology: z.literal('standalone'),
   storagePath: z.string().optional(),
   identityPath: z.string().optional(),
   crsqlite: z.boolean().optional(),
   crsqliteExtPath: z.string().optional(),
-});
+}));
 
 /**
  * Zod schema for {@link HubSpokeConfig}.
@@ -162,19 +162,19 @@ export const standaloneConfigSchema = z.object({
  * Zod validates the shape; {@link validateTopologyConfig} performs the
  * cross-field business rules (e.g. persistLocally=true requires storagePath).
  */
-export const hubSpokeConfigSchema = z.object({
+export const hubSpokeConfigSchema = zodSchema(z => z.object({
   topology: z.literal('hub-spoke'),
   hubUrl: z.string().min(1),
   apiKey: z.string().optional(),
   identityPath: z.string().optional(),
   persistLocally: z.boolean().optional(),
   storagePath: z.string().optional(),
-});
+}));
 
 /**
  * Zod schema for {@link MeshConfig}.
  */
-export const meshConfigSchema = z.object({
+export const meshConfigSchema = zodSchema(z => z.object({
   topology: z.literal('mesh'),
   storagePath: z.string().min(1),
   identityPath: z.string().optional(),
@@ -182,7 +182,7 @@ export const meshConfigSchema = z.object({
   meshDir: z.string().optional(),
   transport: z.enum(['unix', 'http']).optional(),
   port: z.number().int().positive().optional(),
-});
+}));
 
 /**
  * Discriminated-union Zod schema for any {@link TopologyConfig}.
@@ -191,11 +191,11 @@ export const meshConfigSchema = z.object({
  * Uses `z.discriminatedUnion` on the `topology` field for efficient parsing
  * and precise field-level error messages.
  */
-export const topologyConfigSchema = z.discriminatedUnion('topology', [
+export const topologyConfigSchema = zodSchema(z => z.discriminatedUnion('topology', [
   standaloneConfigSchema,
   hubSpokeConfigSchema,
   meshConfigSchema,
-]);
+]));
 
 // ── Validation function ───────────────────────────────────────────────────────
 

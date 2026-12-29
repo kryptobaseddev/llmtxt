@@ -20,9 +20,6 @@ export function collaboration(): typeof import('./crdt.js') {
 }
 
 // Keep optional database dependencies out of the synchronous blob hashing path.
-export function blobTable() {
-  const { and, eq, isNull } = load('drizzle-orm') as typeof import('drizzle-orm');
-  const { blobAttachments } = load(import.meta.url.endsWith('.ts')
-    ? './local/schema-local.ts' : './local/schema-local.js') as typeof import('./local/schema-local.js');
-  return { and, eq, isNull, blobAttachments };
+export function blobTable(): typeof import('./blob/table.js') {
+  return load(import.meta.url.endsWith('.ts') ? './blob/table.ts' : './blob/table.js');
 }

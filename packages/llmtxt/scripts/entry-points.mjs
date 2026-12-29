@@ -24,7 +24,9 @@ if (mode === 'time') {
   }
   const listeners = () => process.eventNames().map(event => [event, process.listenerCount(event)]);
   const original = listeners();
+  const registry = globalThis.__zod_globalRegistry;
   const api = await import(name);
+  assert.equal(globalThis.__zod_globalRegistry, registry, name + ' initialized the Zod registry');
   assert.deepEqual(listeners(), original, name + ' registered a process listener');
   const files = [...urls].filter(url => url.startsWith('file:')).map(url => fileURLToPath(url));
   const deps = new Set(files.map(file => file.split('/node_modules/').at(-1))
@@ -32,7 +34,7 @@ if (mode === 'time') {
   const builtins = [...urls].filter(url => url.startsWith('node:'));
   const core = files.some(file => file.endsWith('/wasm/llmtxt_core.js'));
   const crdt = files.some(file => /\/dist\/crdt(?:-primitives)?\.js$/.test(file));
-  const forbidden = ['loro-crdt', 'yjs', 'onnxruntime-node', 'postgres'];
+  const forbidden = ['zod', 'loro-crdt', 'yjs', 'onnxruntime-node', 'postgres'];
   if (name !== 'llmtxt/local') forbidden.push('drizzle-orm');
   assert(!core && !builtins.includes('node:sqlite'), name + ' eagerly loaded the core or SQLite');
   assert(!crdt || ['llmtxt/crdt', 'llmtxt/crdt-primitives'].includes(name), name + ' loaded the CRDT entry');
@@ -50,6 +52,19 @@ if (mode === 'time') {
     assert.equal(api.minHashFingerprint('abc').length, 64);
   }
   if (name === 'llmtxt/identity') assert.equal((await api.bodyHashHex('abc')).length, 64);
+  // The original synchronous schema API still works on first access.
+  if (name === 'llmtxt') {
+    assert.deepEqual(api.promptV1Schema.parse({ messages: [{ role: 'user', content: 'ok' }] }),
+      { messages: [{ role: 'user', content: 'ok' }] });
+    assert.equal(api.getPredefinedSchema('prompt-v1'), api.promptV1Schema);
+    assert.deepEqual(api.topologyConfigSchema.parse({ topology: 'standalone' }), { topology: 'standalone' });
+    assert('shape' in api.compressRequestSchema);
+    assert(Object.keys(api.compressRequestSchema.shape).includes('content'));
+  }
+  if (name === 'llmtxt/local') {
+    assert.equal(api.schema.insertDocumentSchema.safeParse({}).success, false);
+    assert('slug' in api.schema.selectDocumentSchema.shape);
+  }
   console.log(JSON.stringify({ count: files.length, deps: [...deps].sort(), builtins, core, crdt }));
 } else {
   console.log('Node', process.version, process.platform, process.arch);
