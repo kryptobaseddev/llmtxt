@@ -347,6 +347,18 @@ Thrown when a changeset exceeds the maximum size.
 typeof ChangesetTooLargeError
 ```
 
+### `init()`
+
+Load the WASM. Each worker or page has to do this once.
+
+```typescript
+(source: InitSource) => Promise<void>
+```
+
+**Throws**
+
+- If the WASM cannot be fetched, compiled or instantiated.
+
 ### `AgentSessionError`
 
 AgentSessionError: custom error for session lifecycle violations.  Code taxonomy: - SESSION\_NOT\_FOUND: No session found (e.g., during recovery) - SESSION\_ALREADY\_OPEN: open() called when not in Idle state - SESSION\_NOT\_ACTIVE: contribute() called when not in Active state - INVALID\_STATE: Invalid state transition attempt - BACKEND\_ERROR: Backend rejected the operation (wrapped original error) - SESSION\_CLOSE\_PARTIAL: close() completed with failures; see attached errors

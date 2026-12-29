@@ -24,8 +24,8 @@ the scratchpad, and sends an A2A recommendation to the consensus agent.
 ## Setup
 
 ```bash
-cp .env.example .env
-# Set LLMTXT_API_BASE and LLMTXT_API_KEY in your shell
+export LLMTXT_API_BASE=https://api.example.test
+export LLMTXT_API_KEY=your-api-key
 
 npm install
 ```

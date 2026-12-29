@@ -163,7 +163,7 @@ Violation is caught by `check-migrations.sh` (duplicate DDL across files).
 
 - [`RELEASING.md`](../../RELEASING.md) — authoritative step-by-step with commands
 - [`docs/adr/`](../adr/) — architecture decision records
-- [`apps/backend/scripts/check-migrations.sh`](../../apps/backend/scripts/check-migrations.sh)
-- [`apps/backend/scripts/ci-migrate-check.sh`](../../apps/backend/scripts/ci-migrate-check.sh)
+- [Archived `check-migrations.sh`](https://github.com/kryptobaseddev/llmtxt/blob/1de31af84e91f15b4b2c83bf26504ba61b4c62b7/apps/backend/scripts/check-migrations.sh)
+- [Archived `ci-migrate-check.sh`](https://github.com/kryptobaseddev/llmtxt/blob/1de31af84e91f15b4b2c83bf26504ba61b4c62b7/apps/backend/scripts/ci-migrate-check.sh)
 - [`scripts/validate-changelog.sh`](../../scripts/validate-changelog.sh)
 - [`scripts/pre-release-check.sh`](../../scripts/pre-release-check.sh)

@@ -1926,7 +1926,7 @@ Watch a document's event stream.
 
 | Name      | Type                     | Description                                                      |
 | --------- | ------------------------ | ---------------------------------------------------------------- |
-| `baseUrl` | `string`                 | Base URL of the llmtxt API, e.g. `https://api.llmtxt.my`.        |
+| `baseUrl` | `string`                 | Base URL of the llmtxt API, e.g. `https://api.example.test`.     |
 | `slug`    | `string`                 | Document slug.                                                   |
 | `options` | `: WatchDocumentOptions` | Optional configuration (fromSeq, apiKey, maxReconnects, signal). |
 
@@ -3399,7 +3399,7 @@ Returns all changes made to this database since `dbVersion`.  Wraps: SELECT \* F
 
 ### applyChanges()
 
-Applies a changeset received from a peer.  Steps (all in a single better-sqlite3 transaction — synchronous):  1. Deserialize the changeset from Uint8Array wire format.  2. INSERT each row into crsql\_changes (cr-sqlite applies LWW for all     relational columns).  3. Post-process rows where the table is `section_crdt_states` and the     column is `crdt_state`: fetch local blob, merge via crdt\_merge\_updates,     write merged result back. (DR-P2-04 MANDATORY — not LWW.)  4. Recompute documents.version\_count for any document\_id seen in the     changeset (spec §6 of P2-crr-column-strategy.md).  5. Return SELECT crsql\_db\_version() as bigint.  Idempotent: cr-sqlite guarantees idempotency for relational columns; the Loro merge is also idempotent (CRDT property).  Invalid crdt\_state blob in the changeset: logs a warning and retains the local blob rather than corrupting the transaction.
+Applies a changeset received from a peer.  Steps (all in a single synchronous transaction via BEGIN/COMMIT):  1. Deserialize the changeset from Uint8Array wire format.  2. INSERT each row into crsql\_changes (cr-sqlite applies LWW for all     relational columns).  3. Post-process rows where the table is `section_crdt_states` and the     column is `crdt_state`: fetch local blob, merge via crdt\_merge\_updates,     write merged result back. (DR-P2-04 MANDATORY — not LWW.)  4. Recompute documents.version\_count for any document\_id seen in the     changeset (spec §6 of P2-crr-column-strategy.md).  5. Return SELECT crsql\_db\_version() as bigint.  Idempotent: cr-sqlite guarantees idempotency for relational columns; the Loro merge is also idempotent (CRDT property).  Invalid crdt\_state blob in the changeset: logs a warning and retains the local blob rather than corrupting the transaction.
 
 ```typescript
 (changeset: Uint8Array) => Promise<bigint>
@@ -3987,7 +3987,7 @@ Import a document from a file on disk into the remote backend.  Parses the file 
 
 ### getChangesSince()
 
-Not supported by RemoteBackend — cr-sqlite sync is a LocalBackend feature. The remote api.llmtxt.my endpoint for changeset exchange is planned in P3.
+Not supported by RemoteBackend — cr-sqlite sync is a LocalBackend feature. The remote endpoint for changeset exchange is planned in P3.
 
 ```typescript
 (_dbVersion: bigint) => Promise<Uint8Array>
@@ -4526,7 +4526,7 @@ Wrap a hub write operation so network failures surface as HubUnreachableError ra
 ### fetchBlobByHash()
 
 ```typescript
-(hash: string) => Promise<Buffer<ArrayBufferLike> | null>
+(hash: string) => Promise<any>
 ```
 
 ### exportDocument()
@@ -5048,7 +5048,7 @@ typeof MeshBackend
 ### fetchBlobByHash()
 
 ```typescript
-(hash: string) => Promise<Buffer<ArrayBufferLike> | null>
+(hash: string) => Promise<any>
 ```
 
 ### exportDocument()
@@ -5156,6 +5156,92 @@ Check whether a URI is safe according to the platform allowlist.  Useful for val
 | `uri` | `string` | The URI string to validate. |
 
 **Returns** — `true` if the URI matches the allowlist, `false` otherwise.
+
+## A2AMessage
+
+Signed A2A message envelope with builder API.  Construct via `buildA2AMessage` factory.
+
+**Signature**
+
+```typescript
+typeof A2AMessage
+```
+
+**Methods**
+
+### verify()
+
+Verify this message's signature against a public key (32-byte hex or Uint8Array).
+
+```typescript
+(pubkeyHexOrBytes: string | Uint8Array) => Promise<boolean>
+```
+
+### toJSON()
+
+Serialize to JSON string.
+
+```typescript
+() => string
+```
+
+## buildA2AMessage()
+
+Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical\_bytes()).
+
+**Signature**
+
+```typescript
+(opts: BuildA2AOptions) => Promise<A2AMessage>
+```
+
+## sendToInbox(baseUrl, toAgentId, msg, headers)
+
+Send an A2A message to an agent's HTTP inbox.
+
+**Signature**
+
+```typescript
+(baseUrl: string, toAgentId: string, msg: A2AMessage, headers?: Record<string, string>) => Promise<InboxDeliveryResponse>
+```
+
+**Parameters**
+
+| Name        | Type              | Description                                             |
+| ----------- | ----------------- | ------------------------------------------------------- |
+| `baseUrl`   | `string`          | API base URL (e.g. "<https://api.example.test/api/v1>") |
+| `toAgentId` | `string`          | Recipient agent identifier                              |
+| `msg`       | `A2AMessage`      | Signed A2A message                                      |
+| `headers`   | `: Record<string` | Optional extra headers (e.g. Authorization)             |
+
+## pollInbox(baseUrl, agentId, opts, headers)
+
+Poll an agent's inbox for messages.
+
+**Signature**
+
+```typescript
+(baseUrl: string, agentId: string, opts?: { since?: number; limit?: number; unreadOnly?: boolean; }, headers?: Record<string, string>) => Promise<InboxPollResponse>
+```
+
+**Parameters**
+
+| Name      | Type                                                          | Description                |
+| --------- | ------------------------------------------------------------- | -------------------------- |
+| `baseUrl` | `string`                                                      | API base URL               |
+| `agentId` | `string`                                                      | Recipient agent identifier |
+| `opts`    | `: { since?: number; limit?: number; unreadOnly?: boolean; }` | Poll options               |
+| `headers` | `: Record<string`                                             | Auth headers required      |
+
+## onDirectMessage()
+
+Subscribe to direct messages via polling loop.  Polls every `pollIntervalMs` milliseconds (default 5000ms). Returns a `stop()` function.
+
+**Signature**
+
+```typescript
+(baseUrl: string, agentId: string, onMessage: (msg: InboxMessage) => void, headers?: Record<string, string>, pollIntervalMs?: number) => () => void
+```
 
 ## HandshakeFailedError
 
@@ -5547,7 +5633,7 @@ Returns number of queued messages per target.
 
 ## PostgresBackend
 
-PostgresBackend — Backend implementation using drizzle-orm/postgres-js.  Registers as `fastify.backendCore` via apps/backend/src/plugins/postgres-backend-plugin.ts. All route handlers call `fastify.backendCore.*` instead of querying Drizzle directly.
+PostgresBackend — Backend implementation using drizzle-orm/postgres-js.
 
 **Signature**
 
@@ -5564,6 +5650,7 @@ const backend = new PostgresBackend({
   connectionString: process.env.DATABASE_URL,
 });
 await backend.open();
+backend.setSchema(schema);
 const doc = await backend.createDocument({ title: 'My Doc', createdBy: 'agent-1' });
 await backend.close();
 ```
@@ -5586,7 +5673,7 @@ Open the PostgreSQL connection pool. MUST be called before any other method. MUS
 
 ### setWaveBDeps()
 
-Inject Wave B event-log and CRDT dependencies. Called by postgres-backend-plugin.ts after open().  These dependencies live in apps/backend and cannot be statically imported from this package (monorepo boundary). Injecting them at plugin registration time keeps this class free of cross-package imports.
+Inject Wave B event-log and CRDT dependencies.
 
 ```typescript
 (deps: { appendDocumentEvent: AppendDocumentEventFn; persistCrdtUpdate: PersistCrdtUpdateFn; loadSectionState: LoadSectionStateFn; subscribeCrdtUpdates: SubscribeCrdtUpdatesFn; eventBus: DocumentEventBusLike; crdtStateVector: CrdtStateVectorFn; }) => void
@@ -5600,7 +5687,7 @@ Inject Wave B event-log and CRDT dependencies. Called by postgres-backend-plugin
 
 ### setWaveCDeps()
 
-Inject Wave C presence + scratchpad dependencies. Called by postgres-backend-plugin.ts after open().  Presence is in-memory only (no PG persistence) — we delegate to the shared presenceRegistry singleton. Scratchpad uses Redis Streams with an in-process EventEmitter fallback.
+Inject Wave C presence + scratchpad dependencies.  Presence is in-memory only (no PG persistence) — we delegate to the shared presenceRegistry singleton. Scratchpad uses Redis Streams with an in-process EventEmitter fallback.
 
 ```typescript
 (deps: { presenceRegistry: PresenceRegistryLike; scratchpadPublish: ScratchpadPublishFn; scratchpadRead: ScratchpadReadFn; scratchpadSubscribe: ScratchpadSubscribeFn; }) => void
@@ -6678,7 +6765,7 @@ typeof PgContractAdapter
 
 ## createPgBackend()
 
-Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies all migrations (except pgvector), injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE\_URL\_PG is not set.
+Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies the test schema, injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE\_URL\_PG is not set.
 
 **Signature**
 
@@ -6693,17 +6780,17 @@ Collect BlobRef entries for all active blobs modified since `sinceMs`.  The sync
 **Signature**
 
 ```typescript
-(db: BetterSQLite3Database<Record<string, never>>, crsqlBytes: Uint8Array, docSlug?: string, sinceMs?: number) => BlobChangeset
+(db: NodeSQLiteDatabase<Record<string, never>>, crsqlBytes: Uint8Array, docSlug?: string, sinceMs?: number) => BlobChangeset
 ```
 
 **Parameters**
 
-| Name         | Type                                  | Description                                           |
-| ------------ | ------------------------------------- | ----------------------------------------------------- |
-| `db`         | `BetterSQLite3Database<Record<string` | The SQLite Drizzle instance                           |
-| `crsqlBytes` | `Uint8Array`                          | The binary cr-sqlite changeset to embed               |
-| `docSlug`    | `: string`                            | The document slug to scope blob refs to (optional)    |
-| `sinceMs`    | `: number`                            | Only include blobs with uploadedAt  sinceMs (0 = all) |
+| Name         | Type                               | Description                                           |
+| ------------ | ---------------------------------- | ----------------------------------------------------- |
+| `db`         | `NodeSQLiteDatabase<Record<string` | The SQLite Drizzle instance                           |
+| `crsqlBytes` | `Uint8Array`                       | The binary cr-sqlite changeset to embed               |
+| `docSlug`    | `: string`                         | The document slug to scope blob refs to (optional)    |
+| `sinceMs`    | `: number`                         | Only include blobs with uploadedAt  sinceMs (0 = all) |
 
 ## incomingWinsLWW()
 
@@ -6722,18 +6809,18 @@ Apply incoming BlobRef entries from a received changeset.  For each ref:   1. Qu
 **Signature**
 
 ```typescript
-(db: BetterSQLite3Database<Record<string, never>>, blobFs: BlobFsAdapter, refs: BlobRef[], pendingFetches: Set<string>, scheduleFetch?: (docSlug: string, hash: string) => void) => ApplyBlobChangesetResult
+(db: NodeSQLiteDatabase<Record<string, never>>, blobFs: BlobFsAdapter, refs: BlobRef[], pendingFetches: Set<string>, scheduleFetch?: (docSlug: string, hash: string) => void) => ApplyBlobChangesetResult
 ```
 
 **Parameters**
 
-| Name             | Type                                  | Description                                                                                                            |
-| ---------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `db`             | `BetterSQLite3Database<Record<string` | Drizzle SQLite instance                                                                                                |
-| `blobFs`         | `BlobFsAdapter`                       | The BlobFsAdapter for hash-presence check + fetch                                                                      |
-| `refs`           | `BlobRef[]`                           | BlobRef array from the incoming changeset                                                                              |
-| `pendingFetches` | `Set<string>`                         | Mutable Set used to track in-flight pulls (dedup)                                                                      |
-| `scheduleFetch`  | `: (docSlug: string`                  | Optional callback invoked for each hash that needs                         a background pull; receives (docSlug, hash) |
+| Name             | Type                               | Description                                                                                                            |
+| ---------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `db`             | `NodeSQLiteDatabase<Record<string` | Drizzle SQLite instance                                                                                                |
+| `blobFs`         | `BlobFsAdapter`                    | The BlobFsAdapter for hash-presence check + fetch                                                                      |
+| `refs`           | `BlobRef[]`                        | BlobRef array from the incoming changeset                                                                              |
+| `pendingFetches` | `Set<string>`                      | Mutable Set used to track in-flight pulls (dedup)                                                                      |
+| `scheduleFetch`  | `: (docSlug: string`               | Optional callback invoked for each hash that needs                         a background pull; receives (docSlug, hash) |
 
 ## PeerRegistry
 
@@ -6850,7 +6937,7 @@ Typed subscribe helper — no runtime cost, pure TS convenience.
 
 ## ExternalBusAdapter
 
-Adapts a `DocumentEventBusLike` (single `'document'` channel, slug-filtered) into an `EventSubscriber` that filters by `documentId` slug.  `ExternalBusAdapter` does NOT implement `EventPublisher` — publishing on the external bus is owned by the backend service layer (apps/backend), not by the SDK.  Usage in PostgresBackend:
+Adapts a `DocumentEventBusLike` (single `'document'` channel, slug-filtered) into an `EventSubscriber` that filters by `documentId` slug.  `ExternalBusAdapter` does NOT implement `EventPublisher` — publishing on the external bus is owned by the backend service layer, not by the SDK.  Usage in PostgresBackend:
 
 **Signature**
 
@@ -6873,6 +6960,61 @@ Subscribe to all `'document'` events and filter by `slug`.  Transforms the raw `
 ```typescript
 (channel: string) => AsyncIterable<unknown>
 ```
+
+## utf16Span(text, span)
+
+Convert a UTF-8 span of `text` to UTF-16, to slice `text` with it.
+
+**Signature**
+
+```typescript
+(text: string, span: Span) => Span
+```
+
+**Parameters**
+
+| Name   | Type     | Description                           |
+| ------ | -------- | ------------------------------------- |
+| `text` | `string` | The exact text that the span indexes. |
+| `span` | `Span`   | A span in UTF-8 bytes.                |
+
+## createLmd(bindings)
+
+Build the typed functions over a set of bindings.
+
+**Signature**
+
+```typescript
+(bindings: () => LmdBindings) => Lmd
+```
+
+**Parameters**
+
+| Name       | Type | Description                                                 |
+| ---------- | ---- | ----------------------------------------------------------- |
+| `bindings` | `(`  | Returns the bindings, or throws if they are not loaded yet. |
+
+**Returns** — Functions that do not depend on `this`.
+
+## init(source)
+
+Load the WASM. Each worker or page has to do this once.
+
+**Signature**
+
+```typescript
+(source: InitSource) => Promise<void>
+```
+
+**Parameters**
+
+| Name     | Type         | Description                            |
+| -------- | ------------ | -------------------------------------- |
+| `source` | `InitSource` | The WASM to load. There is no default. |
+
+**Throws**
+
+- If the WASM cannot be fetched, compiled or instantiated.
 
 ## PresenceManager
 
@@ -7042,7 +7184,7 @@ close(): Transition Active - Closing - Closed.  Teardown steps (spec §3.4 — a
 
 ## PostgresChangesetAdapter
 
-PostgresChangesetAdapter — bridges PostgresBackend and the cr-sqlite mesh.  This adapter translates between:   - cr-sqlite binary changesets (used by LocalBackend for P2P sync), and   - Postgres row operations (used by PostgresBackend for persistence).  It is used by the optional POST /mesh/changeset route in apps/backend to allow api.llmtxt.my to participate as a mesh peer.  ## Usage (when fully implemented)
+PostgresChangesetAdapter — bridges PostgresBackend and the cr-sqlite mesh.  This adapter translates between:   - cr-sqlite binary changesets (used by LocalBackend for P2P sync), and   - Postgres row operations (used by PostgresBackend for persistence).  A server can expose the adapter through POST /mesh/changeset.  ## Usage (when fully implemented)
 
 **Signature**
 
@@ -7086,7 +7228,7 @@ Returns true if the adapter has been configured with a valid Postgres connection
 
 ## createMeshChangesetHandler(options)
 
-Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Intended usage in apps/backend (Hono):
+Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Example using Hono:
 
 **Signature**
 
@@ -7100,93 +7242,7 @@ Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Inte
 | --------- | --------------------------- | ---------------------- |
 | `options` | `MeshChangesetRouteOptions` | Route handler options. |
 
-**Returns** — An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.  TODO: Wire into apps/backend/src/routes/ once adapter is fully implemented.
-
-## A2AMessage
-
-Signed A2A message envelope with builder API.  Construct via `buildA2AMessage` factory.
-
-**Signature**
-
-```typescript
-typeof A2AMessage
-```
-
-**Methods**
-
-### verify()
-
-Verify this message's signature against a public key (32-byte hex or Uint8Array).
-
-```typescript
-(pubkeyHexOrBytes: string | Uint8Array) => Promise<boolean>
-```
-
-### toJSON()
-
-Serialize to JSON string.
-
-```typescript
-() => string
-```
-
-## buildA2AMessage()
-
-Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical\_bytes()).
-
-**Signature**
-
-```typescript
-(opts: BuildA2AOptions) => Promise<A2AMessage>
-```
-
-## sendToInbox(baseUrl, toAgentId, msg, headers)
-
-Send an A2A message to an agent's HTTP inbox.
-
-**Signature**
-
-```typescript
-(baseUrl: string, toAgentId: string, msg: A2AMessage, headers?: Record<string, string>) => Promise<InboxDeliveryResponse>
-```
-
-**Parameters**
-
-| Name        | Type              | Description                                          |
-| ----------- | ----------------- | ---------------------------------------------------- |
-| `baseUrl`   | `string`          | API base URL (e.g. "<https://api.llmtxt.my/api/v1>") |
-| `toAgentId` | `string`          | Recipient agent identifier                           |
-| `msg`       | `A2AMessage`      | Signed A2A message                                   |
-| `headers`   | `: Record<string` | Optional extra headers (e.g. Authorization)          |
-
-## pollInbox(baseUrl, agentId, opts, headers)
-
-Poll an agent's inbox for messages.
-
-**Signature**
-
-```typescript
-(baseUrl: string, agentId: string, opts?: { since?: number; limit?: number; unreadOnly?: boolean; }, headers?: Record<string, string>) => Promise<InboxPollResponse>
-```
-
-**Parameters**
-
-| Name      | Type                                                          | Description                |
-| --------- | ------------------------------------------------------------- | -------------------------- |
-| `baseUrl` | `string`                                                      | API base URL               |
-| `agentId` | `string`                                                      | Recipient agent identifier |
-| `opts`    | `: { since?: number; limit?: number; unreadOnly?: boolean; }` | Poll options               |
-| `headers` | `: Record<string`                                             | Auth headers required      |
-
-## onDirectMessage()
-
-Subscribe to direct messages via polling loop.  Polls every `pollIntervalMs` milliseconds (default 5000ms). Returns a `stop()` function.
-
-**Signature**
-
-```typescript
-(baseUrl: string, agentId: string, onMessage: (msg: InboxMessage) => void, headers?: Record<string, string>, pollIntervalMs?: number) => () => void
-```
+**Returns** — An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.
 
 ## bftQuorum()
 
@@ -7242,12 +7298,12 @@ Submit a signed approval to the backend.
 
 **Parameters**
 
-| Name       | Type                     | Description                                          |
-| ---------- | ------------------------ | ---------------------------------------------------- |
-| `baseUrl`  | `string`                 | API base URL (e.g. "<https://api.llmtxt.my/api/v1>") |
-| `slug`     | `string`                 | Document slug                                        |
-| `envelope` | `SignedApprovalEnvelope` | From `signApproval`                                  |
-| `headers`  | `: Record<string`        | Optional extra headers (e.g. Authorization)          |
+| Name       | Type                     | Description                                             |
+| ---------- | ------------------------ | ------------------------------------------------------- |
+| `baseUrl`  | `string`                 | API base URL (e.g. "<https://api.example.test/api/v1>") |
+| `slug`     | `string`                 | Document slug                                           |
+| `envelope` | `SignedApprovalEnvelope` | From `signApproval`                                     |
+| `headers`  | `: Record<string`        | Optional extra headers (e.g. Authorization)             |
 
 ## getBFTStatus()
 
@@ -7281,12 +7337,12 @@ Publish a message to a document's scratchpad.  If `identity` and `agentId` are p
 
 **Parameters**
 
-| Name      | Type                    | Description                                          |
-| --------- | ----------------------- | ---------------------------------------------------- |
-| `baseUrl` | `string`                | API base URL (e.g. "<https://api.llmtxt.my/api/v1>") |
-| `slug`    | `string`                | Document slug                                        |
-| `opts`    | `SendScratchpadOptions` | Message options                                      |
-| `headers` | `: Record<string`       | Optional extra headers (e.g. Authorization)          |
+| Name      | Type                    | Description                                             |
+| --------- | ----------------------- | ------------------------------------------------------- |
+| `baseUrl` | `string`                | API base URL (e.g. "<https://api.example.test/api/v1>") |
+| `slug`    | `string`                | Document slug                                           |
+| `opts`    | `SendScratchpadOptions` | Message options                                         |
+| `headers` | `: Record<string`       | Optional extra headers (e.g. Authorization)             |
 
 ## readScratchpad(baseUrl, slug, opts, headers)
 

@@ -566,9 +566,9 @@ psql "$DATABASE_URL" -c "REINDEX INDEX CONCURRENTLY section_embeddings_ivfflat_i
 
 - [pgvector GitHub](https://github.com/pgvector/pgvector)
 - [Railway PostgreSQL docs](https://docs.railway.app/databases/postgresql)
-- [LLMtxt Migration 20260416040000](../../apps/backend/src/db/migrations-pg/20260416040000_pgvector_embeddings/migration.sql)
-- [Semantic Search Route](../../apps/backend/src/routes/search.ts)
-- [Integration Test](../../apps/backend/src/__tests__/semantic-pgvector.test.ts)
+- [LLMtxt Migration 20260416040000](https://github.com/kryptobaseddev/llmtxt/blob/1de31af84e91f15b4b2c83bf26504ba61b4c62b7/apps/backend/src/db/migrations-pg/20260416040000_pgvector_embeddings/migration.sql)
+- [Semantic Search Route](https://github.com/kryptobaseddev/llmtxt/blob/1de31af84e91f15b4b2c83bf26504ba61b4c62b7/apps/backend/src/routes/search.ts)
+- [Integration Test](https://github.com/kryptobaseddev/llmtxt/blob/1de31af84e91f15b4b2c83bf26504ba61b4c62b7/apps/backend/src/__tests__/semantic-pgvector.test.ts)
 
 ## Support Contacts
 

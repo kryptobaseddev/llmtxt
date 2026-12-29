@@ -688,14 +688,14 @@ Options for `subscribeSection`.
 
 | Property      | Type                                           | Required | Description                                                                                                           |
 | ------------- | ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`     | `string \| undefined`                          | No       | Base URL of the llmtxt API. Defaults to `https://api.llmtxt.my`.                                                      |
+| `baseUrl`     | `string \| undefined`                          | No       | Base URL of the llmtxt API. Required at runtime for both section operations.                                          |
 | `token`       | `string \| undefined`                          | No       | Bearer token for authentication. Pass your API key here (llmtxt\_... format).                                         |
 | `onError`     | `((err: Event) => void) \| undefined`          | No       | Called when the WebSocket encounters an error.                                                                        |
 | `onAwareness` | `((payload: Uint8Array) => void) \| undefined` | No       | Called when an AwarenessRelay (0x04) message is received. The payload is the raw awareness bytes relayed from a peer. |
 
 ## EmbeddingProvider
 
-Standard embedding provider interface — matches apps/backend/src/utils/embeddings.ts. Implemented by both the local ONNX provider and the TF-IDF fallback.
+Standard embedding provider interface. Implemented by both the local ONNX provider and the TF-IDF fallback.
 
 | Property     | Type                                       | Required | Description |
 | ------------ | ------------------------------------------ | -------- | ----------- |
@@ -887,10 +887,10 @@ Parameters for org-scoped signed URLs (Phase 5 enterprise). Extends conversation
 
 ## CompressedSnapshot
 
-| Property | Type                      | Required | Description |
-| -------- | ------------------------- | -------- | ----------- |
-| `meta`   | `SnapshotMeta`            | Yes      | meta        |
-| `data`   | `Buffer<ArrayBufferLike>` | Yes      | data        |
+| Property | Type           | Required | Description |
+| -------- | -------------- | -------- | ----------- |
+| `meta`   | `SnapshotMeta` | Yes      | meta        |
+| `data`   | `Buffer`       | Yes      | data        |
 
 ## SnapshotOptions
 
@@ -1273,7 +1273,7 @@ Config for hub-and-spoke topology.  One hub (PostgresBackend or a designated Loc
 | Property         | Type                   | Required | Description                                                                                                                                                       |
 | ---------------- | ---------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `topology`       | `"hub-spoke"`          | Yes      | topology                                                                                                                                                          |
-| `hubUrl`         | `string`               | Yes      | URL of the hub API instance (e.g. '<https://api.llmtxt.my>'). REQUIRED — validation MUST fail fast if absent.                                                     |
+| `hubUrl`         | `string`               | Yes      | URL of the hub API instance (e.g. '<https://api.example.test>'). REQUIRED — validation MUST fail fast if absent.                                                  |
 | `apiKey`         | `string \| undefined`  | No       | API key for authenticating with the hub. MUST be present for write operations.                                                                                    |
 | `identityPath`   | `string \| undefined`  | No       | Ed25519 private key hex for signing writes (alternative to apiKey). If both are supplied, Ed25519 signed writes take precedence.                                  |
 | `persistLocally` | `boolean \| undefined` | No       | When true, this spoke maintains a local cr-sqlite replica. Requires T385 (cr-sqlite) to be installed. Default: false (ephemeral swarm worker mode — no .db file). |
@@ -1305,23 +1305,24 @@ TopologyConfig
 
 Configuration for a Backend instance.  BackendConfig is passed to the backend constructor. LocalBackend uses storagePath + identityPath; RemoteBackend uses baseUrl + apiKey.
 
-| Property                | Type                           | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ----------------------- | ------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `storagePath`           | `string \| undefined`          | No       | Directory where the backend stores its data. For LocalBackend: SQLite DB and large content blobs live here. Defaults to '.llmtxt' relative to the working directory.                                                                                                                                                                                                                                                                                                                                      |
-| `identityPath`          | `string \| undefined`          | No       | Path to the agent identity keypair JSON file. Defaults to /identity.json.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `baseUrl`               | `string \| undefined`          | No       | Base URL of a remote LLMtxt API instance. Required for RemoteBackend. MUST include scheme (https\://).                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `apiKey`                | `string \| undefined`          | No       | API key for authenticating with the remote instance. Used by RemoteBackend in the Authorization header.                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `wal`                   | `boolean \| undefined`         | No       | SQLite WAL mode. Defaults to true. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `leaseReaperIntervalMs` | `number \| undefined`          | No       | Lease reaper interval in milliseconds. Defaults to 10\_000. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `presenceTtlMs`         | `number \| undefined`          | No       | Presence TTL in milliseconds. Defaults to 30\_000. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `crsqliteExtPath`       | `string \| undefined`          | No       | Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash). |
-| `maxBlobSizeBytes`      | `number \| undefined`          | No       | Maximum blob size in bytes. Defaults to 100 \* 1024 \* 1024 (100 MB).                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `blobStorageMode`       | `"s3" \| "pg-lo" \| undefined` | No       | Blob storage mode for PostgresBackend. 's3' uses S3/R2 object storage (default). 'pg-lo' uses PostgreSQL large objects.                                                                                                                                                                                                                                                                                                                                                                                   |
-| `s3Endpoint`            | `string \| undefined`          | No       | S3/R2 endpoint URL (e.g. "<https://s3.us-east-1.amazonaws.com>").                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `s3Bucket`              | `string \| undefined`          | No       | S3/R2 bucket name. Required when blobStorageMode = 's3'.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `s3Region`              | `string \| undefined`          | No       | S3/R2 region (e.g. "us-east-1").                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `s3AccessKeyId`         | `string \| undefined`          | No       | S3/R2 access key ID.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `s3SecretAccessKey`     | `string \| undefined`          | No       | S3/R2 secret access key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Property                | Type                           | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------------- | ------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `storagePath`           | `string \| undefined`          | No       | Directory where the backend stores its data. For LocalBackend: SQLite DB and large content blobs live here. Defaults to '.llmtxt' relative to the working directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `identityPath`          | `string \| undefined`          | No       | Path to the agent identity keypair JSON file. Defaults to /identity.json.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `baseUrl`               | `string \| undefined`          | No       | Base URL of a remote LLMtxt API instance. Required for RemoteBackend. MUST include scheme (https\://).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `apiKey`                | `string \| undefined`          | No       | API key for authenticating with the remote instance. Used by RemoteBackend in the Authorization header.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `wal`                   | `boolean \| undefined`         | No       | SQLite WAL mode. Defaults to true. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `leaseReaperIntervalMs` | `number \| undefined`          | No       | Lease reaper interval in milliseconds. Defaults to 10\_000. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `presenceTtlMs`         | `number \| undefined`          | No       | Presence TTL in milliseconds. Defaults to 30\_000. Only relevant for LocalBackend.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `crsqliteExtPath`       | `string \| undefined`          | No       | Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash).                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `crsqliteRequired`      | `boolean \| undefined`         | No       | When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql\_as\_crr throws, or crsql\_db\_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync. |
+| `maxBlobSizeBytes`      | `number \| undefined`          | No       | Maximum blob size in bytes. Defaults to 100 \* 1024 \* 1024 (100 MB).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `blobStorageMode`       | `"s3" \| "pg-lo" \| undefined` | No       | Blob storage mode for PostgresBackend. 's3' uses S3/R2 object storage (default). 'pg-lo' uses PostgreSQL large objects.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `s3Endpoint`            | `string \| undefined`          | No       | S3/R2 endpoint URL (e.g. "<https://s3.us-east-1.amazonaws.com>").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `s3Bucket`              | `string \| undefined`          | No       | S3/R2 bucket name. Required when blobStorageMode = 's3'.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `s3Region`              | `string \| undefined`          | No       | S3/R2 region (e.g. "us-east-1").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `s3AccessKeyId`         | `string \| undefined`          | No       | S3/R2 access key ID.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `s3SecretAccessKey`     | `string \| undefined`          | No       | S3/R2 secret access key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ## Document
 
@@ -1560,13 +1561,13 @@ A registered agent public key record.
 
 Parameters for attaching a blob to a document.
 
-| Property      | Type                                                     | Required | Description                                        |
-| ------------- | -------------------------------------------------------- | -------- | -------------------------------------------------- |
-| `docSlug`     | `string`                                                 | Yes      | Document slug the blob is attached to.             |
-| `name`        | `string`                                                 | Yes      | User-visible attachment name (e.g. "diagram.png"). |
-| `contentType` | `string`                                                 | Yes      | MIME content type.                                 |
-| `data`        | `Uint8Array<ArrayBufferLike> \| Buffer<ArrayBufferLike>` | Yes      | Raw binary data.                                   |
-| `uploadedBy`  | `string`                                                 | Yes      | Agent performing the upload.                       |
+| Property      | Type     | Required | Description                                        |
+| ------------- | -------- | -------- | -------------------------------------------------- |
+| `docSlug`     | `string` | Yes      | Document slug the blob is attached to.             |
+| `name`        | `string` | Yes      | User-visible attachment name (e.g. "diagram.png"). |
+| `contentType` | `string` | Yes      | MIME content type.                                 |
+| `data`        | `any`    | Yes      | Raw binary data.                                   |
+| `uploadedBy`  | `string` | Yes      | Agent performing the upload.                       |
 
 ## BlobAttachment
 
@@ -1587,9 +1588,9 @@ A stored blob attachment record.
 
 Result of fetching a blob.
 
-| Property | Type                                   | Required | Description                                                      |
-| -------- | -------------------------------------- | -------- | ---------------------------------------------------------------- |
-| `data`   | `Buffer<ArrayBufferLike> \| undefined` | No       | Raw blob bytes. Only present when fetched with includeData=true. |
+| Property | Type  | Required | Description                                                      |
+| -------- | ----- | -------- | ---------------------------------------------------------------- |
+| `data`   | `any` | Yes      | Raw blob bytes. Only present when fetched with includeData=true. |
 
 ## BlobRef
 
@@ -2435,6 +2436,70 @@ Options controlling format serializer behaviour.  All fields are optional. Forma
 { id: string; slug: string; title: string; state: string; createdBy: string; visibility: string; createdAt: number; updatedAt: number; versionCount: number; labelsJson: string; expiresAt: number | null; eventSeqCounter: number; bftF: number; requiredApprovals: number; approvalTimeoutMs: number; }
 ```
 
+## A2AEnvelope
+
+Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
+
+| Property       | Type     | Required | Description                   |
+| -------------- | -------- | -------- | ----------------------------- |
+| `from`         | `string` | Yes      | from                          |
+| `to`           | `string` | Yes      | to                            |
+| `nonce`        | `string` | Yes      | nonce                         |
+| `timestamp_ms` | `number` | Yes      | timestamp\_ms                 |
+| `signature`    | `string` | Yes      | signature                     |
+| `content_type` | `string` | Yes      | content\_type                 |
+| `payload`      | `string` | Yes      | Base64-encoded payload bytes. |
+
+## BuildA2AOptions
+
+Options for building an A2A message.
+
+| Property      | Type                  | Required | Description |
+| ------------- | --------------------- | -------- | ----------- |
+| `from`        | `string`              | Yes      | from        |
+| `to`          | `string`              | Yes      | to          |
+| `payload`     | `unknown`             | Yes      | payload     |
+| `contentType` | `string \| undefined` | No       | contentType |
+| `identity`    | `AgentIdentity`       | Yes      | identity    |
+| `nowMs`       | `number \| undefined` | No       | nowMs       |
+| `nonce`       | `string \| undefined` | No       | nonce       |
+
+## InboxDeliveryResponse
+
+Response from POST /agents/:id/inbox.
+
+| Property       | Type      | Required | Description   |
+| -------------- | --------- | -------- | ------------- |
+| `delivered`    | `boolean` | Yes      | delivered     |
+| `to`           | `string`  | Yes      | to            |
+| `from`         | `string`  | Yes      | from          |
+| `nonce`        | `string`  | Yes      | nonce         |
+| `sig_verified` | `boolean` | Yes      | sig\_verified |
+| `expires_at`   | `number`  | Yes      | expires\_at   |
+
+## InboxMessage
+
+Message in agent inbox response.
+
+| Property      | Type          | Required | Description  |
+| ------------- | ------------- | -------- | ------------ |
+| `id`          | `string`      | Yes      | id           |
+| `from`        | `string`      | Yes      | from         |
+| `to`          | `string`      | Yes      | to           |
+| `envelope`    | `A2AEnvelope` | Yes      | envelope     |
+| `received_at` | `number`      | Yes      | received\_at |
+| `expires_at`  | `number`      | Yes      | expires\_at  |
+| `read`        | `boolean`     | Yes      | read         |
+
+## InboxPollResponse
+
+Response from GET /agents/:id/inbox.
+
+| Property   | Type             | Required | Description |
+| ---------- | ---------------- | -------- | ----------- |
+| `messages` | `InboxMessage[]` | Yes      | messages    |
+| `count`    | `number`         | Yes      | count       |
+
 ## PeerTransport
 
 PeerTransport — transport abstraction for P2P mesh (P3 spec §4.1).  Implementations MUST complete Ed25519 mutual handshake before any changeset data is exchanged. Unauthenticated peers MUST be rejected.
@@ -2608,12 +2673,616 @@ Minimal EventEmitter surface required by makeEventStream.
 
 ## DocumentEventBusLike
 
-Shape of the document event bus used by PostgresBackend (injected from apps/backend realtime layer).  Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+Shape of the document event bus used by PostgresBackend (injected by the host). Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
 
 | Property | Type                                                                | Required | Description |
 | -------- | ------------------------------------------------------------------- | -------- | ----------- |
 | `on`     | `(event: "document", listener: (payload: unknown) => void) => void` | Yes      | on          |
 | `off`    | `(event: "document", listener: (payload: unknown) => void) => void` | Yes      | off         |
+
+## OffsetUnit
+
+Unit of the offsets in a `Span`. `'utf16'` offsets index JavaScript strings, so `source.slice(span.start, span.end)` returns the spanned text.
+
+```typescript
+OffsetUnit
+```
+
+## Span
+
+A half-open range of offsets. Each function that returns spans says which text they index. They count UTF-8 bytes unless it was asked for `'utf16'`.
+
+| Property | Type     | Required | Description                     |
+| -------- | -------- | -------- | ------------------------------- |
+| `start`  | `number` | Yes      | Offset of the first unit.       |
+| `end`    | `number` | Yes      | Offset just past the last unit. |
+
+## Section
+
+A section. Together, the section spans cover the entire source.
+
+| Property | Type     | Required | Description                                                    |
+| -------- | -------- | -------- | -------------------------------------------------------------- |
+| `id`     | `string` | Yes      | Stable identifier, for example `h-plan`. The preamble is `s0`. |
+| `sha256` | `string` | Yes      | SHA-256 of its UTF-8 bytes, for `Lmd.editSection`.             |
+| `title`  | `string` | Yes      | Heading text, or an empty string for the preamble.             |
+| `span`   | `Span`   | Yes      | The section, including its heading line and trailing newline.  |
+
+## BlockKind
+
+Syntax of a top-level `Block`.
+
+```typescript
+BlockKind
+```
+
+## Block
+
+A top-level block. Together, the block spans cover the entire source.
+
+| Property | Type        | Required | Description                                                  |
+| -------- | ----------- | -------- | ------------------------------------------------------------ |
+| `id`     | `string`    | Yes      | `b-` and the hash, with `~2` and so on for identical copies. |
+| `kind`   | `BlockKind` | Yes      | Syntax of the block.                                         |
+| `span`   | `Span`      | Yes      | The block, including its line endings.                       |
+| `sha256` | `string`    | Yes      | SHA-256 of its UTF-8 bytes, for the edit functions.          |
+
+## Fence
+
+A fenced code block.
+
+| Property  | Type           | Required | Description                                                  |
+| --------- | -------------- | -------- | ------------------------------------------------------------ |
+| `span`    | `Span`         | Yes      | The whole fence.                                             |
+| `opening` | `Span`         | Yes      | The opening line, including its info string and line ending. |
+| `body`    | `Span`         | Yes      | The code.                                                    |
+| `closing` | `Span \| null` | Yes      | The closing line, or null if the fence is never closed.      |
+
+## Heading
+
+A Markdown heading.
+
+| Property     | Type     | Required | Description                                 |
+| ------------ | -------- | -------- | ------------------------------------------- |
+| `title`      | `string` | Yes      | Heading text.                               |
+| `level`      | `number` | Yes      | Heading level, from 1 to 6.                 |
+| `sectionId`  | `string` | Yes      | Identifier of the enclosing `Section`.      |
+| `markerSpan` | `Span`   | Yes      | The opening hashes or the Setext underline. |
+| `textSpan`   | `Span`   | Yes      | The title.                                  |
+| `span`       | `Span`   | Yes      | Range of the heading.                       |
+| `line`       | `number` | Yes      | Line of the heading.                        |
+
+## ReferenceKind
+
+Syntax that produced a reference.
+
+```typescript
+ReferenceKind
+```
+
+## Passage
+
+The `~start:end:sha256` suffix of a checked citation.
+
+| Property     | Type     | Required | Description                                        |
+| ------------ | -------- | -------- | -------------------------------------------------- |
+| `bytes`      | `Span`   | Yes      | The cited range in the target. Always UTF-8 bytes. |
+| `sha256`     | `string` | Yes      | SHA-256 of the cited bytes.                        |
+| `span`       | `Span`   | Yes      | The suffix in the citing document.                 |
+| `startSpan`  | `Span`   | Yes      | The start offset in the citing document.           |
+| `endSpan`    | `Span`   | Yes      | The end offset in the citing document.             |
+| `sha256Span` | `Span`   | Yes      | The hash in the citing document.                   |
+
+## Reference
+
+A wikilink, embed, typed relation, mention or tag.
+
+| Property       | Type                   | Required | Description                                                    |
+| -------------- | ---------------------- | -------- | -------------------------------------------------------------- |
+| `kind`         | `ReferenceKind`        | Yes      | Syntax that produced the reference.                            |
+| `address`      | `string`               | Yes      | Includes any scheme and revision, or the leading `@` or `#`.   |
+| `scheme`       | `string \| null`       | Yes      | Scheme before the colon, for example `memory`.                 |
+| `target`       | `string`               | Yes      | Local target without the scheme, revision or prefix.           |
+| `revision`     | `string \| null`       | Yes      | Pinned revision after `@`.                                     |
+| `passage`      | `Passage \| undefined` | No       | Cited passage. Left out for an ordinary reference.             |
+| `fragment`     | `string \| null`       | Yes      | Heading or section, or a block id including its leading caret. |
+| `label`        | `string \| null`       | Yes      | Display label of a link or relation.                           |
+| `view`         | `string \| null`       | Yes      | Requested view of an embed, as written.                        |
+| `relation`     | `string \| null`       | Yes      | Name of a typed relation, for example `supersedes`.            |
+| `targetSpan`   | `Span`                 | Yes      | Range of `Reference.target`.                                   |
+| `fragmentSpan` | `Span \| null`         | Yes      | Range of `Reference.fragment`.                                 |
+| `revisionSpan` | `Span \| null`         | Yes      | Range of `Reference.revision`.                                 |
+| `labelSpan`    | `Span \| null`         | Yes      | Range of `Reference.label`.                                    |
+| `viewSpan`     | `Span \| null`         | Yes      | Range of `Reference.view`.                                     |
+| `span`         | `Span`                 | Yes      | The whole reference, including its markers.                    |
+| `line`         | `number`               | Yes      | Line of the reference.                                         |
+
+## BlockId
+
+An addressable block marked with `^id`.
+
+| Property | Type     | Required | Description                             |
+| -------- | -------- | -------- | --------------------------------------- |
+| `id`     | `string` | Yes      | Identifier without the caret.           |
+| `span`   | `Span`   | Yes      | The marker, including its caret.        |
+| `block`  | `Span`   | Yes      | The addressed text, without the marker. |
+| `line`   | `number` | Yes      | Line of the marker.                     |
+
+## Component
+
+A `:::name` fence, a `CleoQuery` element or a `cleo-html` page.
+
+| Property     | Type                     | Required | Description                                              |
+| ------------ | ------------------------ | -------- | -------------------------------------------------------- |
+| `name`       | `string`                 | Yes      | Component name.                                          |
+| `attributes` | `Record<string, string>` | Yes      | Attributes by name.                                      |
+| `parent`     | `number \| null`         | Yes      | Index of the enclosing component in `LmdDoc.components`. |
+| `span`       | `Span`                   | Yes      | The whole component.                                     |
+| `opening`    | `Span`                   | Yes      | The opening line.                                        |
+| `body`       | `Span`                   | Yes      | Its content, without the fences.                         |
+| `closing`    | `Span \| null`           | Yes      | The closing line, or null if there is none.              |
+| `line`       | `number`                 | Yes      | Line of the opening fence.                               |
+
+## LmdDoc
+
+Structure of one document, as returned by `Lmd.scan`.
+
+| Property         | Type           | Required | Description                                      |
+| ---------------- | -------------- | -------- | ------------------------------------------------ |
+| `frontmatter`    | `Span \| null` | Yes      | The YAML frontmatter, if there is any.           |
+| `sections`       | `Section[]`    | Yes      | Sections in source order.                        |
+| `blocks`         | `Block[]`      | Yes      | Top-level blocks in source order.                |
+| `fences`         | `Fence[]`      | Yes      | Fenced code blocks in source order.              |
+| `headings`       | `Heading[]`    | Yes      | Headings in source order.                        |
+| `references`     | `Reference[]`  | Yes      | References in source order.                      |
+| `blockIds`       | `BlockId[]`    | Yes      | Block identifiers in source order.               |
+| `components`     | `Component[]`  | Yes      | Components in the order of their opening fences. |
+| `firstParagraph` | `Span \| null` | Yes      | The first paragraph, if there is one.            |
+
+## DiagnosticCode
+
+Reason for a `Diagnostic`.
+
+```typescript
+DiagnosticCode
+```
+
+## Diagnostic
+
+A problem found in a document. It can name a withheld reference, so show diagnostics only to someone who may edit the document.
+
+| Property  | Type             | Required | Description                                                                  |
+| --------- | ---------------- | -------- | ---------------------------------------------------------------------------- |
+| `code`    | `DiagnosticCode` | Yes      | Reason for the diagnostic.                                                   |
+| `address` | `string \| null` | Yes      | Canonical address of the embedded document it occurred in, if not the input. |
+| `span`    | `Span`           | Yes      | Location in the input, or in the selected part of the document at `address`. |
+| `line`    | `number`         | Yes      | Line of the problem.                                                         |
+
+## LimitCode
+
+Limit that made a result incomplete.
+
+```typescript
+LimitCode
+```
+
+## ResolverRequest
+
+The reference that a `Resolver` has to look up.
+
+```typescript
+ResolverRequest
+```
+
+## ResolvedDocument
+
+A document supplied by the host.
+
+| Property  | Type     | Required | Description                                                              |
+| --------- | -------- | -------- | ------------------------------------------------------------------------ |
+| `text`    | `string` | Yes      | The entire authorized document, not only the referenced fragment.        |
+| `address` | `string` | Yes      | Canonical address, the same for every alias of the document.             |
+| `hash`    | `string` | Yes      | Content hash. It is compared between the two checks and never delivered. |
+
+## RevisionState
+
+Standing of a pinned revision.
+
+```typescript
+RevisionState
+```
+
+## CitationTarget
+
+The pinned revision that the host served for a citation.
+
+| Property   | Type            | Required | Description                                                   |
+| ---------- | --------------- | -------- | ------------------------------------------------------------- |
+| `address`  | `string`        | Yes      | Canonical address, the same as in `ResolvedDocument.address`. |
+| `revision` | `string`        | Yes      | The revision actually served.                                 |
+| `text`     | `string`        | Yes      | The entire text of that revision.                             |
+| `state`    | `RevisionState` | Yes      | Standing of that revision.                                    |
+
+## DigestTarget
+
+The record behind a `ref:id@digest` pin. Choose the kind from its type.
+
+```typescript
+DigestTarget
+```
+
+## Resolver
+
+The host's access check and store. Return `null` for a target that does not exist and for one that this reader may not see.
+
+| Property          | Type                                                                    | Required | Description                                                                    |
+| ----------------- | ----------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------ |
+| `resolve`         | `(reference: ResolverRequest) => ResolvedDocument \| null`              | Yes      | Look up an ordinary reference.                                                 |
+| `resolveCitation` | `((reference: ResolverRequest) => CitationTarget \| null) \| undefined` | No       | Look up a pinned revision. Without this method, checked citations are missing. |
+| `resolveDigest`   | `((reference: ResolverRequest) => DigestTarget \| null) \| undefined`   | No       | Look up a digest pin. Defaults to the document from `resolveCitation`.         |
+
+## DiagnosticsOptions
+
+Options for functions that keep editor-only details out of their result.
+
+| Property        | Type                                                 | Required | Description                                                                                                                                                                         |
+| --------------- | ---------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `onDiagnostics` | `((diagnostics: Diagnostic[]) => void) \| undefined` | No       | Receives the diagnostics, with spans in UTF-8 bytes of the input. Convert them with `utf16Span`. For a non-null `address`, they are relative to the selected part of that document. |
+
+## View
+
+How an embed shows its document.
+
+```typescript
+View
+```
+
+## ExpandOptions
+
+Options for `Lmd.expand`.
+
+| Property      | Type                  | Required | Description                                                      |
+| ------------- | --------------------- | -------- | ---------------------------------------------------------------- |
+| `maxDepth`    | `number \| undefined` | No       | Maximum nesting of embeds, from 0 to 255. Defaults to 3.         |
+| `maxBytes`    | `number \| undefined` | No       | Maximum size of the expansion in UTF-8 bytes. Defaults to 5 MiB. |
+| `defaultView` | `View \| undefined`   | No       | View for embeds that do not name one. Defaults to `'full'`.      |
+
+## Source
+
+A document that contributed to an expansion.
+
+| Property  | Type     | Required | Description                                      |
+| --------- | -------- | -------- | ------------------------------------------------ |
+| `address` | `string` | Yes      | Canonical address.                               |
+| `hash`    | `string` | Yes      | SHA-256 of the text that this embed contributed. |
+
+## Expanded
+
+Result of `Lmd.expand` and `Lmd.readerMap`, safe for the reader.
+
+| Property     | Type                     | Required | Description                                                                |
+| ------------ | ------------------------ | -------- | -------------------------------------------------------------------------- |
+| `text`       | `string`                 | Yes      | The text. `…` stands for a withheld reference, `⟨incomplete⟩` for a limit. |
+| `incomplete` | `LimitCode \| undefined` | No       | The first limit that was reached. Left out if the text is complete.        |
+| `sources`    | `Source[]`               | Yes      | Unique documents used, in order of first use.                              |
+
+## RenderOptions
+
+Options for `Lmd.renderHtml`.
+
+| Property           | Type                    | Required | Description                                                                                                                               |
+| ------------------ | ----------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolver`         | `Resolver \| undefined` | No       | Checks every reference and includes the authorized embeds. Without it the HTML shows all references unchecked, which is only for authors. |
+| `embedUrlTemplate` | `string \| undefined`   | No       | URL that loads an embed on reveal. `{ref}` becomes the encoded address.                                                                   |
+| `baseUrl`          | `string \| undefined`   | No       | HTTP(S) URL against which relative links and images are resolved.                                                                         |
+| `maxBytes`         | `number \| undefined`   | No       | Maximum size of the source, and of its expansion, in UTF-8 bytes. A larger source returns empty HTML and `byteLimit`. Defaults to 5 MiB.  |
+| `toc`              | `boolean \| undefined`  | No       | Whether to fill `Rendered.toc`. Defaults to `false`.                                                                                      |
+
+## TocEntry
+
+An entry of the table of contents.
+
+| Property | Type     | Required | Description                                                     |
+| -------- | -------- | -------- | --------------------------------------------------------------- |
+| `level`  | `number` | Yes      | Heading level, from 1 to 6.                                     |
+| `id`     | `string` | Yes      | HTML id of the heading.                                         |
+| `title`  | `string` | Yes      | Heading as plain text. Escape it before inserting it into HTML. |
+
+## Rendered
+
+Result of `Lmd.renderHtml`, safe for the reader if a resolver was given.
+
+| Property      | Type                     | Required | Description                                                                                                                                |
+| ------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `html`        | `string`                 | Yes      | HTML fragment with all document HTML escaped.                                                                                              |
+| `toc`         | `TocEntry[]`             | Yes      | Headings in document order, if requested.                                                                                                  |
+| `incomplete`  | `LimitCode \| undefined` | No       | The first limit that was reached. Left out if the HTML is complete.                                                                        |
+| `frontmatter` | `Span \| null`           | Yes      | The frontmatter, which is not in the HTML, in UTF-8 bytes of the input. With a resolver, the bytes are those of the input after redaction. |
+| `title`       | `string \| null`         | Yes      | Title from the frontmatter or first heading. Escape it before inserting it into HTML.                                                      |
+| `summary`     | `string \| null`         | Yes      | Summary from the frontmatter. Escape it before inserting it into HTML.                                                                     |
+
+## CorpusDocument
+
+A document of a corpus, as a pair of unique address and source.
+
+```typescript
+CorpusDocument
+```
+
+## Edge
+
+One occurrence of a reference in a corpus.
+
+| Property   | Type             | Required | Description                                               |
+| ---------- | ---------------- | -------- | --------------------------------------------------------- |
+| `from`     | `string`         | Yes      | Address of the document containing the reference.         |
+| `to`       | `string`         | Yes      | Address of the target, including any scheme and revision. |
+| `kind`     | `ReferenceKind`  | Yes      | Syntax that produced the reference.                       |
+| `relation` | `string \| null` | Yes      | Name of a typed relation.                                 |
+| `fragment` | `string \| null` | Yes      | Referenced heading, section or block.                     |
+| `span`     | `Span`           | Yes      | Location in the `from` document.                          |
+
+## LinkGraph
+
+Result of `Lmd.graph`.
+
+| Property    | Type                       | Required | Description                                                     |
+| ----------- | -------------------------- | -------- | --------------------------------------------------------------- |
+| `edges`     | `Edge[]`                   | Yes      | One edge for each reference.                                    |
+| `backlinks` | `Record<string, string[]>` | Yes      | Sorted addresses of the referring documents, by target.         |
+| `dangling`  | `string[]`                 | Yes      | Sorted targets that are not in the corpus, including fragments. |
+| `truncated` | `boolean`                  | Yes      | Whether some references could not be checked within the limits. |
+
+## CitationStatus
+
+Outcome of checking one citation.
+
+```typescript
+CitationStatus
+```
+
+## CheckedCitation
+
+One citation, as returned by `Lmd.checkCitations`. For editors only.
+
+| Property  | Type             | Required | Description                                           |
+| --------- | ---------------- | -------- | ----------------------------------------------------- |
+| `address` | `string`         | Yes      | Address as written.                                   |
+| `span`    | `Span`           | Yes      | The citation in the source.                           |
+| `status`  | `CitationStatus` | Yes      | Outcome of the check.                                 |
+| `text`    | `string \| null` | Yes      | The verified passage, also from an outdated revision. |
+
+## AkbPin
+
+Pin of a complete AKB address: a revision counter or a content digest.
+
+```typescript
+AkbPin
+```
+
+## SubjectRecord
+
+A candidate for `Lmd.lookupSubject`.
+
+| Property  | Type             | Required | Description                          |
+| --------- | ---------------- | -------- | ------------------------------------ |
+| `subject` | `string`         | Yes      | Subject, compared exactly.           |
+| `scope`   | `string`         | Yes      | Scope, compared exactly.             |
+| `address` | `string`         | Yes      | Address of this particular revision. |
+| `target`  | `CitationTarget` | Yes      | The revision itself.                 |
+
+## SubjectLookup
+
+Result of `Lmd.lookupSubject`.
+
+```typescript
+SubjectLookup
+```
+
+## EditConflict
+
+Why an edit or a view was refused. Nothing was changed.
+
+```typescript
+EditConflict
+```
+
+## Result
+
+A value, or the conflict that prevented it.
+
+```typescript
+Result<T>
+```
+
+## SectionEdit
+
+A replaced section or block.
+
+| Property  | Type     | Required | Description                                  |
+| --------- | -------- | -------- | -------------------------------------------- |
+| `source`  | `string` | Yes      | The edited document.                         |
+| `oldSpan` | `Span`   | Yes      | The replaced range of the original document. |
+| `newSpan` | `Span`   | Yes      | The new text in the edited document.         |
+
+## SpanChange
+
+One replacement of a `Rewrite`.
+
+| Property  | Type   | Required | Description                     |
+| --------- | ------ | -------- | ------------------------------- |
+| `oldSpan` | `Span` | Yes      | Range of the original document. |
+| `newSpan` | `Span` | Yes      | Range of the edited document.   |
+
+## Rewrite
+
+Several replacements, made at once.
+
+| Property  | Type           | Required | Description                       |
+| --------- | -------------- | -------- | --------------------------------- |
+| `source`  | `string`       | Yes      | The edited document.              |
+| `changes` | `SpanChange[]` | Yes      | The replacements in source order. |
+
+## BlockAnchor
+
+Position and content of a block in one revision.
+
+| Property | Type     | Required | Description                                       |
+| -------- | -------- | -------- | ------------------------------------------------- |
+| `span`   | `Span`   | Yes      | Always UTF-8 bytes. Take it from a `'utf8'` scan. |
+| `sha256` | `string` | Yes      | SHA-256 of the block.                             |
+
+## BlockIdMap
+
+The caller's own block ids for one revision. It may cover only some blocks.
+
+| Property     | Type                          | Required | Description                  |
+| ------------ | ----------------------------- | -------- | ---------------------------- |
+| `baseSha256` | `string`                      | Yes      | SHA-256 of the whole source. |
+| `blocks`     | `Record<string, BlockAnchor>` | Yes      | Anchors by caller id.        |
+
+## TrackedEdit
+
+An edit that carried the caller's ids to the new revision.
+
+```typescript
+TrackedEdit<T>
+```
+
+## ComponentManifest
+
+Components and references of a page, with nothing resolved or executed.
+
+| Property               | Type                                 | Required | Description                                      |
+| ---------------------- | ------------------------------------ | -------- | ------------------------------------------------ |
+| `components`           | `Component[]`                        | Yes      | Components in the order of their opening fences. |
+| `unresolvedReferences` | `Reference[]`                        | Yes      | All references in source order.                  |
+| `provenance`           | `{ sha256: string; bytes: number; }` | Yes      | SHA-256 and size in bytes of the source.         |
+
+## JsonValue
+
+A value that JSON can represent.
+
+```typescript
+JsonValue
+```
+
+## LeafContent
+
+Content of a `Leaf`: exact Markdown, or the fields of a record.
+
+```typescript
+LeafContent
+```
+
+## Leaf
+
+An independently addressed part of a document.
+
+```typescript
+Leaf
+```
+
+## AgentViewInput
+
+Input of `Lmd.agentView`. Prefer the source: JavaScript turns `1.0` into `1` and rounds large integers, and a leaf changed that way is refused.
+
+```typescript
+AgentViewInput
+```
+
+## AgentViewOptions
+
+Options for `Lmd.agentView`.
+
+| Property    | Type                             | Required | Description                                                 |
+| ----------- | -------------------------------- | -------- | ----------------------------------------------------------- |
+| `leafIds`   | `readonly string[] \| undefined` | No       | Only these leaves.                                          |
+| `section`   | `string \| undefined`            | No       | Only the leaves of this section.                            |
+| `cursor`    | `number \| undefined`            | No       | Where to resume, from the `!cut` line of the previous view. |
+| `maxBytes`  | `number \| undefined`            | No       | Maximum size in UTF-8 bytes.                                |
+| `maxTokens` | `number \| undefined`            | No       | Maximum size at four UTF-8 bytes per token.                 |
+
+## RewriteOptions
+
+Options for `Lmd.rewriteReferences`.
+
+| Property  | Type                          | Required | Description                                                     |
+| --------- | ----------------------------- | -------- | --------------------------------------------------------------- |
+| `kind`    | `ReferenceKind \| undefined`  | No       | Syntax to rewrite. Defaults to `'link'`.                        |
+| `scheme`  | `string \| null \| undefined` | No       | Scheme to rewrite. By default only references without a scheme. |
+| `offsets` | `OffsetUnit \| undefined`     | No       | Unit of the returned spans, `'utf8'` by default.                |
+
+## Lmd
+
+The Linked Markdown functions, identical in both entries.
+
+| Property                   | Type                                                                                                                                                      | Required | Description                                                                                                                                    |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scan`                     | `(source: string, offsets?: OffsetUnit) => LmdDoc`                                                                                                        | No       | Scan a document for its structure and references.                                                                                              |
+| `lint`                     | `(source: string, offsets?: OffsetUnit) => Diagnostic[]`                                                                                                  | No       | Report zero-width characters, bidirectional controls and misplaced byte order marks.                                                           |
+| `componentManifest`        | `(source: string, offsets?: OffsetUnit) => ComponentManifest`                                                                                             | No       | List the components and references of a page without resolving anything.                                                                       |
+| `expand`                   | `(source: string, resolver: Resolver, options?: ExpandOptions) => Expanded`                                                                               | No       | Replace embeds with the documents they refer to, for one reader.                                                                               |
+| `renderHtml`               | `(source: string, options?: RenderOptions) => Rendered`                                                                                                   | No       | Render a document as a safe HTML fragment.                                                                                                     |
+| `checkCitations`           | `(source: string, resolver: Resolver, offsets?: OffsetUnit) => CheckedCitation[]`                                                                         | No       | Check every citation and digest pin once. The result names withheld targets, so it is for editors only.                                        |
+| `cite`                     | `(address: string, targetSource: string, span: Span, offsets?: OffsetUnit) => string`                                                                     | No       | Write a checked citation such as `[[key@3~0:5:sha256]]`.                                                                                       |
+| `akbPin`                   | `(address: string) => AkbPin \| null`                                                                                                                     | Yes      | Read the pin of a complete AKB address.                                                                                                        |
+| `lookupSubject`            | `(records: readonly SubjectRecord[], subject: string, scope: string) => SubjectLookup`                                                                    | Yes      | Find the current record for a subject. Outdated records never match.                                                                           |
+| `map`                      | `(docs: readonly CorpusDocument[], tokenBudget: number) => string`                                                                                        | Yes      | List the documents and sections of a corpus with their size, hash and link counts, one tab-separated row each. Nothing is checked or withheld. |
+| `readerMap`                | `(docs: readonly CorpusDocument[], tokenBudget: number, resolver: Resolver, options?: DiagnosticsOptions) => Expanded`                                    | No       | Make the map for one reader. Withheld references affect no title, size, hash or count.                                                         |
+| `graph`                    | `(docs: readonly CorpusDocument[], offsets?: OffsetUnit) => LinkGraph`                                                                                    | No       | Build the link graph of a corpus. Nothing is checked or withheld.                                                                              |
+| `readerGraph`              | `(docs: readonly CorpusDocument[], resolver: Resolver) => LinkGraph`                                                                                      | Yes      | Build the link graph for one reader, without withheld edges and targets.                                                                       |
+| `read`                     | `(docs: readonly CorpusDocument[], address: string) => string \| null`                                                                                    | Yes      | Read a document, section, heading or block as written. Nothing is checked.                                                                     |
+| `editSection`              | `(source: string, sectionId: string, newText: string, expectedSha256: string, offsets?: OffsetUnit) => Result<SectionEdit>`                               | No       | Replace a whole section if its hash still matches.                                                                                             |
+| `editBlock`                | `(source: string, blockId: string, newText: string, expectedSha256: string, offsets?: OffsetUnit) => Result<SectionEdit>`                                 | No       | Replace a block if its hash still matches. Identical copies are refused as `ambiguous`. Use `Lmd.editBlockAt` to choose one.                   |
+| `editBlockAt`              | `(source: string, span: Span, newText: string, expectedSha256: string, offsets?: OffsetUnit) => Result<SectionEdit>`                                      | No       | Replace the block at an exact position if its hash still matches.                                                                              |
+| `rewriteReferences`        | `(source: string, mapping: Readonly<Record<string, string>>, options?: RewriteOptions) => Result<Rewrite>`                                                | No       | Replace the local targets of references. All or none are replaced.                                                                             |
+| `editTrackedSection`       | `(ids: BlockIdMap, source: string, sectionId: string, newText: string, expectedSha256: string, offsets?: OffsetUnit) => Result<TrackedEdit<SectionEdit>>` | No       | `Lmd.editSection`, carrying the caller's block ids over the edit.                                                                              |
+| `editTrackedBlock`         | `(ids: BlockIdMap, source: string, id: string, newText: string, expectedSha256: string, offsets?: OffsetUnit) => Result<TrackedEdit<SectionEdit>>`        | No       | Replace the block that has a caller id, and carry all ids over the edit.                                                                       |
+| `rewriteTrackedReferences` | `(ids: BlockIdMap, source: string, mapping: Readonly<Record<string, string>>, options?: RewriteOptions) => Result<TrackedEdit<Rewrite>>`                  | No       | `Lmd.rewriteReferences`, carrying the caller's block ids over the edit.                                                                        |
+| `leaves`                   | `(source: string, ids: BlockIdMap) => Result<Leaf[]>`                                                                                                     | Yes      | Split a revision into leaves.                                                                                                                  |
+| `recordLeaf`               | `(id: string, fields: Readonly<Record<string, JsonValue>>) => Leaf`                                                                                       | Yes      | Create a record leaf.                                                                                                                          |
+| `humanView`                | `(leaves: readonly Leaf[]) => string`                                                                                                                     | Yes      | Join leaves into the Markdown document.                                                                                                        |
+| `agentView`                | `(input: AgentViewInput, options?: AgentViewOptions) => Result<string>`                                                                                   | No       | Emit the compact, editable view for an agent.                                                                                                  |
+| `fromAgentView`            | `(baseSource: string, ids: BlockIdMap, editedView: string, offsets?: OffsetUnit) => Result<TrackedEdit<Rewrite>>`                                         | No       | Apply an edited agent view to the document it was made from.                                                                                   |
+
+## LmdBindings
+
+The WASM exports that `createLmd` needs. Structured values are JSON.
+
+| Property                 | Type                                                                                                                 | Required | Description              |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------ |
+| `lmd_scan`               | `(source: string, offsets: string) => string`                                                                        | Yes      | lmd\_scan                |
+| `lmd_lint`               | `(source: string, offsets: string) => string`                                                                        | Yes      | lmd\_lint                |
+| `lmd_component_manifest` | `(source: string, offsets: string) => string`                                                                        | Yes      | lmd\_component\_manifest |
+| `lmd_expand`             | `(source: string, options: string, ask: Ask) => string`                                                              | Yes      | lmd\_expand              |
+| `lmd_render_html`        | `(source: string, options: string, ask?: Ask) => string`                                                             | No       | lmd\_render\_html        |
+| `lmd_check_citations`    | `(source: string, offsets: string, ask: Ask) => string`                                                              | Yes      | lmd\_check\_citations    |
+| `lmd_cite`               | `(address: string, targetSource: string, span: string, offsets: string) => string`                                   | Yes      | lmd\_cite                |
+| `lmd_akb_pin`            | `(address: string) => string`                                                                                        | Yes      | lmd\_akb\_pin            |
+| `lmd_lookup_subject`     | `(records: string, subject: string, scope: string) => string`                                                        | Yes      | lmd\_lookup\_subject     |
+| `lmd_map`                | `(docs: string, tokenBudget: number) => string`                                                                      | Yes      | lmd\_map                 |
+| `lmd_reader_map`         | `(docs: string, tokenBudget: number, ask: Ask) => string`                                                            | Yes      | lmd\_reader\_map         |
+| `lmd_graph`              | `(docs: string, offsets: string) => string`                                                                          | Yes      | lmd\_graph               |
+| `lmd_reader_graph`       | `(docs: string, ask: Ask) => string`                                                                                 | Yes      | lmd\_reader\_graph       |
+| `lmd_read`               | `(docs: string, address: string) => string \| undefined`                                                             | No       | lmd\_read                |
+| `lmd_edit_section`       | `(source: string, id: string, newText: string, sha256: string, ids: string \| undefined, offsets: string) => string` | No       | lmd\_edit\_section       |
+| `lmd_edit_block`         | `(source: string, id: string, newText: string, sha256: string, ids: string \| undefined, offsets: string) => string` | No       | lmd\_edit\_block         |
+| `lmd_edit_block_at`      | `(source: string, span: string, newText: string, sha256: string, offsets: string) => string`                         | Yes      | lmd\_edit\_block\_at     |
+| `lmd_rewrite_references` | `(source: string, input: string, ids: string \| undefined, offsets: string) => string`                               | No       | lmd\_rewrite\_references |
+| `lmd_leaves`             | `(source: string, ids: string) => string`                                                                            | Yes      | lmd\_leaves              |
+| `lmd_record_leaf`        | `(id: string, fields: string) => string`                                                                             | Yes      | lmd\_record\_leaf        |
+| `lmd_human_view`         | `(leaves: string) => string`                                                                                         | Yes      | lmd\_human\_view         |
+| `lmd_agent_view`         | `(input: string, options: string) => string`                                                                         | Yes      | lmd\_agent\_view         |
+| `lmd_from_agent_view`    | `(source: string, ids: string, view: string, offsets: string) => string`                                             | Yes      | lmd\_from\_agent\_view   |
+
+## InitSource
+
+Where `init` gets the WASM: a URL to fetch, its bytes, or a compiled module. The file is exported as `llmtxt/lmd/web.wasm`.
+
+```typescript
+InitSource
+```
 
 ## PresenceEntry
 
@@ -2734,70 +3403,6 @@ Generic POST /mesh/changeset handler result.  The route handler is framework-agn
 | `status` | `number`                                   | Yes      | HTTP status code to return.                                                |
 | `body`   | `Record<string, unknown>`                  | Yes      | Response body as an object (caller serializes to JSON).                    |
 | `delta`  | `Uint8Array<ArrayBufferLike> \| undefined` | No       | Delta changeset bytes to return in the response body (bidirectional sync). |
-
-## A2AEnvelope
-
-Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
-
-| Property       | Type     | Required | Description                   |
-| -------------- | -------- | -------- | ----------------------------- |
-| `from`         | `string` | Yes      | from                          |
-| `to`           | `string` | Yes      | to                            |
-| `nonce`        | `string` | Yes      | nonce                         |
-| `timestamp_ms` | `number` | Yes      | timestamp\_ms                 |
-| `signature`    | `string` | Yes      | signature                     |
-| `content_type` | `string` | Yes      | content\_type                 |
-| `payload`      | `string` | Yes      | Base64-encoded payload bytes. |
-
-## BuildA2AOptions
-
-Options for building an A2A message.
-
-| Property      | Type                  | Required | Description |
-| ------------- | --------------------- | -------- | ----------- |
-| `from`        | `string`              | Yes      | from        |
-| `to`          | `string`              | Yes      | to          |
-| `payload`     | `unknown`             | Yes      | payload     |
-| `contentType` | `string \| undefined` | No       | contentType |
-| `identity`    | `AgentIdentity`       | Yes      | identity    |
-| `nowMs`       | `number \| undefined` | No       | nowMs       |
-| `nonce`       | `string \| undefined` | No       | nonce       |
-
-## InboxDeliveryResponse
-
-Response from POST /agents/:id/inbox.
-
-| Property       | Type      | Required | Description   |
-| -------------- | --------- | -------- | ------------- |
-| `delivered`    | `boolean` | Yes      | delivered     |
-| `to`           | `string`  | Yes      | to            |
-| `from`         | `string`  | Yes      | from          |
-| `nonce`        | `string`  | Yes      | nonce         |
-| `sig_verified` | `boolean` | Yes      | sig\_verified |
-| `expires_at`   | `number`  | Yes      | expires\_at   |
-
-## InboxMessage
-
-Message in agent inbox response.
-
-| Property      | Type          | Required | Description  |
-| ------------- | ------------- | -------- | ------------ |
-| `id`          | `string`      | Yes      | id           |
-| `from`        | `string`      | Yes      | from         |
-| `to`          | `string`      | Yes      | to           |
-| `envelope`    | `A2AEnvelope` | Yes      | envelope     |
-| `received_at` | `number`      | Yes      | received\_at |
-| `expires_at`  | `number`      | Yes      | expires\_at  |
-| `read`        | `boolean`     | Yes      | read         |
-
-## InboxPollResponse
-
-Response from GET /agents/:id/inbox.
-
-| Property   | Type             | Required | Description |
-| ---------- | ---------------- | -------- | ----------- |
-| `messages` | `InboxMessage[]` | Yes      | messages    |
-| `count`    | `number`         | Yes      | count       |
 
 ## BFTApprovalStatus
 

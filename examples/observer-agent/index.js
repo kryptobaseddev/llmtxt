@@ -62,13 +62,13 @@ Environment:
 
 Examples:
   # Observe with default settings (lenient mode, 5 min)
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc
 
   # Strict mode: exit non-zero if chain breaks detected
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --verify-mode strict
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --verify-mode strict
 
   # Watch specific sections via CRDT WebSocket
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --sections "introduction,summary"
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --sections "introduction,summary"
 `);
   process.exit(0);
 }

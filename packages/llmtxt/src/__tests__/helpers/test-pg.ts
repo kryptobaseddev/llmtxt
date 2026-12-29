@@ -5,8 +5,8 @@
  *  - Reads DATABASE_URL_PG env var. If absent, exports a factory that returns
  *    a skip sentinel so the caller can skip the Postgres run gracefully.
  *  - When the env var IS set, creates an isolated schema per test suite run
- *    (test_<random>), applies the contract fixtures,
- *    then instantiates a PostgresBackend with injected schema + stub Wave B/C deps.
+ *    (test_<random>), applies the contract fixtures, then injects the schema
+ *    and stub dependencies into a PostgresBackend.
  *  - Returns a cleanup function that drops the isolated schema after the suite.
  *
  * The returned backend is wrapped in PgContractAdapter so it satisfies the
@@ -15,29 +15,26 @@
  *   - Returned Document objects are normalised to the Backend.Document shape.
  *
  * Usage:
- *   import { makePgBackendFactory, PG_AVAILABLE } from './helpers/test-pg.js';
+ *   import { createPgBackend, PG_AVAILABLE } from './helpers/test-pg.js';
  *   if (PG_AVAILABLE) {
- *     runContractSuite('PostgresBackend', makePgBackendFactory());
+ *     const { adapter, cleanup } = await createPgBackend();
  *   }
  */
 
-import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { Backend, Document, CreateDocumentParams, ListResult } from '../../core/backend.js';
 import { PostgresBackend } from '../../pg/pg-backend.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-const PG_FIXTURES = path.resolve(__dirname, '../../../test/pg');
+const PG_FIXTURES = new URL('../../../test/pg/', import.meta.url);
+const PG_SCHEMA = new URL('schema-pg.ts', PG_FIXTURES).href;
 const MIGRATION_SQL_PATHS = [
-  path.join(PG_FIXTURES, '20260415210842_swift_roland_deschain.sql'),
-  path.join(PG_FIXTURES, '20260415235846_square_sentinel.sql'),
-  path.join(PG_FIXTURES, '20260416000001_w1_constraints.sql'),
-  path.join(PG_FIXTURES, '20260416000002_event_seq_counter.sql'),
-  path.join(PG_FIXTURES, '20260416021212_natural_shiva.sql'),
-  path.join(PG_FIXTURES, '20260416030000_w3_bft_a2a_inbox.sql'),
+  new URL('20260415210842_swift_roland_deschain.sql', PG_FIXTURES),
+  new URL('20260415235846_square_sentinel.sql', PG_FIXTURES),
+  new URL('20260416000001_w1_constraints.sql', PG_FIXTURES),
+  new URL('20260416000002_event_seq_counter.sql', PG_FIXTURES),
+  new URL('20260416021212_natural_shiva.sql', PG_FIXTURES),
+  new URL('20260416030000_w3_bft_a2a_inbox.sql', PG_FIXTURES),
 ];
 
 // ── Availability sentinel ──────────────────────────────────────────────────
@@ -53,7 +50,7 @@ export const PG_AVAILABLE = Boolean(process.env.DATABASE_URL_PG);
 // table) can operate.
 //
 // appendDocumentEventStub: performs the atomic seq counter increment and inserts
-// an event row directly. This contract covers round-tripping, not hashing.
+// an event row directly to verify the event round-trip.
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function appendDocumentEventStub(
@@ -86,9 +83,7 @@ async function appendDocumentEventStub(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { eq, desc, sql: ormSql } = (await import('drizzle-orm' as any)) as any;
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schemaPg = (await import(pathToFileURL(path.join(PG_FIXTURES, 'schema-pg.ts')).href as any)) as any;
-  const { documentEvents, documents } = schemaPg;
+  const { documentEvents, documents } = await import(PG_SCHEMA);
 
   // Atomically increment seq counter on the documents row (keyed by slug or id)
   // Try slug first, then id.
@@ -1002,9 +997,7 @@ export async function createPgBackend(): Promise<PgBackendHandle> {
     }
   }
 
-  // Import schema-pg dynamically (avoids cross-package static import during build)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schemaPg = (await import(pathToFileURL(path.join(PG_FIXTURES, 'schema-pg.ts')).href as any)) as any;
+  const schemaPg = await import(PG_SCHEMA);
 
   // Create PostgresBackend with the suite connection string
   const inner = new PostgresBackend({

@@ -1,7 +1,7 @@
 ---
 name: SKILL-llmtxt
 description: >
-  Primitives and SDK for LLM agent content workflows: compression, patching, progressive disclosure, signed URLs, collaborative document lifecycle, and retrieval planning Use when: (1) running llmtxt CLI commands, (2) calling its 173 API functions, (3) configuring llmtxt, (4) understanding its 282 type definitions, (5) working with its 39 classes, (6) user mentions "llm", "agent", "compression", "content", "patch", (7) user mentions "llmtxt" or asks about its API.
+  Primitives and SDK for LLM agent content workflows: compression, patching, progressive disclosure, signed URLs, collaborative document lifecycle, and retrieval planning Use when: (1) running llmtxt CLI commands, (2) calling its 176 API functions, (3) configuring llmtxt, (4) understanding its 338 type definitions, (5) working with its 39 classes, (6) user mentions "llm", "agent", "compression", "content", "patch", (7) user mentions "llmtxt" or asks about its API.
 ---
 
 # llmtxt
@@ -37,7 +37,7 @@ npx llmtxt --help
 | `hashContent()` |  |
 | `hashBlob()` | Compute SHA-256 hash of raw binary data. Returns a lowercase hex string (64 characters).  Use this for blob content-addressing — mirrors crates/llmtxt-core::hash_blob. Prefer this over node:crypto createHash (SSOT rule — see docs/SSOT.md). |
 | `calculateTokens()` |  |
-| ... | 158 more — see API reference |
+| ... | 161 more — see API reference |
 
 ## Configuration
 
@@ -74,6 +74,7 @@ See [references/CONFIGURATION.md](references/CONFIGURATION.md) for full details.
 - `parseImportFile()` throws: ExportError HASH_MISMATCH when frontmatter content_hash does not   match the actual body SHA-256.
 - `validateBlobName()` throws: `BlobNameInvalidError` on violation
 - `createBackend()` throws: `TopologyConfigError` when config is invalid.
+- `init()` throws: If the WASM cannot be fetched, compiled or instantiated.
 
 ## Key Types
 

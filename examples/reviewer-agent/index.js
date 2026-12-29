@@ -68,7 +68,7 @@ Environment:
   LLMTXT_API_BASE    API base URL (required)
 
 Example:
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --review-rules ./rules.json
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --review-rules ./rules.json
 `);
   process.exit(0);
 }
