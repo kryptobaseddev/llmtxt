@@ -151,18 +151,23 @@ builds the root Dockerfile, loads the bindings inside the final image and
 checks its exports and binary hash against the SDK test input.
 
 If the rebuild differs, check the diff and download `llmtxt-wasm` from the
-**CI** run for that PR revision. Use the Linux build for commits because local
-toolchains and paths can change the bytes. From a clean checkout of that PR,
-replace the generated files, review them and push the fix to the PR branch.
+**CI** run for that PR revision. Use the pinned CI build for commits because
+runner versions and build paths can change the bytes. Start with a clean
+checkout of that PR and review the replacement files.
 
 ```bash
 # RUN_ID is the number after /actions/runs/ in the CI URL.
-rebuilt=$(mktemp -d)
-gh run download "$RUN_ID" -n llmtxt-wasm -D "$rebuilt" &&
+rebuilt=$(mktemp -d) &&
+  gh run download "$RUN_ID" -n llmtxt-wasm -D "$rebuilt" &&
   git rm -r packages/llmtxt/wasm &&
   mv "$rebuilt" packages/llmtxt/wasm &&
   git add -A packages/llmtxt/wasm
 git diff --cached --stat
+```
+
+Once the staged files match the downloaded artifact, commit them on the PR branch.
+
+```bash
 git commit -m "Refresh the verified WASM package"
 git push
 ```

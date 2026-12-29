@@ -102,7 +102,9 @@ jobs:
         # DATABASE_URL_PG is set above via job-level env so both backends run.
         # LocalBackend always runs; PostgresBackend runs via the service container.
         working-directory: packages/llmtxt
-        run: pnpm run test
+        run: |
+          sha256sum wasm/llmtxt_core_bg.wasm
+          pnpm run test
 
       - name: Lint (backend)
         working-directory: apps/backend
