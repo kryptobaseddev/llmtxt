@@ -22,6 +22,7 @@
 
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import './helpers/test-redis.js';
 
 import {
   validateScratchpadRedis,
@@ -234,10 +235,7 @@ if (HAS_REAL_REDIS) {
 
     it('stream TTL is set after publishScratchpad', async () => {
       const { redisPublisher } = await import('../lib/redis.js');
-      if (!redisPublisher) {
-        assert.ok(true, 'Skipped: no redisPublisher available');
-        return;
-      }
+      assert.ok(redisPublisher, 'Redis integration requires a connected publisher');
 
       // Allow the expire command issued by publishScratchpad to propagate.
       await new Promise<void>((resolve) => setTimeout(resolve, 50));

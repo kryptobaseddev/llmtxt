@@ -464,7 +464,6 @@ pub fn semantic_consensus(reviews_json: &str, threshold: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::EPSILON;
 
     // ── cosine_similarity ─────────────────────────────────────────
 
@@ -473,7 +472,7 @@ mod tests {
         let v = vec![1.0, 2.0, 3.0];
         let sim = cosine_similarity(&v, &v);
         assert!(
-            (sim - 1.0).abs() < EPSILON,
+            (sim - 1.0).abs() < f64::EPSILON,
             "identical vectors → 1.0, got {sim}"
         );
     }
@@ -483,7 +482,10 @@ mod tests {
         let a = vec![1.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0];
         let sim = cosine_similarity(&a, &b);
-        assert!(sim.abs() < EPSILON, "orthogonal vectors → 0.0, got {sim}");
+        assert!(
+            sim.abs() < f64::EPSILON,
+            "orthogonal vectors → 0.0, got {sim}"
+        );
     }
 
     #[test]
@@ -492,7 +494,7 @@ mod tests {
         let b = vec![-1.0, 0.0];
         let sim = cosine_similarity(&a, &b);
         assert!(
-            (sim - (-1.0)).abs() < EPSILON,
+            (sim - (-1.0)).abs() < f64::EPSILON,
             "opposite vectors → -1.0, got {sim}"
         );
     }

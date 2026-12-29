@@ -119,14 +119,13 @@ export async function withRlsContext<
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const txAny = tx as any;
 
-      // Inject session GUCs.  `SET LOCAL` is transaction-scoped; when the
-      // transaction ends (commit or rollback) the variables are cleared.
-      await txAny.execute(sql`SET LOCAL "app.current_user_id" = ${userId}`);
-      await txAny.execute(sql`SET LOCAL "app.current_org_ids" = ${orgIds}`);
-      await txAny.execute(sql`SET LOCAL "app.current_role" = ${role}`);
-      await txAny.execute(
-        sql`SET LOCAL "app.is_admin" = ${isAdmin ? 'true' : 'false'}`,
-      );
+      // SET LOCAL rejects bind parameters. set_config(..., true) has the same transaction scope.
+      await txAny.execute(sql`
+        SELECT set_config('app.current_user_id', ${userId}, true),
+               set_config('app.current_org_ids', ${orgIds}, true),
+               set_config('app.current_role', ${role}, true),
+               set_config('app.is_admin', ${isAdmin ? 'true' : 'false'}, true)
+      `);
 
       return fn(tx);
     },
