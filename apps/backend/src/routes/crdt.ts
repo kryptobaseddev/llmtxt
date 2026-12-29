@@ -33,6 +33,8 @@
  */
 
 import type { FastifyInstance } from 'fastify';
+import { PendingCrdtUpdate } from '../crdt/persistence.js';
+import { crdt_state_vector } from '../crdt/primitives.js';
 import { requireAuth } from '../middleware/auth.js';
 import { publishCrdtUpdate } from '../realtime/redis-pubsub.js';
 
@@ -163,12 +165,21 @@ export async function crdtRoutes(app: FastifyInstance): Promise<void> {
       }
 
       // Apply update via backendCore (persist + merge)
-      const newState = await request.server.backendCore.applyCrdtUpdate({
-        documentId: slug,
-        sectionKey: sid,
-        updateBase64,
-        agentId: request.user!.id,
-      });
+      let newState;
+      try {
+        newState = await request.server.backendCore.applyCrdtUpdate({
+          documentId: slug,
+          sectionKey: sid,
+          updateBase64,
+          agentId: request.user!.id,
+        });
+      } catch (err) {
+        if (!(err instanceof PendingCrdtUpdate)) throw err;
+        return reply.status(409).send({
+          error: 'missing_crdt_dependencies',
+          stateVectorBase64: crdt_state_vector(err.state).toString('base64'),
+        });
+      }
 
       // Publish via pub/sub for cross-instance delivery (T199) — transport concern
       await publishCrdtUpdate(slug, sid, updateBlob).catch((err: unknown) => {

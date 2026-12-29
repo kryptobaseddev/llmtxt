@@ -12,15 +12,14 @@
  * - Applying the same update twice is idempotent (Loro guarantee).
  * - If the DB write fails, the caller must close the WS with code 4500.
  *
- * Only active in Postgres mode. SQLite falls back to a simpler path
- * (single INSERT without advisory lock — concurrency is not needed for
- * single-writer SQLite mode).
+ * SQLite serializes writers and compaction via synchronous BEGIN IMMEDIATE.
+ * A missing dependency defers application, never persistence of the original update.
  */
 
-import { db, dbDriver } from '../db/index.js';
-import { pgSchema } from '../db/index.js';
+import { db, dbDriver, pgSchema, schema, sqliteSchema } from '../db/index.js';
 import { sql, eq, and } from 'drizzle-orm';
-import { crdt_apply_update } from './primitives.js';
+import { crdt_apply_update, crdt_new_doc } from './primitives.js';
+import { missingDependencies, reportPending } from './replay.js';
 
 // ── Lock helpers ─────────────────────────────────────────────────────────────
 
@@ -45,6 +44,22 @@ function lockId(documentId: string, sectionId: string): bigint {
 export interface PersistResult {
   seq: bigint;
   newState: Buffer;
+}
+
+// Thrown only after the transaction commits the original bytes for later replay.
+export class PendingCrdtUpdate extends Error {
+  constructor(readonly state: Buffer) {
+    super('CRDT update retained pending missing dependencies');
+  }
+}
+
+function applyOrDefer(current: Buffer, update: Buffer) {
+  try {
+    return { newState: crdt_apply_update(current, update), pending: false };
+  } catch (err) {
+    if (!missingDependencies(err)) throw err;
+    return { newState: current.length ? current : crdt_new_doc(), pending: true };
+  }
 }
 
 // ── Core: persist a single CRDT update ──────────────────────────────────────
@@ -72,10 +87,13 @@ export async function persistCrdtUpdate(
   updateBlob: Buffer,
   clientId: string,
 ): Promise<PersistResult> {
-  if (dbDriver === 'postgres') {
-    return persistCrdtUpdatePg(documentId, sectionId, updateBlob, clientId);
+  const persist = dbDriver === 'postgres' ? persistCrdtUpdatePg : persistCrdtUpdateSqlite;
+  const { seq, newState, pending } = await persist(documentId, sectionId, updateBlob, clientId);
+  if (pending) {
+    reportPending(documentId, sectionId, 1);
+    throw new PendingCrdtUpdate(newState);
   }
-  return persistCrdtUpdateSqlite(documentId, sectionId, updateBlob, clientId);
+  return { seq, newState };
 }
 
 // ── Postgres path ─────────────────────────────────────────────────────────────
@@ -85,7 +103,7 @@ async function persistCrdtUpdatePg(
   sectionId: string,
   updateBlob: Buffer,
   clientId: string,
-): Promise<PersistResult> {
+): Promise<PersistResult & { pending: boolean }> {
   const lid = lockId(documentId, sectionId);
 
   // We need raw postgres to run the transaction with advisory lock.
@@ -121,7 +139,7 @@ async function persistCrdtUpdatePg(
     const currentClock: number = stateRows.length > 0 ? stateRows[0].clock : 0;
 
     // 4. Derive new state
-    const newState = crdt_apply_update(currentState, updateBlob);
+    const { newState, pending } = applyOrDefer(currentState, updateBlob);
 
     // 5. INSERT into section_crdt_updates
     await tx.insert(pgSchema.sectionCrdtUpdates).values({
@@ -151,10 +169,10 @@ async function persistCrdtUpdatePg(
         },
       });
 
-    return { seq: nextSeq, newState };
+    return { seq: nextSeq, newState, pending };
   });
 
-  return result as PersistResult;
+  return result;
 }
 
 // ── SQLite path (single-writer, no advisory locks needed) ────────────────────
@@ -164,60 +182,27 @@ async function persistCrdtUpdateSqlite(
   sectionId: string,
   updateBlob: Buffer,
   clientId: string,
-): Promise<PersistResult> {
-  // Load current state
-  const stateRows = await db
-    .select({ crdtState: pgSchema.sectionCrdtStates.crdtState, clock: pgSchema.sectionCrdtStates.clock })
-    .from(pgSchema.sectionCrdtStates)
-    .where(
-      and(
-        eq(pgSchema.sectionCrdtStates.documentId, documentId),
-        eq(pgSchema.sectionCrdtStates.sectionId, sectionId),
-      ),
-    )
-    .limit(1);
+): Promise<PersistResult & { pending: boolean }> {
+  const { sectionCrdtStates: states, sectionCrdtUpdates: updates } = sqliteSchema;
+  return db.transaction((tx: typeof db) => {
+    const current = tx.select({ crdtState: states.crdtState, clock: states.clock })
+      .from(states)
+      .where(and(eq(states.documentId, documentId), eq(states.sectionId, sectionId))).get();
+    const { seq } = tx.select({ seq: sql<number>`coalesce(max(${updates.seq}), 0) + 1` })
+      .from(updates)
+      .where(and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId))).get();
+    const { newState, pending } = applyOrDefer(current?.crdtState ?? Buffer.alloc(0), updateBlob);
 
-  const currentState: Buffer = stateRows.length > 0 ? stateRows[0].crdtState : Buffer.alloc(0);
-  const currentClock: number = stateRows.length > 0 ? stateRows[0].clock : 0;
+    const now = Date.now();
+    tx.insert(updates).values({
+      id: crypto.randomUUID(), documentId, sectionId, updateBlob, clientId, seq, createdAt: now,
+    }).run();
 
-  // Compute seq
-  const seqResult = await db.execute(sql`
-    SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-    FROM section_crdt_updates
-    WHERE document_id = ${documentId} AND section_id = ${sectionId}
-  `);
-  const rows = seqResult as unknown as Array<Record<string, number | string>>;
-  const nextSeq = BigInt(rows[0]?.['next_seq'] ?? 1);
-
-  const newState = crdt_apply_update(currentState, updateBlob);
-
-  await db.insert(pgSchema.sectionCrdtUpdates).values({
-    documentId,
-    sectionId,
-    updateBlob,
-    clientId,
-    seq: nextSeq,
-  });
-
-  await db
-    .insert(pgSchema.sectionCrdtStates)
-    .values({
-      documentId,
-      sectionId,
-      clock: currentClock + 1,
-      crdtState: newState,
-      updatedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: [pgSchema.sectionCrdtStates.documentId, pgSchema.sectionCrdtStates.sectionId],
-      set: {
-        crdtState: newState,
-        clock: currentClock + 1,
-        updatedAt: new Date(),
-      },
-    });
-
-  return { seq: nextSeq, newState };
+    const state = { crdtState: newState, clock: (current?.clock ?? 0) + 1, updatedAt: now };
+    tx.insert(states).values({ documentId, sectionId, ...state })
+      .onConflictDoUpdate({ target: [states.documentId, states.sectionId], set: state }).run();
+    return { seq: BigInt(seq), newState, pending };
+  }, { behavior: 'immediate' });
 }
 
 // ── Load current state ────────────────────────────────────────────────────────
@@ -230,23 +215,16 @@ export async function loadSectionState(
   documentId: string,
   sectionId: string,
 ): Promise<{ crdtState: Buffer; clock: number; updatedAt: Date | null } | null> {
-  const rows = await db
-    .select({
-      crdtState: pgSchema.sectionCrdtStates.crdtState,
-      clock: pgSchema.sectionCrdtStates.clock,
-      updatedAt: pgSchema.sectionCrdtStates.updatedAt,
-    })
-    .from(pgSchema.sectionCrdtStates)
-    .where(
-      and(
-        eq(pgSchema.sectionCrdtStates.documentId, documentId),
-        eq(pgSchema.sectionCrdtStates.sectionId, sectionId),
-      ),
-    )
-    .limit(1);
-
-  if (rows.length === 0) return null;
-  return { crdtState: rows[0].crdtState, clock: rows[0].clock, updatedAt: rows[0].updatedAt };
+  const states = schema.sectionCrdtStates;
+  const [row] = await db.select({
+    crdtState: states.crdtState, clock: states.clock, updatedAt: states.updatedAt,
+  }).from(states)
+    .where(and(eq(states.documentId, documentId), eq(states.sectionId, sectionId))).limit(1);
+  if (!row) return null;
+  return {
+    crdtState: Buffer.from(row.crdtState), clock: row.clock,
+    updatedAt: row.updatedAt == null ? null : new Date(row.updatedAt),
+  };
 }
 
 /**
@@ -257,16 +235,9 @@ export async function loadPendingUpdates(
   documentId: string,
   sectionId: string,
 ): Promise<Buffer[]> {
-  const rows = await db
-    .select({ updateBlob: pgSchema.sectionCrdtUpdates.updateBlob })
-    .from(pgSchema.sectionCrdtUpdates)
-    .where(
-      and(
-        eq(pgSchema.sectionCrdtUpdates.documentId, documentId),
-        eq(pgSchema.sectionCrdtUpdates.sectionId, sectionId),
-      ),
-    )
-    .orderBy(pgSchema.sectionCrdtUpdates.seq);
-
-  return (rows as Array<{ updateBlob: Buffer }>).map((r) => r.updateBlob);
+  const updates = schema.sectionCrdtUpdates;
+  const rows = await db.select({ updateBlob: updates.updateBlob }).from(updates)
+    .where(and(eq(updates.documentId, documentId), eq(updates.sectionId, sectionId)))
+    .orderBy(updates.seq);
+  return rows.map((row: { updateBlob: Buffer }) => Buffer.from(row.updateBlob));
 }

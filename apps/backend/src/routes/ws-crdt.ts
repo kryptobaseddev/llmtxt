@@ -22,8 +22,8 @@
  *     cross-protocol acceptance by legacy clients (0x00 = Yjs SyncStep1,
  *     which MUST be rejected).
  *
- *       0x01 = SyncStep1  (client → server: Loro VersionVector bytes)
- *       0x02 = SyncStep2  (server → client: Loro ExportMode::Updates blob)
+ *       0x01 = SyncStep1  (both directions: Loro VersionVector bytes)
+ *       0x02 = SyncStep2  (both directions: Loro ExportMode::Updates blob)
  *       0x03 = Update     (client → server: incremental Loro update blob)
  *       0x04 = AwarenessRelay (raw relay, unchanged from T256)
  *
@@ -58,9 +58,10 @@
 
 import type { FastifyInstance } from "fastify";
 import { auth } from "../auth.js";
-import { loadPendingUpdates } from "../crdt/persistence.js";
+import { loadPendingUpdates, loadSectionState, PendingCrdtUpdate } from "../crdt/persistence.js";
+import { compactSection } from "../crdt/compaction.js";
+import { replayUpdates } from "../crdt/replay.js";
 import {
-	crdt_apply_update,
 	crdt_diff_update,
 	crdt_encode_state_as_update,
 	crdt_state_vector,
@@ -76,14 +77,14 @@ import { shutdownCoordinator } from "../lib/shutdown.js";
 // ── Protocol constants (Loro framing, spec P1 §3.2) ───────────────────────────
 
 /**
- * SyncStep1: client → server.
+ * SyncStep1: either peer may advertise its version.
  * Payload: Loro VersionVector bytes (from crdt_state_vector).
  * NOT the Y.js state vector — incompatible format.
  */
 const SYNC_STEP_1 = 0x01;
 
 /**
- * SyncStep2: server → client.
+ * SyncStep2: a peer supplies operations missing from the advertised version.
  * Payload: Loro ExportMode::Updates blob computed via crdt_diff_update.
  */
 const SYNC_STEP_2 = 0x02;
@@ -362,21 +363,13 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 			// they don't own and receive live delta updates via the fanout mechanism.
 
 			// ── Load section state via backendCore ────────────────────────────────
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			let serverState: Buffer = Buffer.alloc(0) as any;
-
 			const crdtState = await app.backendCore.getCrdtState(slug, sid);
-			if (crdtState) {
-				serverState = Buffer.from(crdtState.snapshotBase64, "base64");
-			}
-
-			// Apply any pending updates (section_crdt_updates not yet compacted).
-			// These represent updates written after the last compaction snapshot.
-			const pendingUpdates = await loadPendingUpdates(slug, sid);
-			for (const upd of pendingUpdates) {
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				serverState = crdt_apply_update(serverState, Buffer.from(upd)) as any;
-			}
+			const rows = (await loadPendingUpdates(slug, sid)).map(updateBlob => ({ updateBlob }));
+			const replay = replayUpdates(
+				slug, sid, Buffer.from(crdtState?.snapshotBase64 ?? "", "base64"), rows,
+			);
+			let serverState = replay.state;
+			let needsRecovery = replay.applied.length < rows.length;
 
 			// ── Register session ───────────────────────────────────────────────────
 			const sessionEntry: SessionEntry = {
@@ -425,8 +418,7 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 
 			// ── Send SyncStep1: server's Loro VersionVector ────────────────────────
 			// Per spec P1 §3.2: on connect, server sends 0x01 | VersionVector bytes.
-			// Client responds with 0x01 | its own VersionVector, then server sends
-			// 0x02 | diff.
+			// A writer holding missing operations can reply with a SyncStep2 diff.
 			const serverVv = crdt_state_vector(serverState);
 			socket.send(framed(SYNC_STEP_1, serverVv));
 
@@ -450,8 +442,8 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 					// crdt_diff_update handles empty payload as "give me everything".
 					const diff = crdt_diff_update(serverState, payload);
 					socket.send(framed(SYNC_STEP_2, diff));
-				} else if (msgType === MSG_UPDATE) {
-					// Client sent an incremental Loro update blob.
+				} else if (msgType === MSG_UPDATE || msgType === SYNC_STEP_2) {
+					if (!payload.length) return;
 					if (!canWrite) {
 						// Viewer sent an update — silently drop or close
 						socket.send(
@@ -467,17 +459,30 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 					}
 
 					// Persist BEFORE broadcast via backendCore (T203 AC #1)
-					let newCrdtState: Awaited<
-						ReturnType<typeof app.backendCore.applyCrdtUpdate>
-					>;
+					let broadcast = payload;
 					try {
-						newCrdtState = await app.backendCore.applyCrdtUpdate({
+						const newCrdtState = await app.backendCore.applyCrdtUpdate({
 							documentId: slug,
 							sectionKey: sid,
 							updateBase64: payload.toString("base64"),
 							agentId: user.id,
 						});
+						serverState = Buffer.from(newCrdtState.snapshotBase64, "base64");
+						if (needsRecovery) {
+							// Retry the retained rows under the section lock before fanout.
+							await compactSection(slug, sid);
+							const healed = await loadSectionState(slug, sid);
+							if (!healed) throw new Error("Missing CRDT state after recovery");
+							serverState = healed.crdtState;
+							needsRecovery = healed.clock > 0;
+							broadcast = Buffer.from(serverState);
+						}
 					} catch (err) {
+						if (err instanceof PendingCrdtUpdate) {
+							needsRecovery = true;
+							socket.send(framed(SYNC_STEP_1, crdt_state_vector(err.state)));
+							return;
+						}
 						// DB write failed — close connection with 4500 (T203 AC #3)
 						app.log.error(
 							{ err },
@@ -500,26 +505,15 @@ export async function wsCrdtRoutes(app: FastifyInstance): Promise<void> {
 						return;
 					}
 
-					// Update in-memory state from the persisted snapshot
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					serverState = Buffer.from(
-						newCrdtState.snapshotBase64,
-						"base64",
-					) as any;
-
-					// Broadcast to other local sessions
-					broadcastLocal(slug, sid, payload, user.id);
+					broadcastLocal(slug, sid, broadcast, user.id);
 
 					// Publish to Redis/EventEmitter for cross-instance delivery (T199)
-					await publishCrdtUpdate(slug, sid, payload).catch((err: unknown) => {
+					await publishCrdtUpdate(slug, sid, broadcast).catch((err: unknown) => {
 						app.log.error(
 							{ err },
 							"[ws-crdt] pubsub publish failed (non-fatal)",
 						);
 					});
-				} else if (msgType === SYNC_STEP_2) {
-					// Server never expects SyncStep2 (0x02) from client in this protocol.
-					// Ignore silently.
 				} else if (msgType === MSG_AWARENESS_RELAY) {
 					// Awareness message (0x04): relay raw bytes to all other peers.
 					// Update presence registry (no server-side awareness decode).
@@ -571,12 +565,10 @@ async function triggerCompactionIfNeeded(
 
 		// Check compaction threshold via raw schema query — backendCore.getCrdtState
 		// doesn't expose clock. We load it directly from the persistence helper.
-		const { loadSectionState } = await import("../crdt/persistence.js");
 		const stateRow = await loadSectionState(documentId, sectionId);
 		if (!stateRow || stateRow.clock < CRDT_COMPACT_THRESHOLD) return;
 
 		// Trigger compaction for this specific section
-		const { compactSection } = await import("../crdt/compaction.js");
 		await compactSection(documentId, sectionId);
 	} catch (err) {
 		console.error("[ws-crdt] compaction trigger failed:", err);

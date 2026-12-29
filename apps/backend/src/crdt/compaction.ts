@@ -16,7 +16,7 @@
 
 import { and, eq, inArray, lt, sql } from 'drizzle-orm';
 import { db, dbDriver, pgSchema, sqliteSchema } from '../db/index.js';
-import { crdt_merge_updates } from './primitives.js';
+import { replayUpdates } from './replay.js';
 
 /** FNV-1a derived advisory lock id — mirrors the one in persistence.ts */
 function lockId(documentId: string, sectionId: string): bigint {
@@ -34,11 +34,6 @@ export const CRDT_COMPACT_THRESHOLD = parseInt(process.env.CRDT_COMPACT_THRESHOL
 export const CRDT_COMPACT_IDLE_MS = parseInt(process.env.CRDT_COMPACT_IDLE_MS ?? '30000', 10);
 
 type UpdateRow = { id: string; updateBlob: Buffer };
-
-function mergeRows(base: Buffer, rows: UpdateRow[]): Buffer {
-  // The SDK verifies the exported version vector covers the base and every row.
-  return crdt_merge_updates(rows.map((row) => row.updateBlob), base);
-}
 
 function checkStored(row: { crdtState: Buffer } | undefined, merged: Buffer): void {
   if (!row || !merged.equals(row.crdtState)) {
@@ -79,15 +74,17 @@ export async function compactSection(
       return 0;
     }
 
-    const merged = mergeRows(state.crdtState, rows);
+    const { state: merged, applied } = replayUpdates(documentId, sectionId, state.crdtState, rows);
+    if (!applied.length) return 0;
+    const clock = beforeSeq === undefined ? rows.length - applied.length : undefined;
     const [stored] = await tx.update(states)
-      .set({ crdtState: merged, clock: beforeSeq === undefined ? 0 : undefined, updatedAt: new Date() })
+      .set({ crdtState: merged, clock, updatedAt: new Date() })
       .where(section)
       .returning({ crdtState: states.crdtState });
     checkStored(stored, merged);
 
     const deleted = await tx.delete(updates)
-      .where(inArray(updates.id, rows.map((row) => row.id)))
+      .where(inArray(updates.id, applied.map((row) => row.id)))
       .returning({ id: updates.id });
     return deleted.length;
   });
@@ -111,13 +108,15 @@ function compactSectionSqlite(documentId: string, sectionId: string, beforeSeq?:
       .orderBy(updates.seq).all();
     if (!rows.length) return 0;
 
-    const merged = mergeRows(state.crdtState, rows);
+    const { state: merged, applied } = replayUpdates(documentId, sectionId, state.crdtState, rows);
+    if (!applied.length) return 0;
+    const clock = beforeSeq === undefined ? rows.length - applied.length : undefined;
     const stored = tx.update(states)
-      .set({ crdtState: merged, clock: beforeSeq === undefined ? 0 : undefined, updatedAt: Date.now() })
+      .set({ crdtState: merged, clock, updatedAt: Date.now() })
       .where(section)
       .returning({ crdtState: states.crdtState }).get();
     checkStored(stored, merged);
 
-    return tx.delete(updates).where(inArray(updates.id, rows.map((row) => row.id))).run().changes;
+    return tx.delete(updates).where(inArray(updates.id, applied.map((row) => row.id))).run().changes;
   }, { behavior: 'immediate' });
 }

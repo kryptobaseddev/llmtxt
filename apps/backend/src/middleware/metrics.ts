@@ -59,6 +59,11 @@ export const httpRequestsTotal = new Counter({
 
 // ─── Domain event counters (SPEC-T145 §7.3) ──────────────────────────────���───
 
+export const crdtPendingTotal = new Counter({
+  name: 'llmtxt_crdt_pending_observations_total',
+  help: 'CRDT updates observed with missing dependencies, including retries',
+});
+
 /** Incremented when a document is created successfully. */
 export const documentCreatedTotal = new Counter({
   name: 'llmtxt_document_created_total',
