@@ -268,7 +268,7 @@ def main():
         ])
     if lmd_ver:
         lines.append(
-            f"**Exhaustive `read_address` LMD Section Verification (`cleo-full`)**: `{lmd_ver.get('sections_checked', 0):,}` sections across `{lmd_ver.get('documents_checked', 0):,}` UTF-8 documents verified byte-for-byte and SHA-256 identical to `lmd::scan(text).sections` (`all_exact_match={lmd_ver.get('all_exact_match')}`, `{lmd_ver.get('elapsed_ms')} ms`)."
+            f"**LMD section verification (`cleo-full`)** compared `read_address` bytes and SHA-256 digests against an independent splitter for `{lmd_ver.get('sections_checked', 0):,}` sections across `{lmd_ver.get('documents_checked', 0):,}` UTF-8 documents (`all_exact_match={lmd_ver.get('all_exact_match')}`, `{lmd_ver.get('elapsed_ms')} ms`)."
         )
 
     lines.extend([

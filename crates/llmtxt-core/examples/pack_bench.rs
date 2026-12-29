@@ -1566,9 +1566,12 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let search_exact = got_hits == expected_hits;
 
     let t_map = Instant::now();
-    let ent_map = entry(&web_def, 4_096, false, None);
-    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let ent_map = entry(&web_def, &reader, 4_096, false, None);
+    let cmap_4k = corpus_map(&web_def, &reader, 4_096, false, None);
     let map_build_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+    if let Some(error) = ent_map.error.or(cmap_4k.error) {
+        return Err(error);
+    }
 
     let pack_plus_def_sqlite = flat1000.len() + sqlite_def_bytes as usize;
     let pack_plus_in_pack = flat1000.len() + in_pack_index_delta;
@@ -1787,9 +1790,12 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t_map = Instant::now();
-    let ent_map = entry(&web_def, 4_096, false, None);
-    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let ent_map = entry(&web_def, &reader, 4_096, false, None);
+    let cmap_4k = corpus_map(&web_def, &reader, 4_096, false, None);
     let map_build_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+    if let Some(error) = ent_map.error.or(cmap_4k.error) {
+        return Err(error);
+    }
 
     let pack_plus_def_sqlite = flat10k.len() + sqlite_def_bytes as usize;
     let pack_plus_in_pack = flat10k.len() + in_pack_index_delta;
@@ -1832,12 +1838,46 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     }))
 }
 
+// Independent of LMD parsing: a raw LF followed by "## " starts a section, even in a fence.
 fn expected_sections(text: &str) -> Vec<(String, &str)> {
-    llmtxt_core::lmd::scan(text)
-        .sections
-        .into_iter()
-        .map(|sec| (sec.id.to_string(), &text[sec.span]))
-        .collect()
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let word = GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
+    let mut counts = HashMap::new();
+    let mut sections = Vec::new();
+    let mut start = 0;
+    for end in text
+        .match_indices("\n## ")
+        .map(|(i, _)| i + 1)
+        .chain([text.len()])
+    {
+        let section = &text[start..end];
+        let id = if let Some(rest) = section.strip_prefix("## ") {
+            let slug = rest
+                .split('\n')
+                .next()
+                .unwrap()
+                .to_lowercase()
+                .split(|ch| !word.contains(categories.get(ch)))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let count = counts.entry(slug.clone()).or_insert(0usize);
+            *count += 1;
+            if *count == 1 {
+                format!("h-{slug}")
+            } else {
+                format!("h-{slug}~{count}")
+            }
+        } else {
+            "s0".to_string()
+        };
+        sections.push((id, section));
+        start = end;
+    }
+    sections
 }
 
 fn verify_sections(
@@ -2071,8 +2111,7 @@ fn run_atlas_public_bench(
 
     let mut reader = PackReader::from_tables(tables).map_err(|e| e.to_string())?;
 
-    // Exhaustive T876 AC2 verification on EVERY section of EVERY UTF-8 document in the public corpus:
-    // `read_address` must return the EXACT bytes and SHA-256 of `llmtxt_core::lmd::scan(text).sections`.
+    // Verify every UTF-8 head against the benchmark's own raw section boundaries.
     let t_lmd_verify = Instant::now();
     let mut lmd_docs_checked = 0usize;
     let mut lmd_sections_checked = 0usize;
@@ -2096,18 +2135,34 @@ fn run_atlas_public_bench(
 
     // Measure entry map, full listing, and budgeted level-degrading corpus_map (T876 AC1 & AC4)
     let t_ent = Instant::now();
-    let ent = entry(&web_def, 1_000_000, false, None);
+    let ent = entry(&web_def, &reader, 1_000_000, false, None);
     let ent_ms = t_ent.elapsed().as_secs_f64() * 1000.0;
-    let full_list = list(&web_def, &ListFilter::default(), None, 10_000_000, None);
+    let full_list = list(
+        &web_def,
+        &reader,
+        &ListFilter::default(),
+        None,
+        10_000_000,
+        None,
+    );
     let t_cm4k = Instant::now();
-    let cmap_4k = corpus_map(&web_def, 4_096, false, None);
+    let cmap_4k = corpus_map(&web_def, &reader, 4_096, false, None);
     let cm4k_ms = t_cm4k.elapsed().as_secs_f64() * 1000.0;
     let t_cm250k = Instant::now();
-    let cmap_250k = corpus_map(&web_def, 250_000, false, None);
+    let cmap_250k = corpus_map(&web_def, &reader, 250_000, false, None);
     let cm250k_ms = t_cm250k.elapsed().as_secs_f64() * 1000.0;
     let t_cmfull = Instant::now();
-    let cmap_full = corpus_map(&web_def, 10_000_000, false, None);
+    let cmap_full = corpus_map(&web_def, &reader, 10_000_000, false, None);
     let cmfull_ms = t_cmfull.elapsed().as_secs_f64() * 1000.0;
+    if let Some(error) = ent
+        .error
+        .or(full_list.error)
+        .or(cmap_4k.error)
+        .or(cmap_250k.error)
+        .or(cmap_full.error)
+    {
+        return Err(error);
+    }
     if cmap_4k.tokens_used > 4_096
         || cmap_250k.tokens_used > 250_000
         || cmap_full.tokens_used > 10_000_000
