@@ -49,7 +49,9 @@ export function jaccardSimilarity(a: string, b: string): number {
 }
 
 export function minHashFingerprint(text: string, numHashes = 64, ngramSize = 3): number[] {
-  if (!Number.isSafeInteger(numHashes) || numHashes < 0) throw new RangeError('Invalid hash count');
+  numHashes >>>= 0;
+  // A wasm32 Vec<u32> cannot exceed isize::MAX bytes, including wrapped negative counts.
+  if (numHashes > 0x1fffffff) throw new RangeError('Invalid hash count');
   const result = new Array<number>(numHashes).fill(0xffffffff);
   const encoder = new TextEncoder();
   for (const gram of extractNgrams(text, ngramSize)) {
@@ -80,6 +82,12 @@ export function rankBySimilarity(
   candidates: string[],
   options: { method?: 'ngram' | 'shingle'; threshold?: number } = {},
 ): SimilarityRankResult[] {
+  // Rust parses candidates as a JSON array of valid Unicode strings.
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || /[\ud800-\udfff]/u.test(candidate)) {
+      throw new Error('rankBySimilarity failed: Invalid candidates JSON');
+    }
+  }
   const similarity = options.method === 'ngram' ? jaccardSimilarity : contentSimilarity;
   const threshold = Number.isFinite(options.threshold) ? options.threshold! : 0;
   return candidates.map((candidate, index) => ({ index, score: similarity(query, candidate) }))

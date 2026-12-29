@@ -32,6 +32,12 @@ it('portable digest and UTF-8 comparison parity with the Rust core', async () =>
 });
 
 it('portable n-grams, shingling, MinHash, Jaccard and rank parity with Rust', () => {
+  for (const count of [0, 1.5, NaN, 2 ** 32 + 3]) {
+    assert.equal(JSON.stringify(minHashFingerprint('abc', count)), rust.min_hash_fingerprint_wasm('abc', count, 3));
+  }
+  const malformed = ['\ud800'];
+  assert.match(JSON.parse(rust.rank_by_similarity_wasm('abc', JSON.stringify(malformed), '{}')).error, /Invalid candidates/);
+  assert.throws(() => rankBySimilarity('abc', malformed), /Invalid candidates/);
   for (const text of samples) {
     for (const n of [0, 1, 2, 3, 16]) {
       assert.equal(JSON.stringify(extractNgrams(text, n)), rust.extract_ngrams_wasm(text, n));
