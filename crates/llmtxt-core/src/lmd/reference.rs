@@ -1,4 +1,5 @@
 use super::scan::{letter_or_number, name};
+use super::{Passage, citations::pin};
 use super::{Reference, ReferenceKind, Span};
 
 fn escaped(before: &str) -> bool {
@@ -21,13 +22,12 @@ pub(super) fn references<'a>(
         let open = pos + next;
         pos = open + 1;
         let before = &source[line_start..open];
-        if escaped(before) {
-            continue;
-        }
+        let literal = escaped(before);
         let marker = source.as_bytes()[open];
         if marker != b'[' {
             let tail = &source[pos..span.end];
-            if before.ends_with(|c| word(c) || matches!(c, '.' | '+' | '/' | '-'))
+            if literal
+                || before.ends_with(|c| word(c) || matches!(c, '.' | '+' | '/' | '-'))
                 || !tail.starts_with(word)
             {
                 continue;
@@ -50,8 +50,14 @@ pub(super) fn references<'a>(
                 target: &source[open + 1..pos],
                 scheme: None,
                 revision: None,
+                passage: None,
                 fragment: None,
                 relation: None,
+                target_span: open + 1..pos,
+                fragment_span: None,
+                revision_span: None,
+                label_span: None,
+                view_span: None,
                 label: None,
                 view: None,
                 span: open..pos,
@@ -70,13 +76,19 @@ pub(super) fn references<'a>(
         if end == 0 || !tail[end..].starts_with("]]") {
             continue;
         }
+        // An escaped example also protects any tag or mention in its label.
+        if literal || before.strip_suffix('!').is_some_and(escaped) {
+            pos = inner + end + 2;
+            continue;
+        }
         let raw = &tail[..end];
         let (path, suffix) = raw
             .split_once('|')
             .map_or((raw, None), |(p, l)| (p, Some(l)));
         let (address, fragment) = path
             .split_once('#')
-            .map_or((path, None), |(a, f)| (a, Some(f.trim())));
+            .map_or((path, None), |(a, f)| (a, Some(f)));
+        let address_start = inner + (address.len() - address.trim_start().len());
         let address = address.trim();
         if address.is_empty() {
             // Recover a nested valid link after a malformed opener.
@@ -84,6 +96,15 @@ pub(super) fn references<'a>(
             continue;
         }
         pos = inner + end + 2;
+        // Only a complete checked citation consumes a suffix. All other
+        // addresses retain the ordinary LMD target and revision grammar.
+        let (address, passage) = address
+            .split_once('~')
+            .filter(|(a, _)| fragment.is_none() && pin(a).is_some())
+            .and_then(|(a, raw)| {
+                Passage::parse(raw, address_start + a.len() + 1).map(|passage| (a, Some(passage)))
+            })
+            .unwrap_or((address, None));
         let (base, revision) = address
             .rsplit_once('@')
             .filter(|(t, r)| !t.is_empty() && name(r))
@@ -92,7 +113,7 @@ pub(super) fn references<'a>(
             .split_once(':')
             .filter(|(s, t)| name(s) && !t.is_empty())
             .map_or((None, base), |(s, t)| (Some(s), t));
-        let embed = open > span.start && before.strip_suffix('!').is_some_and(|s| !escaped(s));
+        let embed = open > span.start && before.ends_with('!');
         // An earlier reference already disqualifies the line as a relation.
         let relation = if refs.last().is_some_and(|r| r.line == line) {
             None
@@ -106,18 +127,33 @@ pub(super) fn references<'a>(
         } else {
             (ReferenceKind::Link, open)
         };
-        refs.push(Reference {
+        let target_start = address_start + scheme.map_or(0, |s| s.len() + 1);
+        let trimmed_span = |part: &str, end: usize| {
+            let start = end - part.trim_start().len();
+            start..start + part.trim().len()
+        };
+        let label = if embed { None } else { suffix };
+        let view = if embed { suffix } else { None };
+        let reference = Reference {
             kind,
             address,
             scheme,
             target,
             revision,
-            fragment,
+            passage,
+            fragment: fragment.map(str::trim),
             relation,
-            label: if embed { None } else { suffix },
-            view: if embed { suffix.map(str::trim) } else { None },
+            label,
+            view: view.map(str::trim),
+            target_span: target_start..target_start + target.len(),
+            fragment_span: fragment.map(|f| trimmed_span(f, inner + path.len())),
+            revision_span: revision
+                .map(|_| address_start + base.len() + 1..address_start + address.len()),
+            label_span: label.map(|_| inner + path.len() + 1..inner + raw.len()),
+            view_span: view.map(|v| trimmed_span(v, inner + raw.len())),
             span: start..pos,
             line,
-        });
+        };
+        refs.push(reference);
     }
 }

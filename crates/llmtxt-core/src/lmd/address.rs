@@ -36,7 +36,8 @@ impl<'a> LmdDoc<'a> {
 
     // Read only top-level text fields. Keep the original YAML intact in its span.
     pub(super) fn field(&self, text: &'a str, key: &str) -> Option<Cow<'a, str>> {
-        let mut lines = text.get(self.frontmatter.clone()?)?.lines();
+        let mut lines = super::scan::lines(text.get(self.frontmatter.clone()?)?)
+            .map(|line| line.trim_end_matches(['\r', '\n']));
         let value = lines
             .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?
             .trim();

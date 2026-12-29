@@ -1,0 +1,34 @@
+Heading
+=======
+
+- alpha
+- beta
+
+> quoted [[live]]
+
+| Head | Notes |
+| --- | --- |
+| one | two |
+
+***
+
+:::box {#p .wide}
+::::child
+[[child]]
+::::
+:::
+
+<CleoQuery q="project = docs" />
+
+```cleo-html
+<section>[[page]]</section>
+```
+
+<div>[[raw]]</div>
+
+Inline `[[code]]` <!-- [[ignored]] --> \[[escaped]] [[edit|label]].
+
+    [[indented]]
+
+~~~example
+[[unclosed]]

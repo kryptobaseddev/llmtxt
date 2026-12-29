@@ -1,8 +1,9 @@
 use super::address::fragment_span;
-use super::{LmdDoc, ReferenceKind, Span, scan};
+use super::expand::{Expansion, Plan, incomplete};
+use super::{Expanded, LmdDoc, ReferenceKind, Resolver, Span, scan};
 use crate::hash_content;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Serialize)]
 pub struct Edge<'a> {
@@ -20,6 +21,8 @@ pub struct LinkGraph<'a> {
     pub edges: Vec<Edge<'a>>,
     pub backlinks: BTreeMap<&'a str, BTreeSet<&'a str>>,
     pub dangling: Vec<String>,
+    /// Some references could not be checked within the operation limits.
+    pub truncated: bool,
 }
 
 struct Document<'a> {
@@ -28,10 +31,14 @@ struct Document<'a> {
     fragments: BTreeMap<String, Span>,
 }
 
-fn index<'a>(docs: &[(&'a str, &'a str)]) -> BTreeMap<&'a str, Document<'a>> {
+fn index<'a>(docs: &[(&'a str, &'a str)], reader: bool) -> BTreeMap<&'a str, Document<'a>> {
     docs.iter()
         .map(|&(address, text)| {
-            let doc = scan(text);
+            let doc = if reader {
+                super::scan::reader(text)
+            } else {
+                scan(text)
+            };
             let fragments = doc.fragments(text.len());
             (
                 address,
@@ -45,14 +52,53 @@ fn index<'a>(docs: &[(&'a str, &'a str)]) -> BTreeMap<&'a str, Document<'a>> {
         .collect()
 }
 
-/// Build a graph from (unique address, source) pairs. Each occurrence gives one
-/// edge. Backlinks and missing targets are sorted and de-duplicated.
+/// Unfiltered authoring graph. Use `reader_graph` when access is restricted.
 pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a> {
-    let corpus = index(docs);
-    let mut graph = LinkGraph::default();
+    build_graph(docs, None)
+}
+
+/// Build from authorized source documents, rechecking their outgoing references.
+/// Edge offsets count the neutral marker instead of a withheld token.
+pub fn reader_graph<'a>(docs: &[(&'a str, &'a str)], resolver: &dyn Resolver) -> LinkGraph<'a> {
+    build_graph(docs, Some(resolver))
+}
+
+fn check_corpus<'a>(
+    corpus: &BTreeMap<&'a str, Document<'a>>,
+    resolver: &dyn Resolver,
+) -> (BTreeMap<&'a str, Plan>, HashSet<String>) {
+    let mut state = Expansion::new(resolver, Default::default(), 0);
+    let mut plans = BTreeMap::new();
+    for (&from, input) in corpus {
+        plans.insert(from, state.prepare(&input.doc.references, true));
+    }
+    state.start_delivery();
+    for (from, plan) in &mut plans {
+        state.recheck(corpus[from].text, plan);
+    }
+    (plans, state.revoked)
+}
+
+fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>) -> LinkGraph<'a> {
+    let corpus = index(docs, resolver.is_some());
+    let (plans, revoked) = resolver
+        .map(|r| check_corpus(&corpus, r))
+        .unwrap_or_default();
+    let mut graph = LinkGraph {
+        truncated: plans.values().any(|plan| plan.truncated()),
+        ..Default::default()
+    };
     let mut dangling = BTreeSet::new();
     for (&from, input) in &corpus {
+        let mut visible = plans.get(from).map(|p| p.reader_spans(&revoked, false));
         for r in &input.doc.references {
+            let span = match &mut visible {
+                Some(spans) => match spans.next() {
+                    Some(Some(span)) => span,
+                    _ => continue,
+                },
+                None => r.span.clone(),
+            };
             let to = r.address;
             graph.edges.push(Edge {
                 from,
@@ -60,7 +106,7 @@ pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a> {
                 kind: r.kind,
                 relation: r.relation,
                 fragment: r.fragment,
-                span: r.span.clone(),
+                span,
             });
             graph.backlinks.entry(to).or_default().insert(from);
             match corpus.get(to) {
@@ -95,11 +141,52 @@ pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str> {
 /// Documents by address, then sections in source order. The budget estimates
 /// tokens as ceil(UTF-8 bytes / 4), including newlines. Never emit partial rows.
 pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String {
-    let mut remaining = token_budget.saturating_mul(4);
-    if remaining == 0 {
+    if token_budget == 0 {
         return String::new();
     }
-    let corpus = index(docs);
+    write_map(index(docs, false), token_budget)
+}
+
+/// Map authorized documents without deriving titles, section IDs, lengths,
+/// digests or link counts from withheld references.
+pub fn reader_map(docs: &[(&str, &str)], token_budget: usize, resolver: &dyn Resolver) -> Expanded {
+    let mut result = Expanded::default();
+    if token_budget == 0 {
+        return result;
+    }
+    let corpus = index(docs, true);
+    let (plans, revoked) = check_corpus(&corpus, resolver);
+    let mut clean = BTreeMap::new();
+    for (&address, input) in &corpus {
+        let (text, _) = plans[address].redact(
+            input.text,
+            &revoked,
+            &mut result.diagnostics,
+            &mut Vec::new(),
+        );
+        clean.insert(address, text);
+    }
+    let mut projected = BTreeMap::new();
+    for (address, input) in corpus {
+        let text = &clean[address];
+        let doc = plans[address].project(input.text, text, &revoked, false);
+        let fragments = doc.fragments(text.len());
+        projected.insert(
+            address,
+            Document {
+                text,
+                doc,
+                fragments,
+            },
+        );
+    }
+    result.text = write_map(projected, token_budget);
+    result.incomplete = incomplete(&result.diagnostics);
+    result
+}
+
+fn write_map(corpus: BTreeMap<&str, Document<'_>>, token_budget: usize) -> String {
+    let mut remaining = token_budget.saturating_mul(4);
     let mut incoming = BTreeMap::new();
     for input in corpus.values() {
         for r in &input.doc.references {

@@ -23,6 +23,7 @@
 
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import './helpers/test-redis.js';
 import { RedisPresenceRegistry, getPresence, setPresence } from '../lib/presence-redis.js';
 
 // ── Async polling helper ──────────────────────────────────────────────────────
@@ -223,10 +224,7 @@ if (HAS_REAL_REDIS) {
 
     it('Redis hash stores presence with TTL (PTTL > 0 after setPresence)', async () => {
       const { redisPublisher } = await import('../lib/redis.js');
-      if (!redisPublisher) {
-        assert.ok(true, 'Skipped: no redisPublisher available');
-        return;
-      }
+      assert.ok(redisPublisher, 'Redis integration requires a connected publisher');
 
       await setPresence(TEST_DOC, 'agent-F', 'ttl-section');
 

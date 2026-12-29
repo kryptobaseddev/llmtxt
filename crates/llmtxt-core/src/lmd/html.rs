@@ -1,14 +1,15 @@
 //! Safe HTML rendering. Only renderer-owned markup may become an HTML event.
-use super::expand::Expansion;
+use super::expand::{Child, Expansion, Plan, incomplete};
 use super::scan::{markdown_options, slug};
 use super::{
     Component, Diagnostic, DiagnosticCode, ExpandOptions, LmdDoc, Reference, ReferenceKind,
-    Resolution, Resolver, Span, lint, scan,
+    Resolver, Span, lint, scan,
 };
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use pulldown_cmark_escape::escape_html;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use url::{Url, form_urlencoded};
 
 pub struct RenderOptions<'a> {
@@ -45,7 +46,12 @@ pub struct TocEntry {
 pub struct Rendered {
     pub html: String,
     pub toc: Vec<TocEntry>,
+    /// Editor-only, including source offsets and the reason for each refusal.
+    #[serde(skip)]
     pub diagnostics: Vec<Diagnostic>,
+    /// A reader-safe limit code. Detailed diagnostics remain editor-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<DiagnosticCode>,
     pub frontmatter: Option<Span>,
     pub title: Option<String>,
     pub summary: Option<String>,
@@ -56,36 +62,48 @@ pub struct Rendered {
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered {
     if source.len() > options.max_source_bytes {
         return Rendered {
+            incomplete: Some(DiagnosticCode::ByteLimit),
             diagnostics: vec![issue(DiagnosticCode::ByteLimit, 0..source.len(), 1)],
             ..Default::default()
         };
     }
-    let mut state = options.resolver.map(|resolver| {
-        Expansion::new(
-            resolver,
-            ExpandOptions {
-                max_bytes: options.max_source_bytes,
-                ..Default::default()
-            },
-            source.len(),
-            true,
-        )
-    });
-    document(source, &options, state.as_mut(), "lmd-", true)
+    let Some(resolver) = options.resolver else {
+        return document(source, &options, None, "lmd-");
+    };
+    let mut state = Expansion::new(
+        resolver,
+        ExpandOptions {
+            max_bytes: options.max_source_bytes,
+            ..Default::default()
+        },
+        source.len(),
+    );
+    let plan = state.checked(source);
+    document(source, &options, Some((&plan, &state.revoked)), "lmd-")
 }
 
 fn document(
     source: &str,
     options: &RenderOptions<'_>,
-    state: Option<&mut Expansion<'_>>,
+    checked: Option<(&Plan, &HashSet<String>)>,
     prefix: &str,
-    allow_embeds: bool,
 ) -> Rendered {
-    let original = scan(source);
+    let mut diagnostics = lint(source);
+    let mut offsets = Vec::new();
+    let (clean, children) = match checked {
+        Some((plan, revoked)) => plan.redact(source, revoked, &mut diagnostics, &mut offsets),
+        None => (Cow::Borrowed(source), HashMap::new()),
+    };
+    let original = match checked {
+        Some((plan, revoked)) => plan.project(source, &clean, revoked, true),
+        None => scan(source),
+    };
+    let source = clean.as_ref();
     let mut result = Rendered {
         html: String::new(),
         toc: Vec::new(),
-        diagnostics: lint(source),
+        diagnostics,
+        incomplete: None,
         frontmatter: original.frontmatter.clone(),
         title: original
             .field(source, "title")
@@ -100,16 +118,31 @@ fn document(
         || if source.starts_with('\u{feff}') { 3 } else { 0 },
         |s| s.end,
     );
+    let before_render = result.diagnostics.len();
     let slots = slots(
         source,
         &original,
-        state,
-        prefix,
-        allow_embeds,
+        &children,
+        checked.map(|(_, revoked)| revoked),
         options,
         &mut result.diagnostics,
     );
     render_events(source, body, &original, slots, options, prefix, &mut result);
+    // Editor diagnostics still address the authored document after redaction.
+    let original_offset = |at| {
+        let n = offsets.partition_point(|&(end, _)| end <= at);
+        if n == 0 {
+            return at;
+        }
+        let (end, original_end) = offsets[n - 1];
+        original_end + (at - end)
+    };
+    for d in &mut result.diagnostics[before_render..] {
+        if d.address.is_none() {
+            d.span = original_offset(d.span.start)..original_offset(d.span.end);
+        }
+    }
+    result.incomplete = incomplete(&result.diagnostics);
     result
 }
 
@@ -166,74 +199,42 @@ fn issue(code: DiagnosticCode, span: Span, line: usize) -> Diagnostic {
     }
 }
 
+// Check before template encoding. Hosts may decode path separators before
+// interpreting dot segments, including separators supplied as escapes.
+fn dot_segment(address: &str) -> bool {
+    address
+        .to_ascii_lowercase()
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .replace("%2e", ".")
+        .split(['/', '\\', '#'])
+        .any(|part| matches!(part, "." | ".."))
+}
+
 fn reference_html(
     r: &Reference<'_>,
-    state: Option<&mut Expansion<'_>>,
-    allow_embeds: bool,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> String {
-    let mut missing = false;
-    if let Some(state) = state {
-        let failure = if r.kind != ReferenceKind::Embed {
-            match state.lookup(r) {
-                Ok(found) if matches!(found.as_ref(), Resolution::Missing) => {
-                    Some(DiagnosticCode::Missing)
-                }
-                Ok(_) => None,
-                Err(code) => Some(code),
-            }
-        } else if allow_embeds {
-            match state.embed(r) {
-                Ok(embed) => {
-                    // Parse each child independently: reference definitions and
-                    // unclosed blocks must never change the host's Markdown.
-                    state.active.push(embed.source.address.into());
-                    let mut child = document(
-                        &embed.text,
-                        options,
-                        Some(state),
-                        &format!("lmd-e{}-", embed.index),
-                        embed.full,
-                    );
-                    for d in &mut child.diagnostics {
-                        if d.address.is_none() {
-                            d.address = state.active.last().cloned();
-                        }
-                    }
-                    state.active.pop();
-                    diagnostics.extend(child.diagnostics);
-                    return child.html;
-                }
-                Err(code) => Some(code),
-            }
-        } else {
-            None
-        };
-        if let Some(code) = failure {
-            missing = code == DiagnosticCode::Missing;
-            diagnostics.push(issue(code, r.span.clone(), r.line));
-        }
-    }
     let mut address = r.address.to_owned();
     if let Some(fragment) = r.fragment {
         address.push('#');
         address.push_str(fragment);
     }
     if r.kind == ReferenceKind::Embed {
-        let mut out = String::from(if missing {
-            "<section class=\"lmd-embed lmd-missing\""
-        } else {
-            "<section class=\"lmd-embed\""
-        });
+        let mut out = String::from("<section class=\"lmd-embed\"");
         attr(&mut out, "data-ref", &address);
         if let Some(view) = r.view {
             attr(&mut out, "data-view", view);
         }
-        if let Some(template) = options.embed_url_template {
+        if let Some(passage) = &r.passage {
+            attr(&mut out, "data-passage", &passage.to_string());
+        } else if !matches!(r.akb_pin(), Some(super::AkbPin::Digest(_)))
+            && let Some(template) = options.embed_url_template
+        {
             let encoded: String = form_urlencoded::byte_serialize(address.as_bytes()).collect();
             let url = template.replace("{ref}", &encoded.replace('+', "%20"));
-            if !matches!(r.address, "." | "..")
+            if !dot_segment(&address)
                 && let Some(url) = safe_url(&url, options.base_url)
             {
                 attr(&mut out, "hx-get", &url);
@@ -254,14 +255,13 @@ fn reference_html(
         ReferenceKind::Relation => ("relation", "lmd-ref"),
         _ => ("link", "lmd-ref"),
     };
-    let mut out = format!("<a class=\"{class}");
-    if missing {
-        out.push_str(" lmd-missing");
-    }
-    out.push('"');
+    let mut out = format!("<a class=\"{class}\"");
     attr(&mut out, "data-kind", kind);
     attr(&mut out, "data-scheme", r.scheme.unwrap_or_default());
     attr(&mut out, "data-target", r.target);
+    if let Some(passage) = &r.passage {
+        attr(&mut out, "data-passage", &passage.to_string());
+    }
     for (key, value) in [
         ("data-revision", r.revision),
         ("data-fragment", r.fragment),
@@ -318,9 +318,8 @@ struct Slot {
 fn slots(
     source: &str,
     doc: &LmdDoc<'_>,
-    mut state: Option<&mut Expansion<'_>>,
-    prefix: &str,
-    allow_embeds: bool,
+    children: &HashMap<usize, Child<'_>>,
+    revoked: Option<&HashSet<String>>,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Slot> {
@@ -353,17 +352,47 @@ fn slots(
             });
         }
     }
-    for id in &doc.block_ids {
-        slots.push(Slot {
-            span: id.span.clone(),
-            html: format!("<span id=\"{prefix}b-{}\"></span>", escaped(id.id)),
-            placement: Placement::Inline,
-        });
-    }
+    let mut openings = doc.components.iter().peekable();
     for r in &doc.references {
+        while openings
+            .next_if(|c| c.opening.end <= r.span.start)
+            .is_some()
+        {}
+        if doc
+            .frontmatter
+            .as_ref()
+            .is_some_and(|s| s.contains(&r.span.start))
+            || openings
+                .peek()
+                .is_some_and(|c| c.opening.contains(&r.span.start))
+        {
+            continue;
+        }
+        let html = if let (Some(child), Some(revoked)) = (children.get(&r.span.start), revoked) {
+            let embed = child.embed;
+            let start = diagnostics.len();
+            let html = if let Some(card) = embed.card(child.address, revoked, diagnostics) {
+                format!("<p>{}</p>\n", escaped(&card))
+            } else {
+                let page = document(
+                    &embed.text,
+                    options,
+                    Some((&embed.plan, revoked)),
+                    &format!("lmd-e{}-", embed.index),
+                );
+                diagnostics.extend(page.diagnostics);
+                page.html
+            };
+            for d in &mut diagnostics[start..] {
+                d.address.get_or_insert_with(|| child.address.into());
+            }
+            html
+        } else {
+            reference_html(r, options, diagnostics)
+        };
         slots.push(Slot {
             span: r.span.clone(),
-            html: reference_html(r, state.as_deref_mut(), allow_embeds, options, diagnostics),
+            html,
             placement: if r.kind == ReferenceKind::Embed {
                 Placement::Embed
             } else {
@@ -371,8 +400,37 @@ fn slots(
             },
         });
     }
-    slots.sort_by_key(|slot| slot.span.start);
     slots
+}
+
+fn block_anchors(
+    doc: &LmdDoc<'_>,
+    prefix: &str,
+    slots: &mut Vec<Slot>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    let mut counts = HashMap::new();
+    let mut anchors = Vec::with_capacity(doc.block_ids.len());
+    for id in &doc.block_ids {
+        let mut anchor = format!("{prefix}b-{}", escaped(id.id));
+        let count = counts.entry(id.id).or_insert(0usize);
+        *count += 1;
+        if *count > 1 {
+            anchor.push_str(&format!("~{count}"));
+            diagnostics.push(issue(
+                DiagnosticCode::DuplicateBlockId,
+                id.span.clone(),
+                id.line,
+            ));
+        }
+        slots.push(Slot {
+            span: id.span.clone(),
+            html: format!("<span id=\"{anchor}\"></span>"),
+            placement: Placement::Inline,
+        });
+        anchors.push(anchor);
+    }
+    anchors
 }
 
 // Mask extension syntax without moving a single byte offset. This makes a
@@ -381,11 +439,13 @@ fn render_events(
     source: &str,
     body: usize,
     doc: &LmdDoc<'_>,
-    slots: Vec<Slot>,
+    mut slots: Vec<Slot>,
     options: &RenderOptions<'_>,
     prefix: &str,
     result: &mut Rendered,
 ) {
+    let anchors = block_anchors(doc, prefix, &mut slots, &mut result.diagnostics);
+    slots.sort_by_key(|slot| slot.span.start);
     let mut masked = source.as_bytes().to_vec();
     for slot in &slots {
         let bytes = &mut masked[slot.span.clone()];
@@ -415,6 +475,7 @@ fn render_events(
     let mut blocks = blocks.into_iter().peekable();
     let mut inline = inline.into_iter().peekable();
     let mut headings = HashMap::new();
+    let mut footnotes = HashMap::new();
     let mut attached_marker = None;
     let mut links = Vec::new();
     let mut events = Vec::new();
@@ -470,8 +531,9 @@ fn render_events(
                 if let Some(id) = doc.block_ids.get(index)
                     && id.block.start == span.start
                     && id.span.end <= span.end
+                    && let Some(anchor) = anchors.get(index)
                 {
-                    event = Event::Html(format!("<p id=\"{prefix}b-{}\">", escaped(id.id)).into());
+                    event = Event::Html(format!("<p id=\"{anchor}\">").into());
                     attached_marker = Some(id.span.start);
                 }
             }
@@ -483,7 +545,14 @@ fn render_events(
                     .filter(|h| h.span.start == span.start)
                 {
                     let level = *level as u8;
-                    let anchor = if level == 2 {
+                    // Only the literal section opener owns its section ID.
+                    let anchor = if level == 2
+                        && h.section_id.as_ref() != "s0"
+                        && doc
+                            .sections
+                            .binary_search_by_key(&span.start, |s| s.span.start)
+                            .is_ok()
+                    {
                         h.section_id.to_string()
                     } else {
                         let base = format!("h{level}-{}", slug(h.title));
@@ -506,7 +575,19 @@ fn render_events(
                     *id = Some(anchor.into());
                 }
             }
-            Event::Start(Tag::FootnoteDefinition(id)) | Event::FootnoteReference(id) => {
+            Event::Start(Tag::FootnoteDefinition(id)) => {
+                let count = footnotes.entry(id.to_string()).or_insert(0usize);
+                *count += 1;
+                // Labels can contain "~2". Keep repeated definitions in a
+                // separate namespace so references always reach the first.
+                *id = if *count == 1 {
+                    format!("{prefix}fn-{id}")
+                } else {
+                    format!("{prefix}fn{count}-{id}")
+                }
+                .into();
+            }
+            Event::FootnoteReference(id) => {
                 *id = format!("{prefix}fn-{id}").into();
             }
             Event::Start(Tag::Table(alignments)) => alignments.clear(),
