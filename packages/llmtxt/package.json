@@ -72,11 +72,27 @@
     "./blob": {
       "types": "./dist/blob/index.d.ts",
       "import": "./dist/blob/index.js"
-    }
+    },
+    "./leases": {
+      "types": "./dist/leases.d.ts",
+      "import": "./dist/leases.js"
+    },
+    "./lmd": {
+      "types": "./dist/lmd/index.d.ts",
+      "import": "./dist/lmd/index.js"
+    },
+    "./lmd/web": {
+      "types": "./dist/lmd/web.d.ts",
+      "import": "./dist/lmd/web.js"
+    },
+    "./lmd/web.wasm": "./wasm-web/llmtxt_core_bg.wasm",
+    "./fixtures/*": "./fixtures/*"
   },
   "files": [
     "dist",
     "wasm",
+    "wasm-web",
+    "fixtures",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -84,7 +100,9 @@
   "scripts": {
     "build": "tsc && cp -r src/local/migrations dist/local/migrations",
     "build:wasm": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target nodejs --out-dir ../../packages/llmtxt/wasm --features crdt --locked && rm -f ../../packages/llmtxt/wasm/.gitignore\"",
-    "build:all": "pnpm run build:wasm && pnpm run build",
+    "build:wasm-web": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target web --out-dir ../../packages/llmtxt/wasm-web --locked && rm -f ../../packages/llmtxt/wasm-web/.gitignore\"",
+    "build:fixtures": "rm -rf fixtures && mkdir fixtures && cp -R ../../crates/llmtxt-core/src/lmd/fixtures fixtures/lmd",
+    "build:all": "pnpm run build:wasm && pnpm run build:wasm-web && pnpm run build:fixtures && pnpm run build",
     "dev": "tsc --watch",
     "clean": "rm -rf dist",
     "test": "node --import tsx/esm --test src/__tests__/*.test.ts src/sdk/sdk.contract.test.ts src/crdt/crdt.contract.test.ts src/similarity/similarity.contract.test.ts src/blob/__tests__/contract.test.ts",

@@ -95,7 +95,7 @@ jobs:
 
       - name: Build consumer artifacts
         working-directory: packages/llmtxt
-        run: pnpm run build
+        run: pnpm run build:fixtures && pnpm run build
 
       - name: Typecheck
         working-directory: packages/llmtxt

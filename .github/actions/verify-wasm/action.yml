@@ -27,6 +27,21 @@ runs:
         if-no-files-found: error
         retention-days: 7
 
+    # Not committed: the package's browser entry ships this build.
+    - name: Build the browser package
+      shell: bash
+      run: |
+        pnpm --filter llmtxt run build:wasm-web
+        git diff --exit-code -- crates/llmtxt-core/Cargo.lock
+
+    - name: Save the browser package for the SDK tests
+      uses: actions/upload-artifact@v4
+      with:
+        name: llmtxt-wasm-web
+        path: packages/llmtxt/wasm-web
+        if-no-files-found: error
+        retention-days: 7
+
     - name: Compare committed and rebuilt exports and bytes
       shell: bash
       run: |

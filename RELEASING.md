@@ -179,6 +179,10 @@ tagging. The npm job repeats the pinned rebuild and comparison before testing
 and publishing the bundled WASM. npm users need no Rust installation. The
 crates.io job tests and publishes the Rust source separately.
 
+The browser package (`packages/llmtxt/wasm-web`) is not committed. The same action
+builds it from the locked sources, the SDK tests load it, and the release job
+ships its own build. Without Rust, everything except the browser tests works.
+
 ### Step 7: Tag — dual-tag convention
 
 Both tags are required for the full release. Push them together:
