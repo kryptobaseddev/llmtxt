@@ -143,7 +143,7 @@ The SDK tests, OpenAPI, audit chain and subpath checks use that same committed
 package. Local `pnpm --filter llmtxt test` uses the files on disk as well.
 
 On every PR to main, **WASM drift check** rebuilds from `crates/llmtxt-core`
-with the committed Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
+on Ubuntu 24.04 with Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
 and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). It compares
 the raw and Node function exports and the whole generated directory byte for
 byte, catching changes that preserve the API. **Production image WASM parity**
@@ -156,8 +156,12 @@ toolchains and paths can change the bytes. From a clean checkout of that PR,
 replace the generated files, review them and push the fix to the PR branch.
 
 ```bash
-gh run download "$RUN_ID" -n llmtxt-wasm -D packages/llmtxt/wasm
-git add -A packages/llmtxt/wasm
+# RUN_ID is the number after /actions/runs/ in the CI URL.
+rebuilt=$(mktemp -d)
+gh run download "$RUN_ID" -n llmtxt-wasm -D "$rebuilt" &&
+  git rm -r packages/llmtxt/wasm &&
+  mv "$rebuilt" packages/llmtxt/wasm &&
+  git add -A packages/llmtxt/wasm
 git diff --cached --stat
 git commit -m "Refresh the verified WASM package"
 git push

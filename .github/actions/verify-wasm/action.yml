@@ -33,6 +33,5 @@ runs:
         node scripts/wasm-exports.mjs "$RUNNER_TEMP/committed-wasm" > "$RUNNER_TEMP/committed.txt"
         node scripts/wasm-exports.mjs > "$RUNNER_TEMP/rebuilt.txt"
         sha256sum "$RUNNER_TEMP/committed-wasm/llmtxt_core_bg.wasm" packages/llmtxt/wasm/llmtxt_core_bg.wasm
-        wc -l "$RUNNER_TEMP/committed.txt" "$RUNNER_TEMP/rebuilt.txt"
         diff -u "$RUNNER_TEMP/committed.txt" "$RUNNER_TEMP/rebuilt.txt"
         diff -qr "$RUNNER_TEMP/committed-wasm" packages/llmtxt/wasm

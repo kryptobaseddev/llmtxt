@@ -18,6 +18,7 @@ on:
     branches: [main]
     paths:
       - 'packages/llmtxt/src/**'
+      - 'packages/llmtxt/wasm/**'
       - 'packages/llmtxt/package.json'
       - 'packages/llmtxt/tsconfig.json'
       - 'packages/llmtxt/.dts-snapshots/**'

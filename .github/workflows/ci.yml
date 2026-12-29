@@ -27,7 +27,7 @@ jobs:
 
   wasm:
     name: WASM drift check
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -55,9 +55,8 @@ jobs:
           node scripts/wasm-exports.mjs > sdk.txt
           docker run --rm -i llmtxt-ci node --input-type=module < scripts/wasm-exports.mjs > image.txt
           diff -u sdk.txt image.txt
-          sha256sum packages/llmtxt/wasm/llmtxt_core_bg.wasm > sdk.sha256
+          sha256sum packages/llmtxt/wasm/llmtxt_core_bg.wasm | tee sdk.sha256
           docker run --rm -i llmtxt-ci sha256sum --check < sdk.sha256
-          wc -l sdk.txt image.txt
 
   typescript:
     name: TypeScript (build + typecheck)
