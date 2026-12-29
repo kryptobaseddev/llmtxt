@@ -1184,10 +1184,11 @@ fn run_exact_boundary_suite(
         if hop == 0 {
             break;
         }
+        let target = count + hop;
         add_small_versions(
             &mut builder,
             &mut count,
-            count + hop,
+            target,
             &mut first_sample,
             &mut mid_sample,
             &mut last_sample,
@@ -1337,10 +1338,11 @@ fn run_exact_boundary_suite(
     builder.remove_meta("pad2");
     let approx_to_nmax = (limit - base_peak) / (slope_ceil + 1);
     if approx_to_nmax > 2 {
+        let target = count + approx_to_nmax - 2;
         add_small_versions(
             &mut builder,
             &mut count,
-            count + approx_to_nmax - 2,
+            target,
             &mut first_sample,
             &mut mid_sample,
             &mut last_sample,
