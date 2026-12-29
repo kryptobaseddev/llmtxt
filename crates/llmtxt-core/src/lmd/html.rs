@@ -1,17 +1,16 @@
 //! Safe HTML rendering. Only renderer-owned markup may become an HTML event.
-use super::expand::expand_inner;
+use super::expand::Expansion;
 use super::scan::{markdown_options, slug};
 use super::{
     Component, Diagnostic, DiagnosticCode, ExpandOptions, LmdDoc, Reference, ReferenceKind,
     Resolution, Resolver, Span, lint, scan,
 };
-use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use pulldown_cmark_escape::escape_html;
 use serde::Serialize;
 use std::collections::HashMap;
 use url::{Url, form_urlencoded};
 
-#[derive(Default)]
 pub struct RenderOptions<'a> {
     pub resolver: Option<&'a dyn Resolver>,
     /// The host supplies the URL. `{ref}` is replaced with a percent-encoded address.
@@ -19,6 +18,20 @@ pub struct RenderOptions<'a> {
     pub base_url: Option<&'a str>,
     /// Populate the separate TOC for the host to display.
     pub include_toc: bool,
+    /// Reject oversized UTF-8 input before scanning or resolving anything.
+    pub max_source_bytes: usize,
+}
+
+impl Default for RenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            resolver: None,
+            embed_url_template: None,
+            base_url: None,
+            include_toc: false,
+            max_source_bytes: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -28,7 +41,7 @@ pub struct TocEntry {
     pub title: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Rendered {
     pub html: String,
     pub toc: Vec<TocEntry>,
@@ -41,6 +54,33 @@ pub struct Rendered {
 /// Render an HTML fragment. The metadata and its byte range belong to the input
 /// document, even when the resolver supplies documents with their own metadata.
 pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered {
+    if source.len() > options.max_source_bytes {
+        return Rendered {
+            diagnostics: vec![issue(DiagnosticCode::ByteLimit, 0..source.len(), 1)],
+            ..Default::default()
+        };
+    }
+    let mut state = options.resolver.map(|resolver| {
+        Expansion::new(
+            resolver,
+            ExpandOptions {
+                max_bytes: options.max_source_bytes,
+                ..Default::default()
+            },
+            source.len(),
+            true,
+        )
+    });
+    document(source, &options, state.as_mut(), "lmd-", true)
+}
+
+fn document(
+    source: &str,
+    options: &RenderOptions<'_>,
+    state: Option<&mut Expansion<'_>>,
+    prefix: &str,
+    allow_embeds: bool,
+) -> Rendered {
     let original = scan(source);
     let mut result = Rendered {
         html: String::new(),
@@ -56,27 +96,20 @@ pub fn render_html(source: &str, options: RenderOptions<'_>) -> Rendered {
             .or_else(|| original.field(source, "description"))
             .map(|s| s.into_owned()),
     };
-    let expanded;
-    let (text, doc, missing) = if let Some(resolver) = options.resolver
-        && original
-            .references
-            .iter()
-            .any(|r| r.kind == ReferenceKind::Embed)
-    {
-        let missing;
-        (expanded, missing) =
-            expand_inner(source, &original, resolver, ExpandOptions::default(), true);
-        result.diagnostics.extend(expanded.diagnostics);
-        (expanded.text.as_str(), scan(&expanded.text), missing)
-    } else {
-        (source, original, Vec::new())
-    };
     let body = result.frontmatter.as_ref().map_or_else(
         || if source.starts_with('\u{feff}') { 3 } else { 0 },
         |s| s.end,
     );
-    let slots = slots(text, &doc, &missing, &options, &mut result.diagnostics);
-    render_events(text, body, &doc, slots, &options, &mut result);
+    let slots = slots(
+        source,
+        &original,
+        state,
+        prefix,
+        allow_embeds,
+        options,
+        &mut result.diagnostics,
+    );
+    render_events(source, body, &original, slots, options, prefix, &mut result);
     result
 }
 
@@ -135,17 +168,60 @@ fn issue(code: DiagnosticCode, span: Span, line: usize) -> Diagnostic {
 
 fn reference_html(
     r: &Reference<'_>,
-    missing_embed: bool,
+    state: Option<&mut Expansion<'_>>,
+    allow_embeds: bool,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> String {
+    let mut missing = false;
+    if let Some(state) = state {
+        let failure = if r.kind != ReferenceKind::Embed {
+            match state.lookup(r) {
+                Ok(found) if matches!(found.as_ref(), Resolution::Missing) => {
+                    Some(DiagnosticCode::Missing)
+                }
+                Ok(_) => None,
+                Err(code) => Some(code),
+            }
+        } else if allow_embeds {
+            match state.embed(r) {
+                Ok(embed) => {
+                    // Parse each child independently: reference definitions and
+                    // unclosed blocks must never change the host's Markdown.
+                    state.active.push(embed.source.address.into());
+                    let mut child = document(
+                        &embed.text,
+                        options,
+                        Some(state),
+                        &format!("lmd-e{}-", embed.index),
+                        embed.full,
+                    );
+                    for d in &mut child.diagnostics {
+                        if d.address.is_none() {
+                            d.address = state.active.last().cloned();
+                        }
+                    }
+                    state.active.pop();
+                    diagnostics.extend(child.diagnostics);
+                    return child.html;
+                }
+                Err(code) => Some(code),
+            }
+        } else {
+            None
+        };
+        if let Some(code) = failure {
+            missing = code == DiagnosticCode::Missing;
+            diagnostics.push(issue(code, r.span.clone(), r.line));
+        }
+    }
     let mut address = r.address.to_owned();
     if let Some(fragment) = r.fragment {
         address.push('#');
         address.push_str(fragment);
     }
     if r.kind == ReferenceKind::Embed {
-        let mut out = String::from(if missing_embed {
+        let mut out = String::from(if missing {
             "<section class=\"lmd-embed lmd-missing\""
         } else {
             "<section class=\"lmd-embed\""
@@ -157,7 +233,9 @@ fn reference_html(
         if let Some(template) = options.embed_url_template {
             let encoded: String = form_urlencoded::byte_serialize(address.as_bytes()).collect();
             let url = template.replace("{ref}", &encoded.replace('+', "%20"));
-            if let Some(url) = safe_url(&url, options.base_url) {
+            if !matches!(r.address, "." | "..")
+                && let Some(url) = safe_url(&url, options.base_url)
+            {
                 attr(&mut out, "hx-get", &url);
                 out.push_str(" hx-trigger=\"revealed\" hx-swap=\"outerHTML\"");
             } else {
@@ -177,11 +255,8 @@ fn reference_html(
         _ => ("link", "lmd-ref"),
     };
     let mut out = format!("<a class=\"{class}");
-    if let Some(resolver) = options.resolver
-        && matches!(resolver.resolve(r), Resolution::Missing)
-    {
+    if missing {
         out.push_str(" lmd-missing");
-        diagnostics.push(issue(DiagnosticCode::Missing, r.span.clone(), r.line));
     }
     out.push('"');
     attr(&mut out, "data-kind", kind);
@@ -206,52 +281,61 @@ fn reference_html(
     out
 }
 
-fn component_html(component: &Component<'_>) -> String {
+fn component_html(component: &Component<'_>, query: bool) -> String {
     let mut out = String::from("<div class=\"lmd-block\"");
     attr(&mut out, "data-block", component.name);
     for (key, value) in &component.attributes {
-        let key = key.to_ascii_lowercase();
-        // HTMX also interprets data-hx-* as executable directives.
-        if matches!(key.as_str(), "block" | "style")
-            || key.starts_with("hx-")
-            || key.starts_with("on")
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            continue;
+        // Attribute names are scanner-validated. Only the dedicated query
+        // syntax owns data-q. Document keys never enter a library namespace.
+        if query && *key == "q" {
+            attr(&mut out, "data-q", value);
+        } else {
+            attr(
+                &mut out,
+                &format!("data-attr-{}", key.to_ascii_lowercase()),
+                value,
+            );
         }
-        attr(&mut out, &format!("data-{key}"), value);
     }
     out.push('>');
     out
 }
 
+enum Placement {
+    Inline,
+    Embed,
+    Block,
+    Open(usize),
+    Close(usize),
+}
+
 struct Slot {
     span: Span,
     html: String,
-    block: bool,
+    placement: Placement,
 }
 
 fn slots(
     source: &str,
     doc: &LmdDoc<'_>,
-    missing: &[usize],
+    mut state: Option<&mut Expansion<'_>>,
+    prefix: &str,
+    allow_embeds: bool,
     options: &RenderOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Slot> {
     let mut slots = Vec::new();
-    for c in &doc.components {
+    for (idx, c) in doc.components.iter().enumerate() {
         if source[c.span.clone()].starts_with(":::") {
             slots.push(Slot {
                 span: c.span.start..c.body.start,
-                html: component_html(c),
-                block: true,
+                html: component_html(c, false),
+                placement: Placement::Open(idx),
             });
             slots.push(Slot {
                 span: c.body.end..c.span.end,
-                html: "</div>\n".into(),
-                block: true,
+                html: String::new(),
+                placement: Placement::Close(idx),
             });
         } else {
             let html = if c.name == "cleo-html" {
@@ -260,36 +344,31 @@ fn slots(
                     escaped(&source[c.body.clone()])
                 )
             } else {
-                format!("{}</div>\n", component_html(c))
+                format!("{}</div>\n", component_html(c, true))
             };
             slots.push(Slot {
                 span: c.span.clone(),
                 html,
-                block: true,
+                placement: Placement::Block,
             });
         }
     }
     for id in &doc.block_ids {
         slots.push(Slot {
             span: id.span.clone(),
-            html: format!("<span id=\"{}\"></span>", escaped(id.id)),
-            block: false,
+            html: format!("<span id=\"{prefix}b-{}\"></span>", escaped(id.id)),
+            placement: Placement::Inline,
         });
     }
     for r in &doc.references {
-        let before = source[..r.span.start].trim_end_matches([' ', '\t']);
-        let block =
-            r.kind == ReferenceKind::Embed && (before.is_empty() || before.ends_with(['\n', '\r']));
-        let rest = source[r.span.end..].trim_start_matches([' ', '\t']);
         slots.push(Slot {
             span: r.span.clone(),
-            html: reference_html(
-                r,
-                missing.binary_search(&r.span.start).is_ok(),
-                options,
-                diagnostics,
-            ),
-            block: block && (rest.is_empty() || rest.starts_with(['\n', '\r'])),
+            html: reference_html(r, state.as_deref_mut(), allow_embeds, options, diagnostics),
+            placement: if r.kind == ReferenceKind::Embed {
+                Placement::Embed
+            } else {
+                Placement::Inline
+            },
         });
     }
     slots.sort_by_key(|slot| slot.span.start);
@@ -304,33 +383,86 @@ fn render_events(
     doc: &LmdDoc<'_>,
     slots: Vec<Slot>,
     options: &RenderOptions<'_>,
+    prefix: &str,
     result: &mut Rendered,
 ) {
     let mut masked = source.as_bytes().to_vec();
     for slot in &slots {
-        for b in &mut masked[slot.span.clone()] {
+        let bytes = &mut masked[slot.span.clone()];
+        // Both a placeholder section and a rendered child are block content.
+        // Keep them outside paragraphs even for an inline ![[...]].
+        if matches!(slot.placement, Placement::Embed) {
+            bytes.fill(b' ');
+            let end = bytes.len();
+            bytes[..2].fill(b'\n');
+            bytes[end - 2..].fill(b'\n');
+            continue;
+        }
+        for b in bytes {
             if !matches!(*b, b'\r' | b'\n') {
-                *b = if slot.block { b' ' } else { b'x' };
+                *b = if matches!(slot.placement, Placement::Inline) {
+                    b'x'
+                } else {
+                    b' '
+                };
             }
         }
     }
     let masked = std::str::from_utf8(&masked).unwrap_or(source);
-    let (blocks, inline): (Vec<_>, Vec<_>) = slots.into_iter().partition(|s| s.block);
+    let (blocks, inline): (Vec<_>, Vec<_>) = slots
+        .into_iter()
+        .partition(|s| !matches!(s.placement, Placement::Inline));
     let mut blocks = blocks.into_iter().peekable();
     let mut inline = inline.into_iter().peekable();
     let mut headings = HashMap::new();
     let mut attached_marker = None;
     let mut links = Vec::new();
     let mut events = Vec::new();
+    let mut depth = 0usize;
+    let mut components = Vec::new();
     let mut lines = source.match_indices('\n').peekable();
     let mut line = 1;
     let parser = Parser::new_ext(&masked[body..], markdown_options());
     for (mut event, range) in parser.into_offset_iter() {
         let span = body + range.start..body + range.end;
-        while let Some(slot) = blocks.next_if(|s| s.span.start <= span.start) {
-            events.push(Event::Html(slot.html.into()));
+        while let Some(slot) = blocks.next_if(|s| {
+            if let Placement::Close(id) = s.placement
+                && components
+                    .last()
+                    .is_some_and(|&(open, at)| open == id && at < depth)
+            {
+                // A closer inside a deeper Markdown container must wait for it to end.
+                return false;
+            }
+            s.span.start <= span.start
+        }) {
+            block_event(slot, depth, &mut components, &mut events);
+        }
+        // End ranges start at the matching opener. Close any inner components
+        // before the Markdown container ends, even if their fence comes later.
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                while components
+                    .last()
+                    .is_some_and(|&(_, opened)| opened == depth)
+                {
+                    components.pop();
+                    events.push(Event::Html("</div>\n".into()));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
         }
         match &mut event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                *info = info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+                    .into();
+            }
             Event::Start(Tag::Paragraph) => {
                 let index = doc
                     .block_ids
@@ -339,7 +471,7 @@ fn render_events(
                     && id.block.start == span.start
                     && id.span.end <= span.end
                 {
-                    event = Event::Html(format!("<p id=\"{}\">", escaped(id.id)).into());
+                    event = Event::Html(format!("<p id=\"{prefix}b-{}\">", escaped(id.id)).into());
                     attached_marker = Some(id.span.start);
                 }
             }
@@ -363,7 +495,8 @@ fn render_events(
                             format!("{base}~{count}")
                         }
                     };
-                    if options.include_toc {
+                    let anchor = format!("{prefix}{anchor}");
+                    if options.include_toc && prefix == "lmd-" {
                         result.toc.push(TocEntry {
                             level,
                             id: anchor.clone(),
@@ -372,6 +505,9 @@ fn render_events(
                     }
                     *id = Some(anchor.into());
                 }
+            }
+            Event::Start(Tag::FootnoteDefinition(id)) | Event::FootnoteReference(id) => {
+                *id = format!("{prefix}fn-{id}").into();
             }
             Event::Start(Tag::Table(alignments)) => alignments.clear(),
             Event::Start(
@@ -401,7 +537,17 @@ fn render_events(
                         .push(issue(DiagnosticCode::UnsafeUrl, span, line));
                     continue;
                 };
-                *dest_url = url.into();
+                *dest_url = if let Some(block) = url.strip_prefix("#^") {
+                    format!("#{prefix}b-{block}").into()
+                } else if let Some(anchor) = url.strip_prefix('#')
+                    && (anchor.starts_with("h-")
+                        || anchor == "s0"
+                        || matches!(anchor.as_bytes(), [b'h', b'1'..=b'6', b'-', ..]))
+                {
+                    format!("#{prefix}{anchor}").into()
+                } else {
+                    url.into()
+                };
             }
             Event::End(TagEnd::Link | TagEnd::Image) if links.pop() == Some(false) => continue,
             Event::Html(_) | Event::InlineHtml(_) | Event::Text(_) => {
@@ -438,6 +584,31 @@ fn render_events(
         }
         events.push(event);
     }
-    events.extend(blocks.map(|slot| Event::Html(slot.html.into())));
+    for slot in blocks {
+        block_event(slot, 0, &mut components, &mut events);
+    }
+    for _ in components {
+        events.push(Event::Html("</div>\n".into()));
+    }
     pulldown_cmark::html::push_html(&mut result.html, events.into_iter());
+}
+
+fn block_event(
+    slot: Slot,
+    depth: usize,
+    components: &mut Vec<(usize, usize)>,
+    events: &mut Vec<Event<'_>>,
+) {
+    match slot.placement {
+        Placement::Open(id) => components.push((id, depth)),
+        Placement::Close(id) => {
+            if components.last() == Some(&(id, depth)) {
+                components.pop();
+                events.push(Event::Html("</div>\n".into()));
+            }
+            return;
+        }
+        _ => {}
+    }
+    events.push(Event::Html(slot.html.into()));
 }

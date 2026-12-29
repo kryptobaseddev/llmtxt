@@ -108,6 +108,7 @@ pub enum DiagnosticCode {
     UnsafeUrl,
     Cycle,
     DepthLimit,
+    EmbedLimit,
     ByteLimit,
     UnknownView,
     ZeroWidth,

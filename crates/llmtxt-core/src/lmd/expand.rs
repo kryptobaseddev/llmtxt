@@ -1,8 +1,9 @@
 use super::address::fragment_span;
-use super::{Diagnostic, DiagnosticCode, LmdDoc, Reference, ReferenceKind, Span, scan};
+use super::{Diagnostic, DiagnosticCode, LmdDoc, Reference, ReferenceKind, scan};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The host checks permissions, interprets schemes and pins, and supplies the
@@ -68,74 +69,131 @@ pub struct Expanded {
 
 /// Expand embeds only. Links and relations remain navigational references.
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded {
-    expand_inner(source, &scan(source), resolver, options, false).0
+    let mut state = Expansion::new(resolver, options, source.len(), false);
+    let mut result = Expanded::default();
+    state.render(source, &mut HashSet::new(), &mut result);
+    result
 }
 
-pub(super) fn expand_inner(
-    source: &str,
-    doc: &LmdDoc<'_>,
-    resolver: &dyn Resolver,
-    options: ExpandOptions,
-    for_html: bool,
-) -> (Expanded, Vec<usize>) {
-    let mut state = Expansion {
-        resolver,
-        options,
-        for_html,
-        missing: Vec::new(),
-        projected: source.len(),
-        remaining: options.max_bytes,
-        active: Vec::new(),
-        used: HashSet::new(),
-        result: Expanded::default(),
-    };
-    state.render(source, doc, 0..source.len());
-    (state.result, state.missing)
-}
+// Also bound attempts that return no bytes, fail, or produce a tiny view.
+const MAX_EMBEDS: usize = 256;
 
-struct Expansion<'a> {
+pub(super) struct Expansion<'a> {
     resolver: &'a dyn Resolver,
     options: ExpandOptions,
-    for_html: bool,
-    // Offsets in expanded text let HTML distinguish missing embeds from cycles.
-    missing: Vec<usize>,
     projected: usize,
     remaining: usize,
-    active: Vec<Arc<str>>,
-    used: HashSet<Source>,
-    result: Expanded,
+    scan_remaining: usize,
+    attempts: usize,
+    pub(super) active: Vec<Arc<str>>,
+    cache: Option<HashMap<String, Rc<Resolution>>>,
+    cache_remaining: usize,
 }
 
-impl Expansion<'_> {
-    fn render(&mut self, text: &str, doc: &LmdDoc<'_>, span: Span) {
-        let mut cursor = span.start;
-        for r in &doc.references {
-            if r.kind != ReferenceKind::Embed || r.span.start < cursor || r.span.end > span.end {
+pub(super) struct Embed {
+    pub text: String,
+    pub source: Source,
+    pub full: bool,
+    pub index: usize,
+}
+
+impl<'a> Expansion<'a> {
+    pub(super) fn new(
+        resolver: &'a dyn Resolver,
+        options: ExpandOptions,
+        projected: usize,
+        cache: bool,
+    ) -> Self {
+        Self {
+            resolver,
+            options,
+            projected,
+            remaining: options.max_bytes,
+            scan_remaining: options.max_bytes,
+            attempts: 0,
+            active: Vec::new(),
+            cache: cache.then(HashMap::new),
+            cache_remaining: options.max_bytes,
+        }
+    }
+
+    fn render(&mut self, text: &str, used: &mut HashSet<Source>, result: &mut Expanded) {
+        let mut cursor = 0;
+        for r in &scan(text).references {
+            if r.kind != ReferenceKind::Embed {
                 continue;
             }
-            self.result.text.push_str(&text[cursor..r.span.start]);
-            if let Err(code) = self.embed(r) {
-                if self.for_html && code == DiagnosticCode::Missing {
-                    self.missing.push(self.result.text.len());
+            result.text.push_str(&text[cursor..r.span.start]);
+            match self.embed(r) {
+                Ok(embed) => {
+                    if used.insert(embed.source.clone()) {
+                        result.sources.push(embed.source.clone());
+                    }
+                    if embed.full {
+                        self.active.push(embed.source.address.into());
+                        self.render(&embed.text, used, result);
+                        self.active.pop();
+                    } else {
+                        result.text.push_str(&embed.text);
+                    }
                 }
-                self.result.text.push_str(&text[r.span.clone()]);
-                self.result.diagnostics.push(Diagnostic {
-                    code,
-                    address: self.active.last().cloned(),
-                    span: r.span.clone(),
-                    line: r.line,
-                });
+                Err(code) => {
+                    result.text.push_str(&text[r.span.clone()]);
+                    result.diagnostics.push(Diagnostic {
+                        code,
+                        address: self.active.last().cloned(),
+                        span: r.span.clone(),
+                        line: r.line,
+                    });
+                }
             }
             cursor = r.span.end;
         }
-        self.result.text.push_str(&text[cursor..span.end]);
+        result.text.push_str(&text[cursor..]);
     }
 
-    fn embed(&mut self, reference: &Reference<'_>) -> Result<(), DiagnosticCode> {
+    // A render may need the same revision first as a link, then as an embed.
+    // Keep only a bounded amount of resolver-owned content for this render.
+    pub(super) fn lookup(&mut self, r: &Reference<'_>) -> Result<Rc<Resolution>, DiagnosticCode> {
+        let Some(cache) = &mut self.cache else {
+            return Ok(Rc::new(self.resolver.resolve(r)));
+        };
+        if let Some(found) = cache.get(r.address) {
+            return Ok(Rc::clone(found));
+        }
+        if self.cache_remaining == 0 {
+            return Err(DiagnosticCode::ByteLimit);
+        }
+        let found = Rc::new(self.resolver.resolve(r));
+        if let Resolution::Found {
+            text,
+            address,
+            hash,
+        } = found.as_ref()
+        {
+            let bytes = text
+                .len()
+                .saturating_add(address.len())
+                .saturating_add(hash.len());
+            if bytes > self.cache_remaining {
+                self.cache_remaining = 0;
+                return Err(DiagnosticCode::ByteLimit);
+            }
+            self.cache_remaining -= bytes;
+        }
+        cache.insert(r.address.into(), Rc::clone(&found));
+        Ok(found)
+    }
+
+    pub(super) fn embed(&mut self, r: &Reference<'_>) -> Result<Embed, DiagnosticCode> {
         if self.active.len() >= usize::from(self.options.max_depth) {
             return Err(DiagnosticCode::DepthLimit);
         }
-        let view = match reference.view {
+        if self.attempts >= MAX_EMBEDS {
+            return Err(DiagnosticCode::EmbedLimit);
+        }
+        self.attempts += 1;
+        let view = match r.view {
             None | Some("") => self.options.default_view,
             Some("full") => View::Full,
             Some("outline") => View::Outline,
@@ -143,81 +201,88 @@ impl Expansion<'_> {
             Some("card") => View::Card,
             _ => return Err(DiagnosticCode::UnknownView),
         };
+        if self.scan_remaining == 0 {
+            return Err(DiagnosticCode::ByteLimit);
+        }
+        let resolution = self.lookup(r)?;
         let Resolution::Found {
             text,
             address,
             hash,
-        } = self.resolver.resolve(reference)
+        } = resolution.as_ref()
         else {
             return Err(DiagnosticCode::Missing);
         };
+        if text.len() > self.scan_remaining {
+            self.scan_remaining = 0;
+            return Err(DiagnosticCode::ByteLimit);
+        }
+        self.scan_remaining -= text.len();
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
-        if view == View::Full && reference.fragment.is_none() && text.len() > self.remaining {
-            return Err(DiagnosticCode::ByteLimit);
-        }
-        let doc = scan(&text);
-        let mut span = if let Some(fragment) = reference.fragment.filter(|s| !s.is_empty()) {
-            fragment_span(&doc.fragments(text.len()), fragment)
-                .cloned()
-                .ok_or(DiagnosticCode::Missing)?
-        } else {
-            0..text.len()
-        };
-        if self.for_html
-            && view == View::Full
-            && let Some(meta) = &doc.frontmatter
-        {
-            span.start = span.start.max(meta.end).min(span.end);
-        }
-        let selected = &text[span.clone()];
-        let replacement = match view {
-            View::Full => Cow::Borrowed(selected),
-            View::Outline => Cow::Owned(
-                doc.headings
-                    .iter()
-                    .filter(|h| span.contains(&h.span.start))
-                    .map(|h| &text[h.span.clone()])
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            View::Summary => {
-                if span == (0..text.len()) {
-                    doc.field(&text, "summary")
-                        .or_else(|| doc.field(&text, "description"))
-                        .unwrap_or_else(|| Cow::Borrowed(paragraph(&text, &doc)))
-                } else {
-                    Cow::Borrowed(paragraph(selected, &scan(selected)))
-                }
-            }
-            View::Card => {
-                let title = doc.title(&text, &address);
-                Cow::Owned(format!("{title} ({address}, {} bytes)", selected.len()))
-            }
-        };
-        let base = self.projected.saturating_sub(reference.span.len());
+        let replacement = select(text, address, r.fragment, view)?;
+        let base = self.projected.saturating_sub(r.span.len());
         if replacement.len() > self.remaining || base > self.options.max_bytes - replacement.len() {
             return Err(DiagnosticCode::ByteLimit);
         }
         self.projected = base + replacement.len();
         self.remaining -= replacement.len();
-        let source = Source {
-            address: address.clone(),
-            hash,
-        };
-        if self.used.insert(source.clone()) {
-            self.result.sources.push(source);
-        }
-        if view == View::Full {
-            self.active.push(address.into());
-            self.render(&text, &doc, span);
-            self.active.pop();
-        } else {
-            self.result.text.push_str(&replacement);
-        }
-        Ok(())
+        Ok(Embed {
+            text: replacement.into_owned(),
+            source: Source {
+                address: address.clone(),
+                hash: hash.clone(),
+            },
+            full: view == View::Full,
+            index: self.attempts,
+        })
     }
+}
+
+fn select<'a>(
+    text: &'a str,
+    address: &str,
+    fragment: Option<&str>,
+    view: View,
+) -> Result<Cow<'a, str>, DiagnosticCode> {
+    let fragment = fragment.filter(|s| !s.is_empty());
+    if view == View::Full && fragment.is_none() {
+        return Ok(Cow::Borrowed(text));
+    }
+    let doc = scan(text);
+    let span = if let Some(fragment) = fragment {
+        fragment_span(&doc.fragments(text.len()), fragment)
+            .cloned()
+            .ok_or(DiagnosticCode::Missing)?
+    } else {
+        0..text.len()
+    };
+    let selected = &text[span.clone()];
+    Ok(match view {
+        View::Full => Cow::Borrowed(selected),
+        View::Outline => Cow::Owned(
+            doc.headings
+                .iter()
+                .filter(|h| span.contains(&h.span.start))
+                .map(|h| &text[h.span.clone()])
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        View::Summary => {
+            if span == (0..text.len()) {
+                doc.field(text, "summary")
+                    .or_else(|| doc.field(text, "description"))
+                    .unwrap_or_else(|| Cow::Borrowed(paragraph(text, &doc)))
+            } else {
+                Cow::Borrowed(paragraph(selected, &scan(selected)))
+            }
+        }
+        View::Card => {
+            let title = doc.title(text, address);
+            Cow::Owned(format!("{title} ({address}, {} bytes)", selected.len()))
+        }
+    })
 }
 
 fn paragraph<'a>(text: &'a str, doc: &LmdDoc<'_>) -> &'a str {

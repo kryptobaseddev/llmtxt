@@ -93,7 +93,12 @@ pub(super) fn references<'a>(
             .filter(|(s, t)| name(s) && !t.is_empty())
             .map_or((None, base), |(s, t)| (Some(s), t));
         let embed = open > span.start && before.strip_suffix('!').is_some_and(|s| !escaped(s));
-        let relation = before.trim_end().strip_suffix("::").filter(|s| name(s));
+        // An earlier reference already disqualifies the line as a relation.
+        let relation = if refs.last().is_some_and(|r| r.line == line) {
+            None
+        } else {
+            before.trim_end().strip_suffix("::").filter(|s| name(s))
+        };
         let (kind, start) = if embed {
             (ReferenceKind::Embed, open - 1)
         } else if relation.is_some() {

@@ -455,6 +455,21 @@ fn attributes(attrs: &str) -> Option<BTreeMap<&str, String>> {
     }
     let mut rest = attrs.strip_prefix('{')?.strip_suffix('}')?.trim();
     while !rest.is_empty() {
+        // Adjacent quoted attributes need not have whitespace between them.
+        if !rest.starts_with(['#', '.']) {
+            let (key, value) = rest.split_once('=')?;
+            if !name(key) {
+                return None;
+            }
+            let (value, tail) = if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+                value[1..].split_once(quote)?
+            } else {
+                value.split_once(char::is_whitespace).unwrap_or((value, ""))
+            };
+            result.insert(key, value.to_owned());
+            rest = tail.trim_start();
+            continue;
+        }
         let (token, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         if let Some(id) = token.strip_prefix('#') {
             result.insert("id", id.to_owned());
@@ -464,18 +479,6 @@ fn attributes(attrs: &str) -> Option<BTreeMap<&str, String>> {
                 entry.push(' ');
             }
             entry.push_str(class);
-        } else {
-            let (key, value) = rest.split_once('=')?;
-            if !name(key) {
-                return None;
-            }
-            if let Some(quote @ ('"' | '\'')) = value.chars().next() {
-                let (value, after) = value[1..].split_once(quote)?;
-                result.insert(key, value.to_owned());
-                rest = after.trim_start();
-                continue;
-            }
-            result.insert(key, token.split_once('=')?.1.to_owned());
         }
         rest = tail.trim_start();
     }
