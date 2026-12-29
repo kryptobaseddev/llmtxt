@@ -7,15 +7,13 @@
 //! Supports three index profiles:
 //! - [`IndexProfile::Minimal`]: omits `composition` (rebuilt on demand from pack object recipes).
 //! - [`IndexProfile::Default`]: indexes HEAD (latest) versions in `composition` and `ident_refs`,
-//!   plus a compact `version_changes` delta table for version-to-version chunk diffs (keeping the
-//!   compact index web under 15% of pack size while preserving lookup, entry, outline, and backlinks).
+//!   plus a `version_changes` delta table for version-to-version chunk diffs while preserving
+//!   lookup, entry, outline, and backlinks.
 //! - [`IndexProfile::Full`]: indexes every historical version in `composition` and `ident_refs`.
 
 use crate::pack::chunk::ChunkRef;
 use crate::pack::codec::CodecRegistry;
-use crate::pack::error::{
-    Limits, PackError, encode_len_prefixed, encode_varint_u32, encode_varint_u64, sha256_bytes,
-};
+use crate::pack::error::{Limits, PackError, sha256_bytes};
 use crate::pack::ids::IdentifierRow;
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::reader::PackReader;
@@ -23,7 +21,6 @@ use crate::pack::stage::{Source, StageRegistry};
 use crate::pack::tables::PackTables;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Cursor;
 
 /// Compute the canonical 32-byte digest of a [`PackTables`] snapshot.
 ///
@@ -53,8 +50,8 @@ pub fn pack_digest(tables: &PackTables) -> [u8; 32] {
 pub enum IndexProfile {
     /// Omit `composition` completely (rebuildable on demand from pack object recipes).
     Minimal,
-    /// Index latest (HEAD) versions in `composition` and `ident_refs` plus compact
-    /// `version_changes` chunk deltas (default: compact index < 15% of pack size).
+    /// Index latest (HEAD) versions in `composition` and `ident_refs` plus `version_changes`
+    /// chunk deltas.
     #[default]
     Default,
     /// Index every historical version in `composition` and `ident_refs`.
@@ -721,207 +718,6 @@ impl IndexWeb {
             .map(|s| s.scope.len() + 18 + s.tok_plane.len() + s.bg_plane.len() + s.q_plane.len())
             .sum();
         let total_bytes = documents_bytes
-            + versions_bytes
-            + composition_bytes
-            + version_changes_bytes
-            + blocks_bytes
-            + refs_bytes
-            + identifiers_bytes
-            + ident_refs_bytes
-            + search_index_bytes;
-        IndexTableSizes {
-            documents_bytes,
-            versions_bytes,
-            composition_bytes,
-            version_changes_bytes,
-            blocks_bytes,
-            refs_bytes,
-            identifiers_bytes,
-            ident_refs_bytes,
-            search_index_bytes,
-            total_bytes,
-        }
-    }
-
-    /// Encode each table as sorted, delta-coded, zstd-compressed compact postings inside the pack
-    /// (storing `pack_digest` once in the header instead of repeating 32 B per row) and report
-    /// exact compressed bytes per table!
-    pub fn compact_table_byte_sizes(&self) -> IndexTableSizes {
-        let zstd_len = |raw: &[u8]| -> usize {
-            if raw.is_empty() {
-                0
-            } else {
-                zstd::encode_all(Cursor::new(raw), 19)
-                    .map(|v| v.len())
-                    .unwrap_or(raw.len())
-            }
-        };
-
-        // 1. documents (dict-coded task/mime, delta-coded doc slugs, no repeated pack_digest!)
-        let mut buf_docs = Vec::new();
-        let mut doc_id_to_idx: HashMap<&str, u32> = HashMap::with_capacity(self.documents.len());
-        let mut sha_to_idx: HashMap<[u8; 32], u32> = HashMap::with_capacity(self.versions.len());
-        let mut mime_dict: BTreeMap<&str, u32> = BTreeMap::new();
-        for d in &self.documents {
-            mime_dict.entry(d.mime.as_str()).or_insert(0);
-        }
-        for (i, (_, slot)) in mime_dict.iter_mut().enumerate() {
-            *slot = i as u32;
-        }
-        encode_varint_u32(self.documents.len() as u32, &mut buf_docs);
-        for (i, d) in self.documents.iter().enumerate() {
-            doc_id_to_idx.insert(d.doc_id.as_str(), i as u32);
-            encode_len_prefixed(d.doc_id.as_bytes(), &mut buf_docs);
-            encode_len_prefixed(d.head_version_uid.as_bytes(), &mut buf_docs);
-            encode_varint_u32(mime_dict[d.mime.as_str()], &mut buf_docs);
-            encode_varint_u64(d.head_size, &mut buf_docs);
-            encode_varint_u32(d.version_count, &mut buf_docs);
-            buf_docs.push(u8::from(d.cold));
-            encode_varint_u32(d.links_in, &mut buf_docs);
-            encode_varint_u32(d.links_out, &mut buf_docs);
-            encode_varint_u32(d.updated_rank, &mut buf_docs);
-        }
-        let documents_bytes = zstd_len(&buf_docs);
-
-        // 2. versions (doc_idx + delta-coded seq_rank + compact flags; SHA references pack object table)
-        let mut buf_vers = Vec::new();
-        encode_varint_u32(self.versions.len() as u32, &mut buf_vers);
-        let mut prev_doc = 0u32;
-        for (i, v) in self.versions.iter().enumerate() {
-            sha_to_idx.entry(v.sha256).or_insert(i as u32);
-            let didx = doc_id_to_idx.get(v.doc_id.as_str()).copied().unwrap_or(0);
-            let d = didx.wrapping_sub(prev_doc);
-            encode_varint_u32(d, &mut buf_vers);
-            prev_doc = didx;
-            encode_len_prefixed(v.version_uid.as_bytes(), &mut buf_vers);
-            encode_varint_u64(v.byte_size, &mut buf_vers);
-            buf_vers.push((u8::from(v.superseded) << 1) | u8::from(v.cold));
-            encode_varint_u32(v.seq_rank, &mut buf_vers);
-        }
-        let versions_bytes = zstd_len(&buf_vers);
-
-        // 3. composition (grouped by object_idx, delta-coded chunk_id + byte_len + 4B sha prefix)
-        let mut buf_comp = Vec::new();
-        encode_varint_u32(self.composition.len() as u32, &mut buf_comp);
-        let mut prev_cid = 0i64;
-        for c in &self.composition {
-            let oidx = sha_to_idx.get(&c.object_sha256).copied().unwrap_or(0);
-            encode_varint_u32(oidx, &mut buf_comp);
-            let delta = (c.chunk_id as i64) - prev_cid;
-            let zz = ((delta << 1) ^ (delta >> 63)) as u32;
-            encode_varint_u32(zz, &mut buf_comp);
-            prev_cid = c.chunk_id as i64;
-            encode_varint_u32(c.block_id, &mut buf_comp);
-            encode_varint_u32(c.byte_len, &mut buf_comp);
-            buf_comp.extend_from_slice(&c.chunk_sha_prefix);
-        }
-        let composition_bytes = zstd_len(&buf_comp);
-
-        // 4. version_changes (sorted delta-coded added/removed chunk IDs per version!)
-        let mut buf_vc = Vec::new();
-        encode_varint_u32(self.version_changes.len() as u32, &mut buf_vc);
-        for vc in &self.version_changes {
-            let didx = doc_id_to_idx.get(vc.doc_id.as_str()).copied().unwrap_or(0);
-            encode_varint_u32(didx, &mut buf_vc);
-            encode_len_prefixed(vc.version_uid.as_bytes(), &mut buf_vc);
-            encode_varint_u32(vc.added_chunk_ids.len() as u32, &mut buf_vc);
-            let mut prev = 0u32;
-            for &cid in &vc.added_chunk_ids {
-                encode_varint_u32(cid.saturating_sub(prev), &mut buf_vc);
-                prev = cid;
-            }
-            encode_varint_u32(vc.removed_chunk_ids.len() as u32, &mut buf_vc);
-            prev = 0;
-            for &cid in &vc.removed_chunk_ids {
-                encode_varint_u32(cid.saturating_sub(prev), &mut buf_vc);
-                prev = cid;
-            }
-        }
-        let version_changes_bytes = zstd_len(&buf_vc);
-
-        // 5. blocks
-        let mut buf_blk = Vec::new();
-        for b in &self.blocks {
-            encode_varint_u32(b.block_id, &mut buf_blk);
-            encode_varint_u32(b.raw_len, &mut buf_blk);
-            encode_varint_u32(b.comp_len, &mut buf_blk);
-            encode_varint_u32(b.chunk_count, &mut buf_blk);
-            buf_blk.extend_from_slice(&b.sha256);
-        }
-        let blocks_bytes = zstd_len(&buf_blk);
-
-        // 6. refs (sorted delta-coded adjacency postings by doc_idx + kind_idx)
-        let mut buf_refs = Vec::new();
-        let mut rkind_dict: BTreeMap<&str, u32> = BTreeMap::new();
-        for r in &self.refs {
-            rkind_dict.entry(r.kind.as_str()).or_insert(0);
-        }
-        for (i, (_, slot)) in rkind_dict.iter_mut().enumerate() {
-            *slot = i as u32;
-        }
-        encode_varint_u32(self.refs.len() as u32, &mut buf_refs);
-        let mut prev_from = 0u32;
-        for r in &self.refs {
-            let fi = doc_id_to_idx.get(r.from_id.as_str()).copied().unwrap_or(0);
-            let ti = doc_id_to_idx.get(r.to_id.as_str()).copied().unwrap_or(0);
-            encode_varint_u32(fi.wrapping_sub(prev_from), &mut buf_refs);
-            prev_from = fi;
-            encode_varint_u32(ti, &mut buf_refs);
-            encode_varint_u32(rkind_dict[r.kind.as_str()], &mut buf_refs);
-        }
-        let refs_bytes = zstd_len(&buf_refs);
-
-        // 7. identifiers
-        let mut buf_ids = Vec::new();
-        for idr in &self.identifiers {
-            encode_len_prefixed(idr.kind.as_bytes(), &mut buf_ids);
-            buf_ids.push(idr.width);
-            encode_len_prefixed(&idr.entries, &mut buf_ids);
-            buf_ids.push(idr.mask_width);
-            encode_len_prefixed(&idr.block_masks, &mut buf_ids);
-        }
-        let identifiers_bytes = zstd_len(&buf_ids);
-
-        // 8. ident_refs (sorted postings: unique value -> delta-coded doc_idx list!)
-        let mut postings: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
-        for ir in &self.ident_refs {
-            let didx = doc_id_to_idx.get(ir.doc_id.as_str()).copied().unwrap_or(0);
-            postings
-                .entry((ir.kind.as_str(), ir.value_hex.as_str()))
-                .or_default()
-                .push(didx);
-        }
-        let mut buf_ir = Vec::new();
-        encode_varint_u32(postings.len() as u32, &mut buf_ir);
-        for ((k, val), mut docs) in postings {
-            docs.sort_unstable();
-            docs.dedup();
-            encode_len_prefixed(k.as_bytes(), &mut buf_ir);
-            encode_len_prefixed(val.as_bytes(), &mut buf_ir);
-            encode_varint_u32(docs.len() as u32, &mut buf_ir);
-            let mut prev = 0u32;
-            for d in docs {
-                encode_varint_u32(d.saturating_sub(prev), &mut buf_ir);
-                prev = d;
-            }
-        }
-        let ident_refs_bytes = zstd_len(&buf_ir);
-
-        // 9. search_index
-        let mut buf_si = Vec::new();
-        for s in &self.search_index {
-            encode_len_prefixed(s.scope.as_bytes(), &mut buf_si);
-            encode_varint_u32(s.group_id, &mut buf_si);
-            encode_len_prefixed(&s.tok_plane, &mut buf_si);
-            encode_len_prefixed(&s.bg_plane, &mut buf_si);
-            encode_len_prefixed(&s.q_plane, &mut buf_si);
-        }
-        let search_index_bytes = zstd_len(&buf_si);
-
-        // Header stores pack_digest(32) + profile(1) + complete(1) ONCE!
-        let header_bytes = 34;
-        let total_bytes = header_bytes
-            + documents_bytes
             + versions_bytes
             + composition_bytes
             + version_changes_bytes

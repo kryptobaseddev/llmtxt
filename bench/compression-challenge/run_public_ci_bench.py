@@ -202,7 +202,6 @@ def main():
     bms = atlas["index_build_ms"]
     raw_b = totals["raw_bytes"]
     pack_b = totals["pack_alone_bytes"]
-    def_compact_b = profiles["default"]["compact_bytes"]["total"]
     def_sqlite_b = profiles["default"]["sqlite_file_bytes"]
     full_sqlite_b = profiles["full"]["sqlite_file_bytes"]
 
@@ -216,13 +215,12 @@ def main():
         "",
         f"Public CI reference corpus: `{manifest_cfg['repo']}` @ `{pinned}` (`{full_objects:,}` objects, `{full_bytes:,}` raw bytes).",
         "",
-        "### 1. Three Totals Side by Side (Public `cleo-full` Corpus)",
+        "### 1. Real Storage Totals Side by Side (Public `cleo-full` Corpus)",
         "",
         "| Storage Configuration | Index Bytes (% of Pack) | Total Bytes | Ratio vs Raw |",
         "|---|---:|---:|---:|",
         f"| **Plain baseline (`zstd-3` per object)** | — | {totals['plain_zstd3_bytes']:,} | {totals['plain_zstd3_ratio']}x |",
         f"| **Pack alone (`ltxp zstd/1`)** | 0 (0.0%) | {pack_b:,} | **{totals['pack_alone_ratio']}x** |",
-        f"| **Pack + Default IndexWeb (compact in-pack)** | {def_compact_b:,} ({totals['default_compact_pct_of_pack']}%) | {totals['pack_plus_default_compact_bytes']:,} | **{totals['pack_plus_default_compact_ratio']}x** |",
         f"| **Pack + Default IndexWeb (real SQLite + indexes)** | {def_sqlite_b:,} ({def_sqlite_b * 100.0 / max(1, pack_b):.2f}%) | {totals['pack_plus_default_sqlite_bytes']:,} | **{totals['pack_plus_default_sqlite_ratio']}x** |",
     ]
     if pg_def_total is not None:
@@ -230,8 +228,6 @@ def main():
             f"| **Pack + Default IndexWeb (real Postgres `pg_total_relation_size`)** | {pg_def_total:,} ({pg_def_total * 100.0 / max(1, pack_b):.2f}%) | {pack_b + pg_def_total:,} | **{fmt_ratio(raw_b, pack_b + pg_def_total)}** |"
         )
     lines.extend([
-        f"| Pack + Full IndexWeb (compact in-pack) | {profiles['full']['compact_bytes']['total']:,} ({profiles['full']['pct_of_pack']}%) | {totals['pack_plus_full_compact_bytes']:,} | {totals['pack_plus_full_compact_ratio']}x |",
-        f"| Pack + Full IndexWeb (uncompressed rows — old baseline) | {profiles['full']['raw_row_bytes']['total']:,} ({profiles['full']['raw_row_bytes']['total'] * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_raw_bytes']:,} | {totals['pack_plus_full_raw_ratio']}x |",
         f"| Pack + Full IndexWeb (real SQLite + indexes) | {full_sqlite_b:,} ({full_sqlite_b * 100.0 / max(1, pack_b):.1f}%) | {totals['pack_plus_full_sqlite_bytes']:,} | {totals['pack_plus_full_sqlite_ratio']}x |",
     ])
     if pg_full_total is not None:
@@ -245,31 +241,29 @@ def main():
         "",
         f"IndexWeb rebuild time: **Minimal** = `{bms['minimal']} ms`, **Default** = `{bms['default']} ms`, **Full** = `{bms['full']} ms`.",
         "",
-        "| Table | Full Raw (B) | Default Raw (B) | Default Compact (B) | Postgres Default (B) | Postgres Full (B) | What It Buys |",
-        "|---|---:|---:|---:|---:|---:|---|",
+        "| Table | Full Raw (B) | Default Raw (B) | Postgres Default (B) | Postgres Full (B) | What It Buys |",
+        "|---|---:|---:|---:|---:|---|",
     ])
     for tbl in ["documents", "versions", "composition", "version_changes", "blocks", "refs", "identifiers", "ident_refs", "search_index"]:
         fr = profiles["full"]["raw_row_bytes"][tbl]
         dr = profiles["default"]["raw_row_bytes"][tbl]
-        dc = profiles["default"]["compact_bytes"][tbl]
         pgd = f"{pg_def['per_table'].get(tbl, {}).get('total_bytes', 0):,}" if pg_def else "—"
         pgf = f"{pg_full['per_table'].get(tbl, {}).get('total_bytes', 0):,}" if pg_full else "—"
-        lines.append(f"| `{tbl}` | {fr:,} | {dr:,} | {dc:,} | {pgd} | {pgf} | {TABLE_PURPOSE[tbl]} |")
+        lines.append(f"| `{tbl}` | {fr:,} | {dr:,} | {pgd} | {pgf} | {TABLE_PURPOSE[tbl]} |")
     lines.append(
-        f"| **TOTAL** | **{profiles['full']['raw_row_bytes']['total']:,}** | **{profiles['default']['raw_row_bytes']['total']:,}** | **{def_compact_b:,} ({totals['default_compact_pct_of_pack']}% of pack)** | **{f'{pg_def_total:,}' if pg_def_total is not None else '—'}** | **{f'{pg_full_total:,}' if pg_full_total is not None else '—'}** | SQLite Default={def_sqlite_b:,} B, Full={full_sqlite_b:,} B |"
+        f"| **TOTAL** | **{profiles['full']['raw_row_bytes']['total']:,}** | **{profiles['default']['raw_row_bytes']['total']:,}** | **{f'{pg_def_total:,}' if pg_def_total is not None else '—'}** | **{f'{pg_full_total:,}' if pg_full_total is not None else '—'}** | SQLite Default={def_sqlite_b:,} B, Full={full_sqlite_b:,} B |"
     )
 
     lines.extend([
         "",
-        "### 3. Public Corpus Harness Results (Pack Alone + Pack With Default Index)",
+        "### 3. Public Corpus Harness Results (Pack Alone + Pack With Real SQLite Index)",
         "",
-        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack + Default Compact Index (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
+        "| Corpus | Build | Objects | Raw Bytes | Pack Alone (Ratio) | Pack + Default SQLite Index (Ratio) | Pack (s) | Unpack (s) | Warm (ms) | Cold p50 (ms) | Search p50 (ms) | Lossless |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ])
     for r in harness_results:
-        # For cleo-full rows show exact measured combined total; for subsets note index overhead applies proportionally
         if r["corpus_label"] == "cleo-full":
-            comb = r["store_bytes"] + def_compact_b
+            comb = r["store_bytes"] + def_sqlite_b
             comb_str = f"{comb:,} ({fmt_ratio(r['raw_bytes'], comb)})"
         else:
             comb_str = "— (see cleo-full)"
@@ -281,10 +275,10 @@ def main():
 
     lines.extend([
         "",
-        "### 4. Deterministic Synthetic Workloads (Pack Alone vs Pack + Index vs Plain Baseline)",
+        "### 4. Deterministic Synthetic Workloads (Pack Alone vs Pack + Real SQLite vs Plain Baseline)",
         "",
-        "| Workload | Raw Bytes | Plain `zstd-3/obj` (Ratio) | Pack Alone (Ratio) | Pack + Default Compact Index (Ratio) | Pack + Default SQLite (Ratio) | Index Build (ms) | Append Cost | Latest Cold/Warm (ms) | Old Cold/Warm (ms) | Search (ms, exact) |",
-        "|---|---:|---:|---:|---:|---:|---:|---|---|---|---|",
+        "| Workload | Raw Bytes | Plain `zstd-3/obj` (Ratio) | Pack Alone (Ratio) | Pack + Default SQLite (Ratio) | Index Build (ms) | Append Cost | Latest Cold/Warm (ms) | Old Cold/Warm (ms) | Search (ms, exact) |",
+        "|---|---:|---:|---:|---:|---:|---|---|---|---|",
     ])
     for w in synth["workloads"]:
         append_s = (
@@ -294,7 +288,7 @@ def main():
         )
         lines.append(
             f"| {w['workload']} | {w['raw_bytes']:,} | {w['zstd3_per_object_bytes']:,} ({w['zstd3_ratio']}x) | "
-            f"{w['ltxp_pack_bytes']:,} (**{w['ltxp_ratio']}x**) | {w['ltxp_plus_index_web_bytes']:,} (**{w['ltxp_plus_index_web_ratio']}x**) | "
+            f"{w['ltxp_pack_bytes']:,} (**{w['ltxp_ratio']}x**) | "
             f"{w['ltxp_plus_sqlite_bytes']:,} ({w['ltxp_plus_sqlite_ratio']}x) | {w['index_build_ms']} | {append_s} | "
             f"{w['cold_read_latest_ms']} ({w['cold_read_latest_blocks']} blk) / {w['warm_read_latest_ms']} | "
             f"{w['cold_read_old_ms']} ({w['cold_read_old_blocks']} blk) / {w['warm_read_old_ms']} | "

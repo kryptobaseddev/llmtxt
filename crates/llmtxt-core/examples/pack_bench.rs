@@ -547,7 +547,6 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let web_def =
         IndexWeb::rebuild(&tables1000, &[], None, &Limits::default()).map_err(|e| e.to_string())?;
     let index_build_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
-    let idx_def_compact = web_def.compact_table_byte_sizes();
     let idx_def_raw = web_def.table_byte_sizes();
 
     let web_full = IndexWeb::rebuild_strict(
@@ -627,7 +626,6 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let search_exact = got_hits == expected_hits;
 
-    let pack_plus_def_compact = flat1000.len() + idx_def_compact.total_bytes;
     let pack_plus_def_sqlite = flat1000.len() + sqlite_def_bytes as usize;
 
     Ok(json!({
@@ -638,13 +636,9 @@ fn run_long_doc_1000_saves() -> Result<serde_json::Value, String> {
         "zstd3_ratio": round2(raw_total as f64 / zstd_per_obj_total as f64),
         "ltxp_pack_bytes": flat1000.len(),
         "ltxp_ratio": round2(raw_total as f64 / flat1000.len() as f64),
-        "index_web_default_compact_bytes": idx_def_compact.total_bytes,
         "index_web_default_raw_bytes": idx_def_raw.total_bytes,
         "index_web_default_sqlite_bytes": sqlite_def_bytes,
         "index_web_full_raw_bytes": idx_full_raw.total_bytes,
-        "index_web_bytes": idx_def_compact.total_bytes,
-        "ltxp_plus_index_web_bytes": pack_plus_def_compact,
-        "ltxp_plus_index_web_ratio": round2(raw_total as f64 / pack_plus_def_compact as f64),
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
@@ -762,7 +756,6 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
     let web_def =
         IndexWeb::rebuild(&tables10k, &[], None, &Limits::default()).map_err(|e| e.to_string())?;
     let index_build_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
-    let idx_def_compact = web_def.compact_table_byte_sizes();
     let idx_def_raw = web_def.table_byte_sizes();
 
     let sq_tmp = std::env::temp_dir().join("ltxp_synth_10k_default.sqlite");
@@ -820,7 +813,6 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
         .collect();
     let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let pack_plus_def_compact = flat10k.len() + idx_def_compact.total_bytes;
     let pack_plus_def_sqlite = flat10k.len() + sqlite_def_bytes as usize;
 
     Ok(json!({
@@ -831,12 +823,8 @@ fn run_10000_small_entries() -> Result<serde_json::Value, String> {
         "zstd3_ratio": round2(raw_total as f64 / zstd_per_obj_total as f64),
         "ltxp_pack_bytes": flat10k.len(),
         "ltxp_ratio": round2(raw_total as f64 / flat10k.len() as f64),
-        "index_web_default_compact_bytes": idx_def_compact.total_bytes,
         "index_web_default_raw_bytes": idx_def_raw.total_bytes,
         "index_web_default_sqlite_bytes": sqlite_def_bytes,
-        "index_web_bytes": idx_def_compact.total_bytes,
-        "ltxp_plus_index_web_bytes": pack_plus_def_compact,
-        "ltxp_plus_index_web_ratio": round2(raw_total as f64 / pack_plus_def_compact as f64),
         "ltxp_plus_sqlite_bytes": pack_plus_def_sqlite,
         "ltxp_plus_sqlite_ratio": round2(raw_total as f64 / pack_plus_def_sqlite as f64),
         "index_build_ms": round2(index_build_ms),
@@ -986,11 +974,8 @@ fn run_atlas_public_bench(
     let build_full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
 
     let sizes_min_raw = web_min.table_byte_sizes();
-    let sizes_min_compact = web_min.compact_table_byte_sizes();
     let sizes_def_raw = web_def.table_byte_sizes();
-    let sizes_def_compact = web_def.compact_table_byte_sizes();
     let sizes_full_raw = web_full.table_byte_sizes();
-    let sizes_full_compact = web_full.compact_table_byte_sizes();
 
     // Materialize REAL SQLite databases for Default and Full profiles (with exact DDL + secondary indexes)
     let tmp_def = std::env::temp_dir().join("ltxp_public_default.sqlite");
@@ -1271,10 +1256,8 @@ fn run_atlas_public_bench(
         },
     });
 
-    let pack_plus_def_compact = pack_bytes + sizes_def_compact.total_bytes;
     let pack_plus_def_sqlite = pack_bytes + sqlite_def_bytes as usize;
     let pack_plus_full_raw = pack_bytes + sizes_full_raw.total_bytes;
-    let pack_plus_full_compact = pack_bytes + sizes_full_compact.total_bytes;
     let pack_plus_full_sqlite = pack_bytes + sqlite_full_bytes as usize;
 
     Ok(json!({
@@ -1292,13 +1275,9 @@ fn run_atlas_public_bench(
             "plain_zstd3_ratio": round2(raw_bytes as f64 / zstd3_per_obj_total.max(1) as f64),
             "pack_alone_bytes": pack_bytes,
             "pack_alone_ratio": round2(raw_bytes as f64 / pack_bytes.max(1) as f64),
-            "pack_plus_default_compact_bytes": pack_plus_def_compact,
-            "pack_plus_default_compact_ratio": round2(raw_bytes as f64 / pack_plus_def_compact.max(1) as f64),
-            "default_compact_pct_of_pack": round2(sizes_def_compact.total_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
             "pack_plus_default_sqlite_bytes": pack_plus_def_sqlite,
             "pack_plus_default_sqlite_ratio": round2(raw_bytes as f64 / pack_plus_def_sqlite.max(1) as f64),
-            "pack_plus_full_compact_bytes": pack_plus_full_compact,
-            "pack_plus_full_compact_ratio": round2(raw_bytes as f64 / pack_plus_full_compact.max(1) as f64),
+            "default_sqlite_pct_of_pack": round2(sqlite_def_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
             "pack_plus_full_raw_bytes": pack_plus_full_raw,
             "pack_plus_full_raw_ratio": round2(raw_bytes as f64 / pack_plus_full_raw.max(1) as f64),
             "pack_plus_full_sqlite_bytes": pack_plus_full_sqlite,
@@ -1312,25 +1291,19 @@ fn run_atlas_public_bench(
         "index_profiles": {
             "minimal": {
                 "raw_row_bytes": sizes_to_json(sizes_min_raw),
-                "compact_bytes": sizes_to_json(sizes_min_compact),
-                "pct_of_pack": round2(sizes_min_compact.total_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
             },
             "default": {
                 "raw_row_bytes": sizes_to_json(sizes_def_raw),
-                "compact_bytes": sizes_to_json(sizes_def_compact),
-                "pct_of_pack": round2(sizes_def_compact.total_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
                 "sqlite_file_bytes": sqlite_def_bytes,
                 "sqlite_dbstat_bytes": sqlite_def_dbstat,
             },
             "full": {
                 "raw_row_bytes": sizes_to_json(sizes_full_raw),
-                "compact_bytes": sizes_to_json(sizes_full_compact),
-                "pct_of_pack": round2(sizes_full_compact.total_bytes as f64 * 100.0 / pack_bytes.max(1) as f64),
                 "sqlite_file_bytes": sqlite_full_bytes,
                 "sqlite_dbstat_bytes": sqlite_full_dbstat,
             },
         },
-        "index_table_bytes": sizes_to_json(sizes_def_compact),
+        "index_table_bytes_default_raw": sizes_to_json(sizes_def_raw),
         "index_table_bytes_full_raw": sizes_to_json(sizes_full_raw),
         "read_path_tiers": read_path_tiers,
         "entry_map": {

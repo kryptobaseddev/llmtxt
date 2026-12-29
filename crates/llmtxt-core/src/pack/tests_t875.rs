@@ -473,9 +473,8 @@ fn index_web_default_profile_outline_matches_full_and_shrinks_composition() {
         "Default profile must populate compact version_changes deltas"
     );
     assert!(
-        web_default.compact_table_byte_sizes().total_bytes
-            < web_full.table_byte_sizes().total_bytes,
-        "compact Default index must be smaller than raw Full rows"
+        web_default.table_byte_sizes().total_bytes < web_full.table_byte_sizes().total_bytes,
+        "Default profile logical index must be smaller than Full profile"
     );
 
     // outline(doc, Some("v1")) must return identical changed_since markers under Default & Full!
