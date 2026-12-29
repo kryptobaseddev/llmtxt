@@ -1,0 +1,402 @@
+{
+  "frontmatter": {
+    "start": 1,
+    "end": 28
+  },
+  "sections": [
+    {
+      "id": "s0",
+      "title": "",
+      "span": {
+        "start": 0,
+        "end": 40
+      },
+      "sha256": "68ff25b10152d98fd6270c037bb6ea822e2c2c7032f49dbc42de75a343b7ca42"
+    },
+    {
+      "id": "h-東京-é-ada-文-project-space-rev-id-a-here",
+      "title": "東京\rÉ\t@Ada #文 [[ project:space/🐋@rev#^id |á 🦀]] ^here",
+      "span": {
+        "start": 40,
+        "end": 223
+      },
+      "sha256": "c381c0dd7dc94ff3c68243b6f336a959bcbce98ef0987b43f98d32fd0b704628"
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b-f1945cd6c19e56b3c1c78943ef5ec18116907a4ca1efc40a57d48ab1db7adfc5",
+      "kind": "other",
+      "span": {
+        "start": 0,
+        "end": 1
+      },
+      "sha256": "f1945cd6c19e56b3c1c78943ef5ec18116907a4ca1efc40a57d48ab1db7adfc5"
+    },
+    {
+      "id": "b-28be2d1c19b93f3dd9dd9bbf25aff134b402c2a2bf0469762b0f924c208a6802",
+      "kind": "frontmatter",
+      "span": {
+        "start": 1,
+        "end": 28
+      },
+      "sha256": "28be2d1c19b93f3dd9dd9bbf25aff134b402c2a2bf0469762b0f924c208a6802"
+    },
+    {
+      "id": "b-72df6f3726f264843535dba1823982b2504e49eb57a42e94d4421956bd88faa4",
+      "kind": "heading",
+      "span": {
+        "start": 28,
+        "end": 40
+      },
+      "sha256": "72df6f3726f264843535dba1823982b2504e49eb57a42e94d4421956bd88faa4"
+    },
+    {
+      "id": "b-5ad6719eccfa78228001d76c28a182745d48fc5fcb1f102d341985053b04bbce",
+      "kind": "heading",
+      "span": {
+        "start": 40,
+        "end": 46
+      },
+      "sha256": "5ad6719eccfa78228001d76c28a182745d48fc5fcb1f102d341985053b04bbce"
+    },
+    {
+      "id": "b-3e144f1cfd43951189e98e4ab02f51b0e746a6075940017dec7e08c07c3985bc",
+      "kind": "paragraph",
+      "span": {
+        "start": 46,
+        "end": 149
+      },
+      "sha256": "3e144f1cfd43951189e98e4ab02f51b0e746a6075940017dec7e08c07c3985bc"
+    },
+    {
+      "id": "b-8b4973e124d8d4723d2b7d4ef8a840c45cabbad9ec78e6bfdf71cbe3b241cb05",
+      "kind": "heading",
+      "span": {
+        "start": 149,
+        "end": 156
+      },
+      "sha256": "8b4973e124d8d4723d2b7d4ef8a840c45cabbad9ec78e6bfdf71cbe3b241cb05"
+    },
+    {
+      "id": "b-d8696cbbf263b634b64a994b5e0dd84949964ffed112684e222a8acbca50f8cd",
+      "kind": "component",
+      "span": {
+        "start": 156,
+        "end": 190
+      },
+      "sha256": "d8696cbbf263b634b64a994b5e0dd84949964ffed112684e222a8acbca50f8cd"
+    },
+    {
+      "id": "b-ade0659da4b2cc8f23d121e57321b8cf9ee36ad84187b5a8bc4f9a6ef79cb355",
+      "kind": "codeFence",
+      "span": {
+        "start": 190,
+        "end": 212
+      },
+      "sha256": "ade0659da4b2cc8f23d121e57321b8cf9ee36ad84187b5a8bc4f9a6ef79cb355"
+    },
+    {
+      "id": "b-01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+      "kind": "other",
+      "span": {
+        "start": 212,
+        "end": 213
+      },
+      "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+    },
+    {
+      "id": "b-b8d3fc3c4e6d35057f6a4eb299187f77a7c06fab4bcc3bb07c3c42356bcdc45b",
+      "kind": "paragraph",
+      "span": {
+        "start": 213,
+        "end": 223
+      },
+      "sha256": "b8d3fc3c4e6d35057f6a4eb299187f77a7c06fab4bcc3bb07c3c42356bcdc45b"
+    }
+  ],
+  "fences": [
+    {
+      "span": {
+        "start": 190,
+        "end": 212
+      },
+      "opening": {
+        "start": 190,
+        "end": 198
+      },
+      "body": {
+        "start": 198,
+        "end": 209
+      },
+      "closing": {
+        "start": 209,
+        "end": 212
+      }
+    }
+  ],
+  "headings": [
+    {
+      "title": "🐋 Café",
+      "level": 1,
+      "sectionId": "s0",
+      "span": {
+        "start": 28,
+        "end": 38
+      },
+      "line": 4,
+      "markerSpan": {
+        "start": 28,
+        "end": 29
+      },
+      "textSpan": {
+        "start": 30,
+        "end": 38
+      }
+    },
+    {
+      "title": "東京",
+      "level": 2,
+      "sectionId": "h-東京-é-ada-文-project-space-rev-id-a-here",
+      "span": {
+        "start": 40,
+        "end": 45
+      },
+      "line": 5,
+      "markerSpan": {
+        "start": 40,
+        "end": 42
+      },
+      "textSpan": {
+        "start": 43,
+        "end": 45
+      }
+    },
+    {
+      "title": "東京",
+      "level": 2,
+      "sectionId": "h-東京-é-ada-文-project-space-rev-id-a-here",
+      "span": {
+        "start": 149,
+        "end": 154
+      },
+      "line": 9,
+      "markerSpan": {
+        "start": 149,
+        "end": 151
+      },
+      "textSpan": {
+        "start": 152,
+        "end": 154
+      }
+    }
+  ],
+  "references": [
+    {
+      "kind": "mention",
+      "address": "@Ada",
+      "target": "Ada",
+      "scheme": null,
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 48,
+        "end": 52
+      },
+      "line": 6,
+      "targetSpan": {
+        "start": 49,
+        "end": 52
+      },
+      "revisionSpan": null,
+      "fragmentSpan": null,
+      "labelSpan": null,
+      "viewSpan": null
+    },
+    {
+      "kind": "tag",
+      "address": "#文",
+      "target": "文",
+      "scheme": null,
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 53,
+        "end": 55
+      },
+      "line": 6,
+      "targetSpan": {
+        "start": 54,
+        "end": 55
+      },
+      "revisionSpan": null,
+      "fragmentSpan": null,
+      "labelSpan": null,
+      "viewSpan": null
+    },
+    {
+      "kind": "link",
+      "address": "project:space/🐋@rev",
+      "target": "space/🐋",
+      "scheme": "project",
+      "revision": "rev",
+      "fragment": "^id",
+      "label": "á 🦀",
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 56,
+        "end": 92
+      },
+      "line": 6,
+      "targetSpan": {
+        "start": 67,
+        "end": 75
+      },
+      "revisionSpan": {
+        "start": 76,
+        "end": 79
+      },
+      "fragmentSpan": {
+        "start": 80,
+        "end": 83
+      },
+      "labelSpan": {
+        "start": 85,
+        "end": 90
+      },
+      "viewSpan": null
+    },
+    {
+      "kind": "relation",
+      "address": "old",
+      "target": "old",
+      "scheme": null,
+      "revision": null,
+      "fragment": "Plan",
+      "label": null,
+      "view": null,
+      "relation": "supersedes",
+      "span": {
+        "start": 99,
+        "end": 124
+      },
+      "line": 7,
+      "targetSpan": {
+        "start": 114,
+        "end": 117
+      },
+      "revisionSpan": null,
+      "fragmentSpan": {
+        "start": 118,
+        "end": 122
+      },
+      "labelSpan": null,
+      "viewSpan": null
+    },
+    {
+      "kind": "embed",
+      "address": "doc",
+      "target": "doc",
+      "scheme": null,
+      "revision": null,
+      "fragment": "^id",
+      "label": null,
+      "view": "outline",
+      "relation": null,
+      "span": {
+        "start": 126,
+        "end": 148
+      },
+      "line": 8,
+      "targetSpan": {
+        "start": 129,
+        "end": 132
+      },
+      "revisionSpan": null,
+      "fragmentSpan": {
+        "start": 133,
+        "end": 136
+      },
+      "labelSpan": null,
+      "viewSpan": {
+        "start": 138,
+        "end": 145
+      }
+    },
+    {
+      "kind": "link",
+      "address": "文",
+      "target": "文",
+      "scheme": null,
+      "revision": null,
+      "fragment": null,
+      "label": null,
+      "view": null,
+      "relation": null,
+      "span": {
+        "start": 179,
+        "end": 184
+      },
+      "line": 11,
+      "targetSpan": {
+        "start": 181,
+        "end": 182
+      },
+      "revisionSpan": null,
+      "fragmentSpan": null,
+      "labelSpan": null,
+      "viewSpan": null
+    }
+  ],
+  "blockIds": [
+    {
+      "id": "id",
+      "span": {
+        "start": 220,
+        "end": 223
+      },
+      "block": {
+        "start": 213,
+        "end": 219
+      },
+      "line": 16
+    }
+  ],
+  "components": [
+    {
+      "name": "panel",
+      "attributes": {
+        "hint": "🐾"
+      },
+      "line": 10,
+      "parent": null,
+      "span": {
+        "start": 156,
+        "end": 190
+      },
+      "opening": {
+        "start": 156,
+        "end": 177
+      },
+      "body": {
+        "start": 177,
+        "end": 185
+      },
+      "closing": {
+        "start": 185,
+        "end": 190
+      }
+    }
+  ],
+  "firstParagraph": {
+    "start": 46,
+    "end": 149
+  }
+}
