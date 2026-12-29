@@ -113,6 +113,7 @@ impl Resolver for Host<'_> {
             return None;
         }
         Some(CitationTarget {
+            address: doc.addresses[0].clone(),
             text: doc.body.clone(),
             revision: r.revision?.into(),
             state: RevisionState::Current,

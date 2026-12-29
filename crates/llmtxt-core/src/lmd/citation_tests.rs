@@ -34,6 +34,7 @@ impl Resolver for Records {
             "B@3" => (RECORD_B, Current),
             "large@3" => {
                 return Some(CitationTarget {
+                    address: r.address.into(),
                     revision: "3".into(),
                     text: format!("{RECORD_B}{}", "x".repeat(2048)),
                     state: Current,
@@ -49,6 +50,7 @@ impl Resolver for Records {
             ),
             "wrong@3" => {
                 return Some(CitationTarget {
+                    address: r.address.into(),
                     revision: "4".into(),
                     text: RECORD_B.into(),
                     state: Changed,
@@ -58,6 +60,7 @@ impl Resolver for Records {
             _ => return None,
         };
         Some(CitationTarget {
+            address: r.address.into(),
             revision: r.revision?.to_owned(),
             text: text.into(),
             state,
@@ -108,7 +111,7 @@ fn moved_passage_is_verified_only_in_the_pinned_revision() {
     let result = expand(&format!("!{old}"), &resolver, ExpandOptions::default());
     assert_eq!(result.text, RULE);
     assert_eq!(result.sources[0].address, "project:demo/old@3");
-    assert_eq!(result.sources[0].hash, hash_content(RECORD_B));
+    assert_eq!(result.sources[0].hash, hash_content(RULE));
     assert_eq!(resolver.ordinary.get(), 0);
 }
 
@@ -421,6 +424,7 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
     impl Resolver for Echo {
         fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: "wrong body".into(),
                 state: RevisionState::Current,
@@ -465,6 +469,7 @@ fn digest_pins_check_actual_bytes_even_if_the_resolver_echoes_the_hash() {
 #[test]
 fn subject_lookup_reports_only_in_force_records_or_a_scoped_conflict() {
     let target = |state, text: &str| CitationTarget {
+        address: "receipt".into(),
         state,
         text: text.into(),
         revision: "3".into(),
@@ -530,6 +535,7 @@ fn whole_digest_uses_checked_state_instead_of_assuming_current() {
                 _ => return None,
             };
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: RULE.into(),
                 state,
@@ -566,6 +572,7 @@ fn checked_budget_charges_each_passage_not_full_targets() {
         fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
             self.0.set(self.0.get() + 1);
             Some(CitationTarget {
+                address: r.address.into(),
                 revision: r.revision?.into(),
                 text: "x".repeat(3 * 1024 * 1024),
                 state: RevisionState::Current,

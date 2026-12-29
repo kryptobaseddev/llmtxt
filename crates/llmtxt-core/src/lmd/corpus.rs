@@ -90,7 +90,7 @@ fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>)
     };
     let mut dangling = BTreeSet::new();
     for (&from, input) in &corpus {
-        let mut visible = plans.get(from).map(|p| p.reader_spans(&revoked));
+        let mut visible = plans.get(from).map(|p| p.reader_spans(&revoked, false));
         for r in &input.doc.references {
             let span = match &mut visible {
                 Some(spans) => match spans.next() {
@@ -169,7 +169,7 @@ pub fn reader_map(docs: &[(&str, &str)], token_budget: usize, resolver: &dyn Res
     let mut projected = BTreeMap::new();
     for (address, input) in corpus {
         let text = &clean[address];
-        let doc = plans[address].project(input.text, text, &revoked);
+        let doc = plans[address].project(input.text, text, &revoked, false);
         let fragments = doc.fragments(text.len());
         projected.insert(
             address,

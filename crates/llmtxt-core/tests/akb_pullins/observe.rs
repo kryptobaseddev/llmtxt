@@ -39,6 +39,7 @@ impl Resolver for Recorder<'_> {
     fn resolve_digest(&self, r: &Reference<'_>) -> Option<DigestTarget> {
         let grant = self.record(r, "resolve_digest")?;
         Some(DigestTarget::Section {
+            address: grant.address,
             id: r.target.into(),
             text: grant.text,
             title: grant.title,

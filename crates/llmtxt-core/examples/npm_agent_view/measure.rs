@@ -47,6 +47,7 @@ impl Resolver for Snapshot<'_> {
     fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
         (r.target == "npm-config" && r.akb_pin() == Some(AkbPin::Digest(self.hash))).then(|| {
             CitationTarget {
+                address: "npm-config".into(),
                 revision: self.hash.to_owned(),
                 text: self.source.to_owned(),
                 state: RevisionState::Current,

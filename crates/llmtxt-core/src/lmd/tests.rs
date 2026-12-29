@@ -262,8 +262,9 @@ fn full_outline_summary_and_card() {
         )
     );
     assert!(result.diagnostics.is_empty());
-    assert_eq!(result.sources.len(), 3);
+    assert_eq!(result.sources.len(), 6);
     assert_eq!(result.sources[0].hash, hash_content(book));
+    assert_eq!(result.sources[1].hash, hash_content("# One\n## Two"));
     let options = ExpandOptions {
         default_view: View::Summary,
         ..Default::default()
@@ -323,8 +324,9 @@ fn cycles_use_canonical_address_and_only_active_ancestors() {
             .iter()
             .all(|d| d.code == DiagnosticCode::Cycle && d.address.as_deref() == Some("b"))
     );
-    // The hash of b would fingerprint the redacted alias.
-    assert!(matches!(result.sources.as_slice(), [source] if source.address == "a"));
+    assert!(matches!(result.sources.as_slice(), [a, b] if a.address == "a" && b.address == "b"));
+    assert_eq!(result.sources[0].hash, hash_content("A B …"));
+    assert_eq!(result.sources[1].hash, hash_content("B …"));
 }
 
 #[test]

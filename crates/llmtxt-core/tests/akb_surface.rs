@@ -20,10 +20,11 @@ impl Resolver for Access {
     }
 
     fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
-        let Resolution::Found { text, .. } = self.resolve(r) else {
+        let Resolution::Found { address, text, .. } = self.resolve(r) else {
             return None;
         };
         Some(CitationTarget {
+            address,
             revision: r.revision?.into(),
             text,
             state: RevisionState::Current,
@@ -230,8 +231,9 @@ fn section_pins_bind_identity_text_and_optional_title() {
             panic!("unchecked section")
         }
 
-        fn resolve_digest(&self, _: &Reference<'_>) -> Option<DigestTarget> {
+        fn resolve_digest(&self, r: &Reference<'_>) -> Option<DigestTarget> {
             Some(DigestTarget::Section {
+                address: format!("a@{}", r.revision?),
                 id: "a".into(),
                 text: self.0.into(),
                 title: self.1.map(str::to_owned),
@@ -332,11 +334,157 @@ impl Resolver for Child<'_> {
 
     fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
         Some(CitationTarget {
+            address: "child".into(),
             text: self.0.into(),
             revision: r.revision?.into(),
             state: RevisionState::Current,
         })
     }
+}
+
+fn journal(address: &str) -> String {
+    format!("# Journal\n\nPreview.\n\n## Window\n\nAmber ^memo\n\n## Aside\n\n[[{address}]]")
+}
+
+fn excerpt() -> String {
+    let body = journal("child");
+    let start = body.find("Amber").unwrap();
+    format!("!{}", cite("child@3", &body, start..start + 5).unwrap())
+}
+
+fn check_view(input: &str, visible: &str) {
+    for address in ["child", "restricted@7"] {
+        let body = journal(address);
+        let host = Child(&body);
+        let text = expand(input, &host, Default::default());
+        let page = render(input, &host);
+        assert!(text.text.contains(visible) && page.html.contains(visible));
+        assert!(matches!(text.sources.as_slice(), [s] if s.hash == hash_content(&text.text)));
+        let output = serde_json::to_string(&(text, page)).unwrap();
+        assert!(!output.contains(&hash_content(&body)));
+        assert!(!output.contains("restricted"));
+    }
+}
+
+#[test]
+fn outline_hashes_only_delivered_headings() {
+    check_view("![[child|outline]]", "Window");
+}
+
+#[test]
+fn summary_hashes_only_the_delivered_paragraph() {
+    check_view("![[child|summary]]", "Preview.");
+}
+
+#[test]
+fn block_hashes_only_delivered_text() {
+    check_view("![[child#^memo]]", "Amber");
+}
+
+#[test]
+fn section_hashes_only_delivered_text() {
+    check_view("![[child#Window]]", "Amber");
+}
+
+#[test]
+fn passage_hashes_only_delivered_text() {
+    check_view(&excerpt(), "Amber");
+}
+
+#[test]
+fn card_hashes_only_the_rendered_card() {
+    check_view("![[child|card]]", "Journal (child,");
+}
+
+#[test]
+fn changing_an_unseen_address_cannot_change_any_reader_bytes() {
+    let input = format!(
+        "![[child|outline]] ![[child|summary]] ![[child#^memo]] ![[child#Window]] {} ![[child|card]] ![[child]]",
+        excerpt()
+    );
+    let project = |address| {
+        let body = journal(address);
+        let host = Child(&body);
+        let roots = [("root", input.as_str())];
+        let text = expand(&input, &host, Default::default());
+        assert_eq!(text.text.ends_with("[[child]]"), address == "child");
+        serde_json::to_string(&(
+            text,
+            render(&input, &host),
+            reader_graph(&roots, &host),
+            reader_map(&roots, usize::MAX, &host),
+        ))
+        .unwrap()
+    };
+    let denied = project("oak@7");
+    assert_ne!(denied, project("child"));
+    assert_eq!(denied, project("much-longer-maple@29"));
+}
+
+#[test]
+fn html_citation_attributes_cannot_fingerprint_a_refused_reference() {
+    for address in ["child", "private"] {
+        let body = format!("[[{address}]] amber");
+        let host = Child(&body);
+        for link in [
+            cite("child@3", &body, 0..body.len()).unwrap(),
+            cite("child@3", &body, body.len() - 5..body.len()).unwrap(),
+            format!("[[ref:child@{}]]", hash_content(&body)),
+        ] {
+            let text = expand(&link, &host, Default::default());
+            let page = render(&link, &host);
+            if address == "child" {
+                assert_eq!(text.text, link);
+                assert!(page.html.contains("data-revision="));
+                assert_eq!(page.html.contains("data-passage="), link.contains('~'));
+            } else {
+                assert_eq!(text.text, "…");
+                assert_eq!(page.html, "<p>…</p>\n");
+                assert!(reader_graph(&[("root", &link)], &host).edges.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn digest_embeds_keep_unseen_bytes_out_of_headings_and_maps() {
+    struct Pinned<'a>(&'a str);
+    impl Resolver for Pinned<'_> {
+        fn resolve(&self, r: &Reference<'_>) -> Resolution {
+            Child(self.0).resolve(r)
+        }
+
+        fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+            Some(CitationTarget {
+                address: format!("child@{}", hash_content(self.0)),
+                ..Child(self.0).resolve_citation(r)?
+            })
+        }
+    }
+    let project = |address| {
+        let body = journal(address);
+        let pin = hash_content(&body);
+        let host = Pinned(&body);
+        let input =
+            format!("## See ![[ref:child@{pin}#Window]]\n\n![[ref:child@{pin}|card]]\n\n[[child]]");
+        let roots = [("root", input.as_str())];
+        let text = expand(&input, &host, Default::default());
+        assert!(text.text.contains("Amber"));
+        let page = render(&input, &host);
+        assert!(page.html.contains("Amber"));
+        assert!(page.html.contains("Journal (child,"));
+        assert!(page.html.contains("data-target=\"child\""));
+        let output = serde_json::to_string(&(
+            text,
+            page,
+            reader_graph(&roots, &host),
+            reader_map(&roots, usize::MAX, &host),
+        ))
+        .unwrap();
+        assert!(!output.contains(&pin));
+        output
+    };
+    assert_eq!(project("oak@7"), project("much-longer-maple@29"));
 }
 
 #[test]
@@ -578,5 +726,90 @@ fn alias_revocation_is_order_independent_and_local_to_its_source() {
         assert_eq!(page.html.matches('…').count(), 2);
         let graph = reader_graph(&[("root", &source)], &Changing(Cell::new(false)));
         assert!(matches!(graph.edges.as_slice(), [e] if e.to == "other"));
+    }
+}
+
+#[test]
+fn citation_revocation_covers_the_plain_copy_in_either_order() {
+    struct Versions {
+        deny: bool,
+        checked: Cell<usize>,
+    }
+    impl Resolver for Versions {
+        fn resolve(&self, r: &Reference<'_>) -> Resolution {
+            Resolution::Found {
+                address: r.address.into(),
+                text: "blue".into(),
+                hash: hash_content("blue"),
+            }
+        }
+
+        fn resolve_citation(&self, r: &Reference<'_>) -> Option<CitationTarget> {
+            self.checked.set(self.checked.get() + 1);
+            if self.deny && self.checked.get() == 2 {
+                return None;
+            }
+            Some(CitationTarget {
+                address: "doc".into(),
+                revision: r.revision?.into(),
+                text: "blue".into(),
+                state: RevisionState::Current,
+            })
+        }
+
+        fn resolve_digest(&self, r: &Reference<'_>) -> Option<DigestTarget> {
+            let target = self.resolve_citation(r)?;
+            Some(if r.target == "part" {
+                DigestTarget::Section {
+                    address: target.address,
+                    id: "part".into(),
+                    title: None,
+                    text: target.text,
+                    state: target.state,
+                }
+            } else {
+                DigestTarget::Document(target)
+            })
+        }
+    }
+    let section_pin = hash_content(r#"{"id":"part","text":"blue"}"#);
+    for citation in [
+        cite("doc@3", "blue", 0..4).unwrap(),
+        format!("[[ref:alias@{}]]", hash_content("blue")),
+        format!("[[ref:part@{section_pin}]]"),
+    ] {
+        for pair in [
+            format!("!{citation} ![[doc]]"),
+            format!("![[doc]] !{citation}"),
+        ] {
+            let input = format!("{pair} ![[other]]");
+            for deny in [false, true] {
+                let host = || Versions {
+                    deny,
+                    checked: Cell::new(0),
+                };
+                let resolver = host();
+                let text = expand(&input, &resolver, Default::default());
+                assert_eq!(resolver.checked.get(), 2);
+                let page = render(&input, &host());
+                let roots = [("root", input.as_str())];
+                let graph = reader_graph(&roots, &host());
+                let summary = reader_map(&roots, usize::MAX, &host());
+                if deny {
+                    assert_eq!(text.text, "… … blue");
+                    assert!(matches!(text.sources.as_slice(), [s] if s.address == "other"));
+                    assert_eq!(page.html.matches('…').count(), 2);
+                    assert!(matches!(graph.edges.as_slice(), [e] if e.to == "other"));
+                    assert_eq!(summary.text, map(&[("root", "… … ![[other]]")], usize::MAX));
+                } else {
+                    assert_eq!(text.text, "blue blue blue");
+                    assert!(matches!(text.sources.as_slice(), [doc, other]
+                        if doc.address == "doc" && other.address == "other"));
+                    assert_eq!(page.html.matches("blue").count(), 3);
+                    assert_eq!(graph.edges.len(), 3);
+                    assert_eq!(summary.text, map(&roots, usize::MAX));
+                }
+            }
+        }
     }
 }

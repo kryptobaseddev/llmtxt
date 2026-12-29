@@ -15,8 +15,8 @@ use std::sync::Arc;
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
 
-    /// Return the requested revision and its standing, or None for missing
-    /// or forbidden. Existing resolvers fail closed for checked citations.
+    /// Supply the same canonical address as resolve for the same record.
+    /// Return None for missing or forbidden revisions.
     fn resolve_citation(&self, _reference: &Reference<'_>) -> Option<CitationTarget> {
         None
     }
@@ -71,6 +71,7 @@ impl Default for ExpandOptions {
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize)]
 pub struct Source {
     pub address: String,
+    /// SHA-256 of the exact UTF-8 text delivered by this embed.
     pub hash: String,
 }
 
@@ -83,7 +84,7 @@ pub struct Expanded {
     /// A reader-safe limit code, without source positions or identifiers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<DiagnosticCode>,
-    /// Unique delivered sources in order of first use.
+    /// Unique (canonical address, delivered hash) pairs in order of first use.
     pub sources: Vec<Source>,
 }
 
@@ -121,12 +122,19 @@ pub(super) fn incomplete(issues: &[Diagnostic]) -> Option<DiagnosticCode> {
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
 
-pub(super) struct Lookup {
+// Host-only evidence. A verified document may still have a much smaller reader view.
+#[derive(PartialEq, Eq)]
+pub(super) struct Binding {
+    address: String,
+    supplied_hash: Option<String>,
+    body_hash: String,
     pub status: CitationStatus,
+}
+
+pub(super) struct Lookup {
+    pub binding: Binding,
     pub text: Option<Arc<str>>,
     body: String,
-    body_hash: String,
-    source: Source,
 }
 
 pub(super) struct Expansion<'a> {
@@ -153,9 +161,8 @@ struct Occurrence {
 }
 
 struct Inclusion {
-    source: Source,
-    status: CitationStatus,
-    body_hash: String,
+    binding: Binding,
+    pin_checks: Plan,
     embed: Option<Embed>,
 }
 
@@ -163,6 +170,7 @@ pub(super) struct Embed {
     pub text: String,
     card: Option<Span>,
     passage: Option<Span>,
+    private_pin: bool,
     pub index: usize,
     pub plan: Plan,
 }
@@ -183,8 +191,11 @@ impl Occurrence {
 
     fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
         let item = self.result.as_deref().map_err(|code| *code)?;
-        if revoked.contains(&item.source.address) {
+        if revoked.contains(&item.binding.address) {
             return Err(DiagnosticCode::Missing);
+        }
+        for check in &item.pin_checks.0 {
+            check.visible(revoked)?;
         }
         // Do not expose even the outer pin or range of an unsafe excerpt.
         if let Some(embed) = &item.embed
@@ -204,25 +215,35 @@ impl Plan {
     pub(super) fn truncated(&self) -> bool {
         self.0.iter().any(|item| match &item.result {
             Err(code) => code.is_limit(),
-            Ok(inclusion) => inclusion.embed.as_ref().is_some_and(|e| e.plan.truncated()),
+            Ok(inclusion) => {
+                inclusion.pin_checks.truncated()
+                    || inclusion.embed.as_ref().is_some_and(|e| e.plan.truncated())
+            }
         })
     }
 
     pub(super) fn reader_spans(
         &self,
         revoked: &HashSet<String>,
+        inline: bool,
     ) -> impl Iterator<Item = Option<super::Span>> {
         let mut cursor = 0;
         let mut projected = 0;
         self.0.iter().map(move |item| {
             projected += item.span.start - cursor;
             cursor = item.span.end;
-            if let Err(code) = item.visible(revoked) {
-                projected += code.marker().len();
-                return None;
-            }
             let start = projected;
-            projected += item.span.len();
+            match item.visible(revoked) {
+                Err(code) => {
+                    projected += code.marker().len();
+                    return None;
+                }
+                Ok(i) if i.embed.as_ref().is_some_and(|e| e.private_pin) => {
+                    projected += "…".len();
+                    return inline.then_some(start..projected);
+                }
+                Ok(_) => projected += item.span.len(),
+            }
             Some(start..projected)
         })
     }
@@ -233,9 +254,10 @@ impl Plan {
         original: &'a str,
         clean: &'a str,
         revoked: &HashSet<String>,
+        inline: bool,
     ) -> LmdDoc<'a> {
         let mut doc = structure(clean);
-        for (item, span) in self.0.iter().zip(self.reader_spans(revoked)) {
+        for (item, span) in self.0.iter().zip(self.reader_spans(revoked, inline)) {
             if let Some(span) = span {
                 let mut r = item.reference(original);
                 r.span = span;
@@ -258,28 +280,27 @@ impl Plan {
             match item.visible(revoked) {
                 Ok(inclusion) => {
                     if let Some(embed) = &inclusion.embed {
-                        // A raw source hash would fingerprint redacted bytes.
-                        if embed
-                            .plan
-                            .0
-                            .iter()
-                            .all(|item| item.visible(revoked).is_ok())
-                            && used.insert(inclusion.source.clone())
-                        {
-                            out.sources.push(inclusion.source.clone());
-                        }
+                        let address = embed.reader_address(&inclusion.binding.address);
+                        let offset = out.text.len();
+                        let position = out.sources.len();
                         let start = out.diagnostics.len();
-                        if let Some(card) =
-                            embed.card(&inclusion.source.address, revoked, &mut out.diagnostics)
-                        {
+                        if let Some(card) = embed.card(address, revoked, &mut out.diagnostics) {
                             out.text.push_str(&card);
                         } else {
                             embed.plan.write(&embed.text, revoked, used, out);
                         }
+                        // Hash after redaction and expansion, keeping parents before children.
+                        let source = Source {
+                            address: address.into(),
+                            hash: crate::hash_content(&out.text[offset..]),
+                        };
+                        if used.insert(source.clone()) {
+                            out.sources.insert(position, source);
+                        }
                         for issue in &mut out.diagnostics[start..] {
                             issue
                                 .address
-                                .get_or_insert_with(|| inclusion.source.address.as_str().into());
+                                .get_or_insert_with(|| inclusion.binding.address.as_str().into());
                         }
                     } else {
                         out.text.push_str(&text[item.span.clone()]);
@@ -322,9 +343,16 @@ impl Plan {
                             start,
                             Child {
                                 embed,
-                                address: &inclusion.source.address,
+                                address: embed.reader_address(&inclusion.binding.address),
                             },
                         );
+                        // Inline the child, but keep its original pin out of titles and maps.
+                        if embed.private_pin {
+                            clean.push_str(&text[cursor..item.span.start]);
+                            clean.push('…');
+                            cursor = item.span.end;
+                            offsets.push((clean.len(), cursor));
+                        }
                     }
                 }
                 Err(code) => {
@@ -358,6 +386,16 @@ pub(super) struct Child<'a> {
 }
 
 impl Embed {
+    fn reader_address<'a>(&self, address: &'a str) -> &'a str {
+        if self.private_pin
+            && let Some((base, pin)) = address.rsplit_once('@')
+            && super::citations::digest(pin)
+        {
+            return base;
+        }
+        address
+    }
+
     // A card is derived from the checked document. Its generated address and
     // byte count are never themselves parsed as references.
     pub(super) fn card(
@@ -441,15 +479,32 @@ impl<'a> Expansion<'a> {
             .calls_left
             .checked_sub(1)
             .ok_or(DiagnosticCode::ResolutionLimit)?;
+        let mut pin_checks = Plan(Vec::new());
         let embed = if let Some(view) = view {
             Some(self.select_view(r, &found, view)?)
         } else {
+            // A link exposes its pin verbatim. The start offset also measures the prefix.
+            let end = match r.akb_pin() {
+                Some(AkbPin::Digest(_)) => found.body.len(),
+                _ => r.passage.as_ref().map_or(0, |p| p.bytes.end),
+            };
+            if found.body[..end].contains(['[', '#', '@']) {
+                let mut refs = reader(&found.body).references;
+                refs.retain(|nested| nested.span.start < end);
+                if !refs.is_empty() {
+                    if self.active.len() >= usize::from(self.options.max_depth) {
+                        return Err(DiagnosticCode::DepthLimit);
+                    }
+                    self.active.push(found.binding.address.as_str().into());
+                    pin_checks = self.prepare(&refs, false);
+                    self.active.pop();
+                }
+            }
             None
         };
         Ok(Inclusion {
-            source: found.source,
-            status: found.status,
-            body_hash: found.body_hash,
+            binding: found.binding,
+            pin_checks,
             embed,
         })
     }
@@ -468,27 +523,25 @@ impl<'a> Expansion<'a> {
                 continue;
             };
             let r = item.reference(source);
-            let fresh = self.resolve_target(&r);
-            let failure = match fresh {
-                Ok(f)
+            let code = match self.resolve_target(&r) {
+                Ok(fresh)
                     if !self.denied_requests.contains(r.address)
-                        && f.source == inclusion.source
-                        && f.status == inclusion.status
-                        && f.body_hash == inclusion.body_hash =>
+                        && fresh.binding == inclusion.binding =>
                 {
-                    None
+                    if let Ok(inclusion) = &mut item.result {
+                        if let Some(embed) = &mut inclusion.embed {
+                            self.recheck(&embed.text, &mut embed.plan);
+                        } else {
+                            self.recheck(&fresh.body, &mut inclusion.pin_checks);
+                        }
+                    }
+                    continue;
                 }
-                Ok(_) => Some(DiagnosticCode::Missing),
-                Err(code) => Some(code),
+                Ok(_) => DiagnosticCode::Missing,
+                Err(code) => code,
             };
-            if let Some(code) = failure {
-                self.revoked.insert(inclusion.source.address.clone());
-                item.result = Err(code);
-            } else if let Ok(inclusion) = &mut item.result
-                && let Some(embed) = &mut inclusion.embed
-            {
-                self.recheck(&embed.text, &mut embed.plan);
-            }
+            self.revoked.insert(inclusion.binding.address.clone());
+            item.result = Err(code);
         }
     }
 
@@ -510,17 +563,15 @@ impl<'a> Expansion<'a> {
         }
         let (body, address, supplied_hash, status) =
             if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
-                let (doc, address) = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
+                let doc = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
                     self.resolver
                         .resolve_digest(r)
                         .ok_or(DiagnosticCode::Missing)?
                         .verify(r, pin)?
                 } else {
-                    let doc = self
-                        .resolver
+                    self.resolver
                         .resolve_citation(r)
-                        .ok_or(DiagnosticCode::Missing)?;
-                    (doc, r.address.to_owned())
+                        .ok_or(DiagnosticCode::Missing)?
                 };
                 if Some(doc.revision.as_str()) != r.revision {
                     return Err(DiagnosticCode::Missing);
@@ -532,7 +583,7 @@ impl<'a> Expansion<'a> {
                         successor: successor.into(),
                     },
                 };
-                (doc.text, address, None, status)
+                (doc.text, doc.address, None, status)
             } else {
                 let Resolution::Found {
                     text,
@@ -579,12 +630,14 @@ impl<'a> Expansion<'a> {
         };
         // A host-provided provenance hash alone cannot prove the body stayed put.
         let body_hash = crate::hash_content(&body);
-        let hash = supplied_hash.unwrap_or_else(|| body_hash.clone());
         Ok(Lookup {
+            binding: Binding {
+                address,
+                supplied_hash,
+                body_hash,
+                status,
+            },
             body,
-            body_hash,
-            source: Source { address, hash },
-            status,
             text,
         })
     }
@@ -616,18 +669,20 @@ impl<'a> Expansion<'a> {
         found: &Lookup,
         view: View,
     ) -> Result<Embed, DiagnosticCode> {
-        let address = &found.source.address;
+        let address = &found.binding.address;
         let text = &found.body;
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
         let mut card = None;
         let mut nested = None;
+        let mut private_pin = false;
         let replacement = if let Some(passage) = &r.passage {
             // The fingerprint authenticates the requested bytes. Project whole
             // nested tokens so neither end of the excerpt can bypass a check.
             let mut span = passage.bytes.clone();
             let mut refs = reader(text).references;
+            private_pin = refs.iter().any(|nested| nested.span.start < span.end);
             refs.retain(|r| r.span.start < span.end && r.span.end > span.start);
             if let (Some(first), Some(last)) = (refs.first(), refs.last()) {
                 span.start = span.start.min(first.span.start);
@@ -660,10 +715,18 @@ impl<'a> Expansion<'a> {
             self.prepare(&reader(&replacement).references, view == View::Full)
         };
         self.active.pop();
+        if matches!(r.akb_pin(), Some(AkbPin::Digest(_)))
+            || address
+                .rsplit_once('@')
+                .is_some_and(|(_, pin)| super::citations::digest(pin))
+        {
+            private_pin |= card.is_some() || replacement != text.as_str() || !plan.0.is_empty();
+        }
         Ok(Embed {
             text: replacement.into_owned(),
             card,
             passage,
+            private_pin,
             index,
             plan,
         })

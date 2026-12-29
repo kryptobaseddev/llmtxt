@@ -13,7 +13,7 @@ pub enum AkbPin<'a> {
     Digest(&'a str),
 }
 
-fn digest(value: &str) -> bool {
+pub(super) fn digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -140,6 +140,8 @@ pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, C
 /// slot for the body of the latest revision or of a successor.
 #[derive(Debug)]
 pub struct CitationTarget {
+    /// Canonical address shared with all aliases, including ordinary resolves.
+    pub address: String,
     pub revision: String,
     pub text: String,
     pub state: RevisionState,
@@ -151,6 +153,8 @@ pub struct CitationTarget {
 pub enum DigestTarget {
     Document(CitationTarget),
     Section {
+        /// Canonical address shared with other routes to this section.
+        address: String,
         id: String,
         text: String,
         title: Option<String>,
@@ -173,7 +177,7 @@ impl DigestTarget {
         self,
         r: &Reference<'_>,
         pin: &str,
-    ) -> Result<(CitationTarget, String), DiagnosticCode> {
+    ) -> Result<CitationTarget, DiagnosticCode> {
         match self {
             Self::Document(doc) => {
                 if doc.revision != pin {
@@ -182,9 +186,10 @@ impl DigestTarget {
                 if hash_content(&doc.text) != pin {
                     return Err(DiagnosticCode::DigestMismatch);
                 }
-                Ok((doc, r.address.to_owned()))
+                Ok(doc)
             }
             Self::Section {
+                address,
                 id,
                 text,
                 title,
@@ -193,14 +198,12 @@ impl DigestTarget {
                 if id != r.target || section_digest(&id, &text, title.as_deref()) != pin {
                     return Err(DiagnosticCode::DigestMismatch);
                 }
-                Ok((
-                    CitationTarget {
-                        revision: pin.into(),
-                        text,
-                        state,
-                    },
-                    format!("{id}@{pin}"),
-                ))
+                Ok(CitationTarget {
+                    address,
+                    revision: pin.into(),
+                    text,
+                    state,
+                })
             }
         }
     }
@@ -247,7 +250,7 @@ pub fn check_citations<'a>(
             return None;
         }
         let (status, text) = match state.lookup(&r) {
-            Ok(result) => (result.status, result.text),
+            Ok(result) => (result.binding.status, result.text),
             Err(code) => (
                 match code {
                     DiagnosticCode::PassageNotFound => CitationStatus::PassageNotFound,

@@ -95,7 +95,7 @@ fn document(
         None => (Cow::Borrowed(source), HashMap::new()),
     };
     let original = match checked {
-        Some((plan, revoked)) => plan.project(source, &clean, revoked),
+        Some((plan, revoked)) => plan.project(source, &clean, revoked, true),
         None => scan(source),
     };
     let source = clean.as_ref();
