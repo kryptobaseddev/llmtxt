@@ -4,6 +4,7 @@
 mod address;
 mod corpus;
 mod expand;
+mod reference;
 mod scan;
 
 use serde::Serialize;
@@ -53,14 +54,17 @@ pub enum ReferenceKind {
     Link,
     Embed,
     Relation,
+    Mention,
+    Tag,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Reference<'a> {
     pub kind: ReferenceKind,
-    /// Includes any scheme and revision, without fragment or label.
+    /// Includes any scheme and revision, or the leading @ or # for prose references.
     pub address: &'a str,
     pub scheme: Option<&'a str>,
+    /// Local target without the scheme, revision, or mention/tag prefix.
     pub target: &'a str,
     pub revision: Option<&'a str>,
     /// Heading or section id, or a block id including its leading caret.

@@ -1,7 +1,8 @@
-use super::{BlockId, Component, Heading, LmdDoc, Reference, ReferenceKind, Section, Span};
+use super::reference::references;
+use super::{BlockId, Component, Heading, LmdDoc, Section, Span};
 use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::{BTreeMap, HashMap};
 
 /// Scan without normalizing or copying the original Markdown.
@@ -18,6 +19,7 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
     };
     let markdown = Markdown::parse(source, body);
     let mut headings = markdown.headings.into_iter().peekable();
+    let mut components = markdown.components.into_iter().peekable();
     let mut stack = Vec::new();
     let mut fences = Vec::new();
     let mut offset = 0;
@@ -29,6 +31,11 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
             continue;
         }
         let text = source[from..offset].trim_end_matches(['\r', '\n']);
+        while let Some(mut block) = components.next_if(|b| b.span.start < offset) {
+            block.line = line;
+            block.parent = stack.last().map(|&(_, i)| i);
+            doc.components.push(block);
+        }
         while let Some((span, level)) = headings.next_if(|(span, _)| span.start < offset) {
             let section = doc.sections.partition_point(|s| s.span.end <= span.start);
             if let Some(section) = doc.sections.get(section) {
@@ -153,14 +160,18 @@ fn sections(source: &str) -> Vec<Section<'_>> {
     sections
 }
 
-pub(super) fn slug(title: &str) -> String {
+pub(super) fn letter_or_number(c: char) -> bool {
     // is_alphanumeric also accepts certain combining marks outside \p{L}\p{N}.
     let categories = CodePointMapData::<GeneralCategory>::new();
     let allowed = GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
+    allowed.contains(categories.get(c))
+}
+
+pub(super) fn slug(title: &str) -> String {
     let mut out = String::new();
     let mut separator = false;
     for c in title.to_lowercase().chars() {
-        if allowed.contains(categories.get(c)) {
+        if letter_or_number(c) {
             if separator {
                 out.push('-');
             }
@@ -178,6 +189,7 @@ struct Markdown {
     opaque: Vec<Span>,
     headings: Vec<(Span, u8)>,
     paragraphs: Vec<Span>,
+    components: Vec<Component<'static>>,
 }
 
 impl Markdown {
@@ -187,15 +199,89 @@ impl Markdown {
             | Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_STRIKETHROUGH;
-        for (event, range) in Parser::new_ext(&source[body..], options).into_offset_iter() {
+        let parser = Parser::new_ext(&source[body..], options);
+        for (_, def) in parser.reference_definitions().iter() {
+            md.opaque.push(body + def.span.start..body + def.span.end);
+        }
+        let mut previous_end = body;
+        let mut html = HashMap::new();
+        let mut sandbox = false;
+        for (event, range) in parser.into_offset_iter() {
             let span = body + range.start..body + range.end;
+            let raw = &source[span.clone()];
+            let end = if matches!(event, Event::Start(_)) {
+                span.start
+            } else {
+                span.end
+            };
             match event {
-                Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => md.opaque.push(span),
+                Event::Code(_) => md.opaque.push(span),
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    sandbox =
+                        matches!(kind, CodeBlockKind::Fenced(info) if info.as_ref() == "cleo-html");
+                    md.opaque.push(span);
+                }
+                Event::End(TagEnd::CodeBlock) if sandbox => {
+                    let start = raw.find('\n').map_or(span.end, |n| span.start + n + 1);
+                    md.components.push(Component {
+                        name: "cleo-html",
+                        attributes: BTreeMap::new(),
+                        body: start..previous_end.max(start),
+                        span,
+                        line: 0,
+                        parent: None,
+                    });
+                }
+                // The final child ends just before the link destination. Keep
+                // the visible label, but suppress both URL and title.
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    if raw.starts_with('<') {
+                        md.opaque.push(span);
+                    } else if span.contains(&previous_end) {
+                        md.opaque.push(previous_end..span.end);
+                    }
+                }
+                Event::InlineHtml(_) if !raw.starts_with("<!--") => {
+                    let mut start = span.start;
+                    if let Some(tag) = raw.strip_prefix('<') {
+                        let name = tag
+                            .trim_start_matches('/')
+                            .split([' ', '\t', '\n', '\r', '/', '>'])
+                            .next()
+                            .unwrap_or_default();
+                        let starts: &mut Vec<usize> =
+                            html.entry(name.to_ascii_lowercase()).or_default();
+                        if tag.starts_with('/') {
+                            start = starts.pop().unwrap_or(start);
+                        } else if !tag.ends_with("/>") {
+                            starts.push(start);
+                        }
+                    }
+                    md.opaque.push(start..span.end);
+                }
                 Event::Start(Tag::Heading { level, .. }) => md.headings.push((span, level as u8)),
-                Event::Start(Tag::Paragraph) => md.paragraphs.push(span),
+                Event::Start(tag @ (Tag::Paragraph | Tag::HtmlBlock)) => {
+                    if let Some(q) = query(raw) {
+                        md.components.push(Component {
+                            name: "CleoQuery",
+                            attributes: BTreeMap::from([("q", q.to_owned())]),
+                            body: span.end..span.end,
+                            span: span.clone(),
+                            line: 0,
+                            parent: None,
+                        });
+                        md.opaque.push(span);
+                    } else if tag == Tag::Paragraph {
+                        md.paragraphs.push(span);
+                    } else if !raw.starts_with("<!--") {
+                        md.opaque.push(span);
+                    }
+                }
                 _ => {}
             }
+            previous_end = end;
         }
+        outer_spans(&mut md.opaque);
         // Include unclosed comments, and resume immediately after '-->' even
         // when CommonMark classifies the rest of that line as raw HTML.
         let mut end = body;
@@ -210,20 +296,44 @@ impl Markdown {
                 .map_or(source.len(), |n| start + 4 + n + 3);
             comments.push(start..end);
         }
-        md.opaque.extend(comments);
-        md.opaque.sort_unstable_by_key(|s| s.start);
-        let mut last_end = 0;
-        md.opaque.retain(|span| {
-            if span.start < last_end {
-                return false;
-            }
-            last_end = span.end;
-            true
-        });
+        if !comments.is_empty() {
+            md.opaque.extend(comments);
+            outer_spans(&mut md.opaque);
+        }
         md.headings
             .retain(|(span, _)| !contains(&md.opaque, span.start));
+        // A surrounding HTML region or comment takes precedence over a
+        // component that Markdown recognized inside it.
+        md.components.retain(|block| {
+            md.opaque
+                .binary_search_by_key(&block.span.start, |span| span.start)
+                .is_ok()
+        });
         md
     }
+}
+
+fn query(raw: &str) -> Option<&str> {
+    // JavaScript's non-u query regex counts UTF-16 code units.
+    let space = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}');
+    let attrs = raw.trim_matches(space).strip_prefix("<CleoQuery q=\"")?;
+    let (value, rest) = attrs.split_once('"')?;
+    (!value.contains('\n')
+        && (1..=180).contains(&value.encode_utf16().count())
+        && rest.trim_start_matches(space) == "/>")
+        .then_some(value)
+}
+
+fn outer_spans(spans: &mut Vec<Span>) {
+    spans.sort_unstable_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut last_end = 0;
+    spans.retain(|span| {
+        if span.start < last_end {
+            return false;
+        }
+        last_end = span.end;
+        true
+    });
 }
 
 fn contains(spans: &[Span], at: usize) -> bool {
@@ -245,7 +355,7 @@ fn heading_title(heading: &str) -> &str {
     }
 }
 
-fn name(s: &str) -> bool {
+pub(super) fn name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
@@ -284,75 +394,6 @@ fn address_block(source: &str, id: &mut BlockId<'_>, paragraphs: &[Span]) -> boo
     }
     id.block.end = id.block.start + source[id.block.clone()].trim_end().len();
     !id.block.is_empty()
-}
-
-fn references<'a>(
-    source: &'a str,
-    span: Span,
-    line_start: usize,
-    line: usize,
-    refs: &mut Vec<Reference<'a>>,
-) {
-    // CLEO's WIKILINK_PATTERN allows spaces, empty fragments and pipes in labels.
-    let mut pos = span.start;
-    while let Some(next) = source[pos..span.end].find("[[") {
-        let open = pos + next;
-        let inner = open + 2;
-        if source[inner..span.end].starts_with(['#', '|']) {
-            pos = inner;
-            continue;
-        }
-        let Some(close) = source[inner..span.end].find(']').map(|n| inner + n) else {
-            break;
-        };
-        pos = close + 1;
-        if !source[pos..span.end].starts_with(']') {
-            continue;
-        }
-        pos += 1;
-        let raw = &source[inner..close];
-        let (path, suffix) = raw
-            .split_once('|')
-            .map_or((raw, None), |(p, l)| (p, Some(l)));
-        let (address, fragment) = path
-            .split_once('#')
-            .map_or((path, None), |(a, f)| (a, Some(f.trim())));
-        let address = address.trim();
-        if address.is_empty() {
-            continue;
-        }
-        let (base, revision) = address
-            .rsplit_once('@')
-            .filter(|(t, r)| !t.is_empty() && name(r))
-            .map_or((address, None), |(t, r)| (t, Some(r)));
-        let (scheme, target) = base
-            .split_once(':')
-            .filter(|(s, t)| name(s) && !t.is_empty())
-            .map_or((None, base), |(s, t)| (Some(s), t));
-        let before = &source[line_start..open];
-        let embed = open > span.start && before.ends_with('!');
-        let relation = before.trim_end().strip_suffix("::").filter(|s| name(s));
-        let (kind, start) = if embed {
-            (ReferenceKind::Embed, open - 1)
-        } else if relation.is_some() {
-            (ReferenceKind::Relation, line_start)
-        } else {
-            (ReferenceKind::Link, open)
-        };
-        refs.push(Reference {
-            kind,
-            address,
-            scheme,
-            target,
-            revision,
-            fragment,
-            relation,
-            label: if embed { None } else { suffix },
-            view: if embed { suffix.map(str::trim) } else { None },
-            span: start..pos,
-            line,
-        });
-    }
 }
 
 fn component<'a>(

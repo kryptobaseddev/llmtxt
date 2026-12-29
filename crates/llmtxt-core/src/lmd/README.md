@@ -1,0 +1,69 @@
+# Linked Markdown v1
+
+Import `llmtxt_core::lmd`. The scanner borrows the original UTF-8 text. A `Span` is a half-open `Range<usize>` in **bytes**. Lines start at 1. Slice with `&source[node.span.clone()]`. If you apply several edits, apply them in descending order of their start offsets.
+
+## Public functions
+
+```rust
+pub fn scan(source: &str) -> LmdDoc<'_>
+pub fn lint(source: &str) -> Vec<Diagnostic>
+pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded
+pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a>
+pub fn map(docs: &[(&str, &str)], token_budget: usize) -> String
+pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
+```
+
+`scan` returns `frontmatter`, `sections`, `headings`, `references`, `block_ids`, `components` and `first_paragraph`. Only the section spans partition the entire source. CLEO splits at every literal `## ` line, even inside code. A preamble has ID `s0`. Headings such as `## Plan` yield `h-plan`, then `h-plan~2` on repetition. Each section keeps its trailing newline.
+
+`lint` reports hidden controls and noninitial BOMs. Each `Diagnostic` carries `code`, `span`, `line` and an optional enclosing document `address`.
+
+## Worked example
+
+Pass these three LF-separated lines to `scan`. The initial `É` occupies two bytes.
+
+```text
+É @Ada #ops [[slug]] [[team/doc]] [[memory:M1]]
+[[project:space/key@3]] [[guide#Plan|notes]] ![[guide#^start|outline]]
+supersedes:: [[old]]
+```
+
+The `references` vector contains these nine entries in source order.
+
+| Line | Byte span | Kind | Address | Target | Other fields |
+|---|---|---|---|---|---|
+| 1 | `3..7` | mention | `@Ada` | `Ada` | |
+| 1 | `8..12` | tag | `#ops` | `ops` | |
+| 1 | `13..21` | link | `slug` | `slug` | |
+| 1 | `22..34` | link | `team/doc` | `team/doc` | |
+| 1 | `35..48` | link | `memory:M1` | `M1` | scheme `memory` |
+| 2 | `49..72` | link | `project:space/key@3` | `space/key` | scheme `project`, revision `3` |
+| 2 | `73..93` | link | `guide` | `guide` | fragment `Plan`, label `notes` |
+| 2 | `94..119` | embed | `guide` | `guide` | fragment `^start`, view `outline` |
+| 3 | `120..140` | relation | `old` | `old` | relation `supersedes` |
+
+The embed span includes `!` and the relation span includes `supersedes:: `. For the AKB citation, the host interprets `project:space` as the space and `key` as the key. The original address keeps its pin.
+
+Wikilinks accept up to 256 Unicode code points between the brackets. Mentions and tags accept up to 96 letters, numbers, underscores, slashes or hyphens after the marker. A slash or hyphen cannot start the name. A preceding letter, number or character from `_.+/-` prevents a match. Markdown escapes, link destinations, code, raw HTML, comments and frontmatter do not contribute references.
+
+## Components
+
+A `Component` has `name`, `attributes`, `span`, `body`, `line` and an optional `parent` index in `components`. The scanner recognizes nested `:::name` fences, a standalone `<CleoQuery q="open tasks" />` with only a double-quoted `q` (1–180 UTF-16 units), and code fences with the exact info string `cleo-html`. The latter exposes the sandboxed page as an opaque body span. Scanning never executes queries or HTML.
+
+## Expansion and corpus access
+
+```rust
+pub trait Resolver {
+    fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+}
+
+pub enum Resolution {
+    Found { text: String, address: String, hash: String },
+    Missing,
+}
+```
+
+The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. `expand` replaces only embeds. `ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. `Expanded` contains `text`, `diagnostics` and unique `sources` with hashes. Cycles, unknown views, unavailable targets and exhausted budgets leave the original embed visible.
+
+Supply `docs` as unique `(address, source)` pairs. `graph` returns `edges`, `backlinks` and sorted `dangling` targets. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
+
+T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.

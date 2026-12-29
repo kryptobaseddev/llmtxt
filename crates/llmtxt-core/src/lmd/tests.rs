@@ -38,7 +38,7 @@ fn cleo_wikilink_grammar_and_byte_offsets() {
 
 #[test]
 fn schemes_are_host_defined() {
-    let doc = scan("[[task:T123]] [[akb:space/key@3]] [[sym:Name]] [[page:x]] [[custom:ref]]");
+    let doc = scan("[[task:T123]] [[project:space/key@3]] [[sym:Name]] [[page:x]] [[custom:ref]]");
     assert_eq!(
         doc.references
             .iter()
@@ -46,7 +46,7 @@ fn schemes_are_host_defined() {
             .collect::<Vec<_>>(),
         [
             ("task", "T123"),
-            ("akb", "space/key"),
+            ("project", "space/key"),
             ("sym", "Name"),
             ("page", "x"),
             ("custom", "ref")
@@ -67,14 +67,17 @@ fn pins_are_separate_from_fragments_and_labels() {
 
 #[test]
 fn embeds_use_views_instead_of_labels() {
-    let source = "α ![[ref]] ![[akb:key@3#Intro|outline]]";
+    let source = "α ![[ref]] ![[project:space/key@3#Intro|outline]]";
     let doc = scan(source);
     assert_eq!(doc.references[0].view, None);
     let r = &doc.references[1];
     assert_eq!(r.kind, ReferenceKind::Embed);
     assert_eq!(r.view, Some("outline"));
     assert_eq!(r.label, None);
-    assert_eq!(&source[r.span.clone()], "![[akb:key@3#Intro|outline]]");
+    assert_eq!(
+        &source[r.span.clone()],
+        "![[project:space/key@3#Intro|outline]]"
+    );
 }
 
 #[test]
@@ -274,9 +277,9 @@ fn full_outline_summary_and_card() {
 #[test]
 fn pinned_fragments_and_map_addresses_expand_exactly() {
     let source = "Top\r\n## Part ツ\r\nline ![[b]] ^id\r\n### Child\r\nend\r\n## Part ツ\r\nagain";
-    let docs = Docs(&[("akb:k@3", source), ("b", "ok")]);
+    let docs = Docs(&[("project:space/k@3", source), ("b", "ok")]);
     let result = expand(
-        "![[akb:k@3#part-ツ]]|![[akb:k@3#^id]]|![[akb:k@3#h-part-ツ~2]]|![[akb:k@3#s0]]",
+        "![[project:space/k@3#part-ツ]]|![[project:space/k@3#^id]]|![[project:space/k@3#h-part-ツ~2]]|![[project:space/k@3#s0]]",
         &docs,
         ExpandOptions::default(),
     );
@@ -492,4 +495,146 @@ fn highest_configured_depth_still_stops_a_chain() {
     let result = expand("![[0]]", &Chain, options);
     assert_eq!(result.text, "![[255]]");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
+}
+
+#[test]
+fn studio_prose_matches_javascript_byte_spans() {
+    // Generated with the Studio /gu expression on Node (Unicode 17),
+    // converting match indices to UTF-8 with Buffer.byteLength.
+    #[derive(Deserialize)]
+    struct Fixture {
+        source: String,
+        spans: Vec<(usize, usize)>,
+    }
+    let cases: Vec<Fixture> = serde_json::from_str(include_str!("studio.json")).unwrap();
+    for Fixture { source, spans } in cases {
+        let refs = scan(&source).references;
+        assert_eq!(
+            refs.iter()
+                .map(|r| (r.span.start, r.span.end))
+                .collect::<Vec<_>>(),
+            spans,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn studio_addresses_preserve_spelling() {
+    let source = "@dev #ops [[slug]] [[projectID/slug]] [[memory:ID]] [[project:space/key@rev]]";
+    let refs = scan(source).references;
+    assert_eq!(refs.len(), 6);
+    assert_eq!(
+        (refs[0].kind, refs[0].target),
+        (ReferenceKind::Mention, "dev")
+    );
+    assert_eq!((refs[1].kind, refs[1].target), (ReferenceKind::Tag, "ops"));
+    assert_eq!((refs[3].scheme, refs[3].target), (None, "projectID/slug"));
+    assert_eq!((refs[4].scheme, refs[4].target), (Some("memory"), "ID"));
+    assert_eq!(
+        (refs[5].scheme, refs[5].target, refs[5].revision),
+        (Some("project"), "space/key", Some("rev"))
+    );
+    assert_eq!(refs[5].address, "project:space/key@rev");
+    let graph = graph(&[("doc", source)]);
+    assert_eq!(graph.edges[0].to, "@dev");
+    assert_eq!(graph.edges[1].to, "#ops");
+}
+
+#[test]
+fn studio_skips_nonprose_and_escapes() {
+    let source = r#"\@escaped \#escaped \[[escaped]] \\@yes `@code #code` @ok
+[@label](#anchor "title @hidden") ![alt](https://example.org/#hidden) [ref][dest]
+before <span title="@attr">#body [[inside]]</span> after #yes
+<https://example.org/?q=@no>
+
+[dest]: #destination "@secret"
+
+<div>
+@raw #raw [[ignored]] ![[skip]]
+</div>
+
+~~~
+@fence #fence
+~~~
+<!-- @comment #comment --> @after"#;
+    let refs = scan(source).references;
+    assert_eq!(
+        refs.iter().map(|r| r.address).collect::<Vec<_>>(),
+        ["@yes", "@ok", "@label", "#yes", "@after"]
+    );
+}
+
+#[test]
+fn query_only_matches_a_single_exact_component_block() {
+    let source = "  <CleoQuery q=\"a @mention #tag [[no]]\"  />  \n\n@visible";
+    let doc = scan(source);
+    assert_eq!(doc.components.len(), 1);
+    let query = &doc.components[0];
+    assert_eq!(query.name, "CleoQuery");
+    assert_eq!(query.attributes["q"], "a @mention #tag [[no]]");
+    assert!(query.body.is_empty());
+    assert_eq!(doc.references.len(), 1);
+    assert_eq!(doc.references[0].address, "@visible");
+    for invalid in [
+        "<CleoQuery q=\"\"/>",
+        "<CleoQuery q=\"one\ntwo\"/>",
+        "<CleoQuery q=\"one\" id=\"extra\"/>",
+        "<CleoQuery  q=\"one\"/>",
+        "<CleoQuery q='one'/>",
+        "<cleoquery q=\"one\"/>",
+        "prefix <CleoQuery q=\"one\"/>",
+        "<CleoQuery q=\"one\"/> suffix",
+        "<CleoQuery q=\"one\"/>\nmore",
+        "`<CleoQuery q=\"one\"/>`",
+        "text <!--\n\n<CleoQuery q=\"hidden\"/>\n\n-->",
+    ] {
+        assert!(scan(invalid).components.is_empty(), "{invalid}");
+    }
+    for (len, expected) in [(90, 1), (91, 0)] {
+        let text = format!("<CleoQuery q=\"{}\"/>", "🍎".repeat(len));
+        assert_eq!(scan(&text).components.len(), expected);
+    }
+}
+
+#[test]
+fn sandbox_is_a_component_with_an_opaque_exact_body() {
+    let body = "<div>@private #hidden [[target]]</div>\r\n:::fake\r\n";
+    let text = format!(":::outer\r\n~~~~cleo-html\r\n{body}~~~~\r\n:::\r\n@outside");
+    let doc = scan(&text);
+    assert_eq!(doc.components.len(), 2);
+    let sandbox = &doc.components[1];
+    assert_eq!(
+        (sandbox.name, sandbox.parent, sandbox.line),
+        ("cleo-html", Some(0), 2)
+    );
+    assert_eq!(&text[sandbox.body.clone()], body);
+    assert_eq!(doc.references.len(), 1);
+    assert_eq!(doc.references[0].address, "@outside");
+    assert!(scan("```cleo-html extra\n@no\n```").components.is_empty());
+    let unclosed = "```cleo-html\n@opaque";
+    let span = scan(unclosed).components[0].body.clone();
+    assert_eq!(&unclosed[span], "@opaque");
+}
+
+#[test]
+fn readme_reference_table_matches_the_scanner() {
+    let readme = include_str!("README.md");
+    let (_, sample) = readme.split_once("```text\n").unwrap();
+    let (source, table) = sample.split_once("\n```").unwrap();
+    let doc = scan(source);
+    assert_eq!(doc.references.len(), 9);
+    for r in doc.references {
+        let kind = serde_json::to_value(r.kind).unwrap();
+        let row = format!(
+            "| {} | `{}..{}` | {} | `{}` | `{}` |",
+            r.line,
+            r.span.start,
+            r.span.end,
+            kind.as_str().unwrap(),
+            r.address,
+            r.target
+        );
+        assert!(table.contains(&row), "{row}");
+    }
 }
