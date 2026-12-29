@@ -19,8 +19,10 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { eq } from 'drizzle-orm';
-import { withRlsContext } from '../db/rls.js';
+import { eq, sql } from 'drizzle-orm';
+import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { documents, users } from '../db/schema-pg.js';
+import { withRlsContext, type RlsContext } from '../db/rls.js';
 import { setupTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -102,58 +104,36 @@ describe('RLS tenant isolation (PG only)', { skip: !process.env.DATABASE_URL_PG 
   before(async () => {
     ctx = await setupTestDb();
 
-    // Seed users
-    for (const user of [makeUser(USER_A, 'usera@test.local'), makeUser(USER_B, 'userb@test.local'), makeUser(ADMIN_USER, 'admin@test.local')]) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (ctx.db as any).insert((ctx.db as any)._.schema?.users ?? { _: {} }).values(user).onConflictDoNothing();
-    }
-
-    // Seed documents — we use raw SQL to avoid any RLS filtering during setup.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (docTable) {
-      for (const doc of [DOC_A_PRIVATE, DOC_B_PRIVATE, DOC_PUBLIC]) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        await (ctx.db as any).insert(docTable).values(makeDoc(doc)).onConflictDoNothing();
-      }
-    }
+    await ctx.db.insert(users).values([
+      makeUser(USER_A, 'usera@test.local'),
+      makeUser(USER_B, 'userb@test.local'),
+      makeUser(ADMIN_USER, 'admin@test.local'),
+    ]);
+    await ctx.db.insert(documents).values([DOC_A_PRIVATE, DOC_B_PRIVATE, DOC_PUBLIC].map(makeDoc));
   });
+
+  async function visibleDocuments(context: RlsContext, id?: string) {
+    return withRlsContext(ctx.db, context, async (tx: PostgresJsDatabase) => {
+      // The CI service user is a superuser and bypasses even FORCE ROW LEVEL SECURITY.
+      await tx.execute(sql`SET LOCAL ROLE pg_read_all_data`);
+      return tx.select().from(documents).where(id ? eq(documents.id, id) : undefined);
+    });
+  }
 
   after(async () => {
     await teardownTestDb(ctx);
   });
 
   it('userA cannot SELECT private document owned by userB', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (!docTable) return; // Schema not available — skip gracefully
-
-    const rows = await withRlsContext(
-      ctx.db,
-      { userId: USER_A },
-      async (tx) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return (tx as any).select().from(docTable).where(eq(docTable.id, DOC_B_PRIVATE.id));
-      },
-    );
+    const rows = await visibleDocuments({ userId: USER_A }, DOC_B_PRIVATE.id);
 
     assert.equal(rows.length, 0, 'User A should NOT see User B private document');
   });
 
   it('userA SELECT all docs (no WHERE) only returns userA rows', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (!docTable) return;
+    const rows = await visibleDocuments({ userId: USER_A });
 
-    const rows = await withRlsContext(
-      ctx.db,
-      { userId: USER_A },
-      async (tx) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return (tx as any).select().from(docTable);
-      },
-    );
-
+    assert.equal(rows.length, 2);
     // Should only return: DOC_A_PRIVATE (owned by A) + DOC_PUBLIC (visibility=public)
     for (const row of rows) {
       assert.ok(
@@ -169,18 +149,7 @@ describe('RLS tenant isolation (PG only)', { skip: !process.env.DATABASE_URL_PG 
   });
 
   it('admin bypass (isAdmin=true) sees all documents', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (!docTable) return;
-
-    const rows = await withRlsContext(
-      ctx.db,
-      { userId: ADMIN_USER, isAdmin: true },
-      async (tx) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return (tx as any).select().from(docTable);
-      },
-    );
+    const rows = await visibleDocuments({ userId: ADMIN_USER, isAdmin: true });
 
     // Admin must see at least both private docs and the public doc
     const ids = rows.map((r: { id: string }) => r.id);
@@ -190,18 +159,8 @@ describe('RLS tenant isolation (PG only)', { skip: !process.env.DATABASE_URL_PG 
   });
 
   it('anonymous session (userId empty) only sees public documents', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (!docTable) return;
-
-    const rows = await withRlsContext(
-      ctx.db,
-      { userId: '' },
-      async (tx) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return (tx as any).select().from(docTable);
-      },
-    );
+    const rows = await visibleDocuments({ userId: '' });
+    assert.deepEqual(rows.map(row => row.id), [DOC_PUBLIC.id]);
 
     for (const row of rows) {
       assert.equal(
@@ -215,18 +174,7 @@ describe('RLS tenant isolation (PG only)', { skip: !process.env.DATABASE_URL_PG 
   });
 
   it('owner can always read their own private document', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const docTable = (ctx.db as any)._.schema?.documents;
-    if (!docTable) return;
-
-    const rows = await withRlsContext(
-      ctx.db,
-      { userId: USER_A },
-      async (tx) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        return (tx as any).select().from(docTable).where(eq(docTable.id, DOC_A_PRIVATE.id));
-      },
-    );
+    const rows = await visibleDocuments({ userId: USER_A }, DOC_A_PRIVATE.id);
 
     assert.equal(rows.length, 1, 'Owner must be able to read their own private document');
     assert.equal(rows[0].id, DOC_A_PRIVATE.id);
