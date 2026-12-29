@@ -83,7 +83,7 @@
   ],
   "scripts": {
     "build": "tsc && cp -r src/local/migrations dist/local/migrations",
-    "build:wasm": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target nodejs --out-dir ../../packages/llmtxt/wasm --features crdt && rm -f ../../packages/llmtxt/wasm/.gitignore\"",
+    "build:wasm": "bash -lc \"cd ../../crates/llmtxt-core && wasm-pack build --target nodejs --out-dir ../../packages/llmtxt/wasm --features crdt --locked && rm -f ../../packages/llmtxt/wasm/.gitignore\"",
     "build:all": "pnpm run build:wasm && pnpm run build",
     "dev": "tsc --watch",
     "clean": "rm -rf dist",

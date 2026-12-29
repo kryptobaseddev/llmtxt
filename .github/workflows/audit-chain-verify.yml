@@ -48,19 +48,12 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build WASM + TypeScript
+      - name: Build TypeScript against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build
 
       - name: Run audit chain unit tests
         working-directory: apps/backend
