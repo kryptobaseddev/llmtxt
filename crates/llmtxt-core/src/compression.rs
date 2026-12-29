@@ -265,12 +265,16 @@ mod tests {
 
     #[test]
     fn test_bounded_zstd_ignores_lying_content_size() {
-        // Sixteen declared bytes, with two four-byte raw blocks; the cap fires on block one.
-        let compressed = [
-            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, // header
+        // The first four-byte raw block precedes a full-size second block, so the
+        // decoder returns output before it can validate the false final size.
+        let mut compressed = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        let declared_size = ((4 + 128 * 1024) * 2) as u32;
+        compressed.extend_from_slice(&declared_size.to_le_bytes());
+        compressed.extend_from_slice(&[
             0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // non-final raw block
-            0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // final raw block
-        ];
+            0x01, 0x00, 0x10, // final 128 KiB raw block header
+        ]);
+        compressed.resize(compressed.len() + 128 * 1024, 0);
         let error = zstd_decompress_bounded(&compressed, 3).expect_err("cap must be enforced");
         assert!(
             error.contains("exceeds 3-byte limit"),

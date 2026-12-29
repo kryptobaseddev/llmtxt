@@ -132,12 +132,13 @@ describe("bounded decompression (T862)", () => {
   });
 
   it("bounds a frame whose declared content size is false", () => {
-    // Sixteen declared bytes, with two four-byte raw blocks; the cap fires on block one.
-    const lyingFrame = new Uint8Array([
-      0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10,
-      0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
+    // The first four-byte raw block precedes a full-size second block, so the
+    // decoder returns output before it can validate the false final size.
+    const lyingFrame = new Uint8Array(19 + 128 * 1024);
+    lyingFrame.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0]);
+    new DataView(lyingFrame.buffer).setUint32(5, (4 + 128 * 1024) * 2, true);
+    lyingFrame[9] = 0x20;
+    lyingFrame.set([0x01, 0x00, 0x10], 16);
     assert.throws(
       () => zstdDecompressBytesBounded(lyingFrame, 3),
       /exceeds 3-byte limit/
