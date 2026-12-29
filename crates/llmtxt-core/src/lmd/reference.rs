@@ -1,4 +1,5 @@
 use super::scan::{letter_or_number, name};
+use super::{Passage, citations::pin};
 use super::{Reference, ReferenceKind, Span};
 
 fn escaped(before: &str) -> bool {
@@ -49,6 +50,7 @@ pub(super) fn references<'a>(
                 target: &source[open + 1..pos],
                 scheme: None,
                 revision: None,
+                passage: None,
                 fragment: None,
                 relation: None,
                 target_span: open + 1..pos,
@@ -94,6 +96,15 @@ pub(super) fn references<'a>(
             continue;
         }
         pos = inner + end + 2;
+        // Only a complete checked citation consumes a suffix. All other
+        // addresses retain the ordinary LMD target and revision grammar.
+        let (address, passage) = address
+            .split_once('~')
+            .filter(|(a, _)| fragment.is_none() && pin(a).is_some())
+            .and_then(|(a, raw)| {
+                Passage::parse(raw, address_start + a.len() + 1).map(|passage| (a, Some(passage)))
+            })
+            .unwrap_or((address, None));
         let (base, revision) = address
             .rsplit_once('@')
             .filter(|(t, r)| !t.is_empty() && name(r))
@@ -123,12 +134,13 @@ pub(super) fn references<'a>(
         };
         let label = if embed { None } else { suffix };
         let view = if embed { suffix } else { None };
-        refs.push(Reference {
+        let reference = Reference {
             kind,
             address,
             scheme,
             target,
             revision,
+            passage,
             fragment: fragment.map(str::trim),
             relation,
             label,
@@ -141,6 +153,7 @@ pub(super) fn references<'a>(
             view_span: view.map(|v| trimmed_span(v, inner + raw.len())),
             span: start..pos,
             line,
-        });
+        };
+        refs.push(reference);
     }
 }

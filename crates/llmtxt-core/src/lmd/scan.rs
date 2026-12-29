@@ -51,6 +51,26 @@ pub(super) fn markdown_input(source: &str) -> Cow<'_, str> {
 
 /// Scan the original Markdown in UTF-8 byte offsets.
 pub fn scan(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::Prose)
+}
+
+#[derive(PartialEq)]
+enum References {
+    Prose,
+    Reader,
+    None,
+}
+
+pub(super) fn reader(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::Reader)
+}
+
+// Redaction can change word boundaries. Only parse the Markdown structure again.
+pub(super) fn structure(source: &str) -> LmdDoc<'_> {
+    scan_with(source, References::None)
+}
+
+fn scan_with(source: &str, mode: References) -> LmdDoc<'_> {
     let start = source
         .strip_prefix('\u{feff}')
         .map_or(0, |_| '\u{feff}'.len_utf8());
@@ -69,9 +89,20 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
     let mut offset = 0;
     for (index, raw) in lines(source).enumerate() {
         let line = index + 1;
+        let line_start = offset;
         let from = offset.max(body);
         offset += raw.len();
         if from >= offset {
+            if mode == References::Reader && doc.frontmatter.is_some() {
+                let end = line_start + raw.trim_end_matches(['\r', '\n']).len();
+                references(
+                    source,
+                    line_start..end,
+                    line_start,
+                    line,
+                    &mut doc.references,
+                );
+            }
             continue;
         }
         let text = source[from..offset].trim_end_matches(['\r', '\n']);
@@ -99,22 +130,34 @@ pub fn scan(source: &str) -> LmdDoc<'_> {
 
         let skip = markdown.opaque.partition_point(|s| s.end <= from);
         let opaque = &markdown.opaque[skip..];
-        if !opaque.first().is_some_and(|s| s.start <= from)
-            && component(text, from, offset, line, &mut doc.components, &mut stack)
+        let fence = !opaque.first().is_some_and(|s| s.start <= from)
+            && component(text, from, offset, line, &mut doc.components, &mut stack);
+        let end = from + text.len();
+        if mode == References::Reader
+            && (fence
+                || doc
+                    .components
+                    .last()
+                    .is_some_and(|c| c.name == "CleoQuery" && c.line == line))
+            && let Some(start) = text.find('=')
         {
+            references(source, from + start..end, from, line, &mut doc.references);
+        }
+        if fence {
             fences.push(from..offset);
             continue;
         }
-        let end = from + text.len();
         let mut cursor = from;
         for span in opaque.iter().take_while(|s| s.start < end) {
-            if cursor < span.start {
+            if mode != References::None && cursor < span.start {
                 references(source, cursor..span.start, from, line, &mut doc.references);
             }
             cursor = span.end;
         }
         if cursor < end {
-            references(source, cursor..end, from, line, &mut doc.references);
+            if mode != References::None {
+                references(source, cursor..end, from, line, &mut doc.references);
+            }
             if let Some(block) = block_id(source, from..end, cursor, line) {
                 doc.block_ids.push(block);
             }
@@ -174,23 +217,18 @@ fn frontmatter(text: &str) -> Option<usize> {
 
 // CLEO splits the raw text, even inside Markdown literals. Keep the separating
 // newline on the preceding span so concatenation needs no synthesized bytes.
-pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
+pub(super) fn section_spans(source: &str) -> Vec<(String, &str, Span)> {
     let mut counts = HashMap::new();
     let mut sections = Vec::new();
     if !source.starts_with("## ") {
-        sections.push(Section {
-            id: "s0".into(),
-            sha256: String::new(),
-            title: "",
-            span: 0..source.len(),
-        });
+        sections.push(("s0".to_string(), "", 0..source.len()));
     }
     let mut offset = 0;
     // CLEO splits on LF alone. A lone CR remains in the heading for slugging.
     for line in source.split_inclusive('\n') {
         if let Some(heading) = line.strip_prefix("## ") {
             if let Some(prev) = sections.last_mut() {
-                prev.span.end = offset;
+                prev.2.end = offset;
             }
             let base = format!("h-{}", slug(heading));
             let count = counts.entry(base.clone()).or_insert(0usize);
@@ -200,19 +238,23 @@ pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
             } else {
                 format!("{base}~{count}")
             };
-            sections.push(Section {
-                id: id.into(),
-                sha256: String::new(),
-                title: heading.trim(),
-                span: offset..source.len(),
-            });
+            sections.push((id, heading.trim(), offset..source.len()));
         }
         offset += line.len();
     }
-    for section in &mut sections {
-        section.sha256 = crate::hash_content(&source[section.span.clone()]);
-    }
     sections
+}
+
+pub(super) fn sections(source: &str) -> Vec<Section<'_>> {
+    section_spans(source)
+        .into_iter()
+        .map(|(id, title, span)| Section {
+            id: id.into(),
+            sha256: crate::hash_content(&source[span.clone()]),
+            title,
+            span,
+        })
+        .collect()
 }
 
 pub(super) fn letter_or_number(c: char) -> bool {
@@ -416,7 +458,7 @@ fn contains(spans: &[Span], at: usize) -> bool {
         .is_some_and(|s| s.start <= at)
 }
 
-fn heading_parts(heading: &str, start: usize) -> (Span, Span) {
+pub(super) fn heading_parts(heading: &str, start: usize) -> (Span, Span) {
     let trimmed_range = |text: &str, end: usize| {
         let at = end - text.trim_start().len();
         at..at + text.trim().len()

@@ -2,11 +2,16 @@
 //! source. Lines are one-based. Malformed extensions remain ordinary Markdown.
 
 mod address;
+mod agent;
 mod blocks;
+mod citations;
 mod corpus;
 mod edit;
 mod expand;
+mod handles;
 mod html;
+mod identity;
+mod leaf;
 mod offsets;
 mod reference;
 mod scan;
@@ -16,15 +21,27 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "pack")]
+pub(crate) use address::resolve_fragment;
+pub use agent::{AgentViewOptions, agent_view, from_agent_view};
 pub use blocks::{Block, BlockKind, Fence};
-pub use corpus::{Edge, LinkGraph, graph, map, read};
+pub use citations::{
+    AkbPin, CheckedCitation, CitationStatus, CitationTarget, CiteError, DigestTarget, Passage,
+    RevisionState, SubjectLookup, SubjectRecord, check_citations, cite, lookup_subject,
+};
+pub use corpus::{Edge, LinkGraph, graph, map, read, reader_graph, reader_map};
 pub use edit::{
     ComponentManifest, EditConflict, Provenance, Rewrite, SectionEdit, SpanChange,
     component_manifest, edit_block, edit_block_at, edit_section, rewrite_references,
     rewrite_references_in,
 };
-pub use expand::{ExpandOptions, Expanded, Resolution, Resolver, Source, View, expand};
+pub use expand::{
+    Check, ExpandOptions, Expanded, ImmutableSource, Resolution, Resolver, Source, SourceKey, View,
+    expand,
+};
 pub use html::{RenderOptions, Rendered, TocEntry, render_html};
+pub use identity::{BlockAnchor, BlockIdMap, TrackedEdit};
+pub use leaf::{Leaf, LeafContent, human_view, leaves};
 pub use offsets::scan_utf16;
 pub use scan::scan;
 
@@ -85,6 +102,8 @@ pub struct Reference<'a> {
     /// Local target without the scheme, revision, or mention/tag prefix.
     pub target: &'a str,
     pub revision: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage<'a>>,
     /// Heading or section id, or a block id including its leading caret.
     pub fragment: Option<&'a str>,
     pub label: Option<&'a str>,
@@ -126,6 +145,8 @@ pub struct Component<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticCode {
     Missing,
+    PassageNotFound,
+    DigestMismatch,
     DuplicateBlockId,
     ResolutionLimit,
     UnsafeUrl,
@@ -180,6 +201,10 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+#[cfg(test)]
+mod agent_tests;
+#[cfg(test)]
+mod citation_tests;
 #[cfg(test)]
 mod edit_review;
 #[cfg(test)]
