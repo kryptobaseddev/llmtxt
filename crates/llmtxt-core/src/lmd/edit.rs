@@ -21,6 +21,7 @@ pub enum EditConflict {
     UnknownSection,
     UnknownBlock,
     InvalidView,
+    BudgetTooSmall,
     BaseMismatch { current_sha256: String },
     InvalidIdentity { id: String },
     MissingSectionNewline,
