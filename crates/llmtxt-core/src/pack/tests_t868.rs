@@ -174,14 +174,14 @@ fn typed_read_outcomes_limits_and_byte_range() {
     let mut builder = PackBuilder::new(opts);
 
     let mut big_doc = String::new();
-    for i in 0..80u32 {
+    for i in 0..300u32 {
         big_doc.push_str(&format!(
             "## Section {i:03}\n\nParagraph {i:03} with unique synthetic payload token_{i:03}_{:08x} for byte-range verification.\n\n",
             i.wrapping_mul(2654435761u32)
         ));
     }
     let big_bytes = big_doc.into_bytes();
-    assert!(big_bytes.len() > 8000);
+    assert!(big_bytes.len() > 30_000);
     let sha_big = builder.add_object(big_bytes.clone());
 
     let ext_bytes = b"External body requiring a generic Source for restore.".to_vec();
@@ -251,8 +251,12 @@ fn typed_read_outcomes_limits_and_byte_range() {
 
     // Byte-range read on a multi-block object MUST decode ONLY 1 block (passes with max_blocks_per_read=1)!
     reader.reset_decode_cache();
-    let mid = big_bytes.len() / 2;
-    let slice_len = 80;
+    let needle = b"Paragraph 150 with unique synthetic payload";
+    let mid = big_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle present in big_bytes");
+    let slice_len = needle.len();
     assert_eq!(
         reader.read_range(&sha_big, mid, slice_len, None, &one_blk_limits),
         ReadOutcome::Found(big_bytes[mid..mid + slice_len].to_vec())
