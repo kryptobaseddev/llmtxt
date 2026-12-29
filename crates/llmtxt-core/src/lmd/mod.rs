@@ -125,6 +125,8 @@ pub struct Component<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticCode {
     Missing,
+    DuplicateBlockId,
+    ResolutionLimit,
     UnsafeUrl,
     Cycle,
     DepthLimit,

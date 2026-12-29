@@ -1,5 +1,7 @@
 use super::*;
 
+mod review;
+
 fn html(source: &str) -> String {
     render_html(source, RenderOptions::default()).html
 }
@@ -273,6 +275,7 @@ fn raw_tags_are_text_and_values_cannot_create_attributes() {
 // include text like "onerror=" or "javascript:".
 fn assert_safe(output: &str) {
     let mut stack = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     for start in output.split('<').skip(1) {
         let (tag, _) = start.split_once('>').expect("unterminated tag");
         if let Some(end) = tag.strip_prefix('/') {
@@ -380,13 +383,19 @@ fn assert_safe(output: &str) {
                     ) || (value.starts_with("language-") && !value.contains(char::is_whitespace)),
                     "unexpected class {value} in {output}"
                 ),
-                "id" => assert!(value.starts_with("lmd-"), "unscoped id in {output}"),
+                "id" => {
+                    assert!(value.starts_with("lmd-"), "unscoped id in {output}");
+                    assert!(ids.insert(value), "duplicate id {value} in {output}");
+                }
                 "hx-get" => {
                     let path = value
                         .split(['?', '#'])
                         .next()
                         .unwrap()
                         .to_ascii_lowercase()
+                        .replace("%25", "%")
+                        .replace("%2f", "/")
+                        .replace("%5c", "/")
                         .replace("%2e", ".");
                     assert!(
                         !path.split('/').any(|s| matches!(s, "." | "..")),
