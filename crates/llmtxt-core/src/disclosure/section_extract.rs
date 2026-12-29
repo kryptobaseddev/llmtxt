@@ -50,11 +50,11 @@ pub fn get_section(
     let mut end_line = section.end_line;
 
     if depth_all {
-        for i in (section_index + 1)..overview.sections.len() {
-            if overview.sections[i].depth <= section.depth {
+        for next in &overview.sections[section_index + 1..] {
+            if next.depth <= section.depth {
                 break;
             }
-            end_line = overview.sections[i].end_line;
+            end_line = next.end_line;
         }
     }
 

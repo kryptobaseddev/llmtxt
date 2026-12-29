@@ -201,3 +201,28 @@ fn get_section_not_found() {
     let result = get_section(content, "NonExistent", false);
     assert!(result.is_none());
 }
+
+#[test]
+fn get_section_depth_all_spans_subsections_and_stops_at_sibling() {
+    // Headings plus a list item keep the detected format as markdown.
+    let content = "# Guide\nintro\n- item\n## Setup\nsetup text\n### Install\ninstall text\n## Usage\nusage text";
+
+    let whole = get_section(content, "Setup", true).unwrap();
+    assert_eq!(
+        whole["content"].as_str().unwrap(),
+        "## Setup\nsetup text\n### Install\ninstall text"
+    );
+
+    let only = get_section(content, "Setup", false).unwrap();
+    assert_eq!(only["content"].as_str().unwrap(), "## Setup\nsetup text");
+}
+
+#[test]
+fn get_section_depth_all_on_last_section_runs_to_end() {
+    let content = "# Guide\nintro\n- item\n## Setup\nsetup text\n### Install\ninstall text";
+    let whole = get_section(content, "Setup", true).unwrap();
+    assert_eq!(
+        whole["content"].as_str().unwrap(),
+        "## Setup\nsetup text\n### Install\ninstall text"
+    );
+}
