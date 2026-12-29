@@ -1,5 +1,6 @@
 //! The optional fixture is never bundled. Capture stdout privately for receipts.
 //! Neither test data nor paths are included in errors or public CI output.
+mod boundaries;
 mod host;
 mod observe;
 
@@ -153,7 +154,7 @@ fn main() -> Result<(), &'static str> {
             return Err("acceptance requires LLMTXT_AKB_PULLINS_FIXTURE");
         }
         println!("SKIPPED akb_pullins: LLMTXT_AKB_PULLINS_FIXTURE is unset");
-        return Ok(());
+        return boundaries::run();
     };
     let raw = fs::read(path).map_err(|_| "could not read supplied pull-in fixture")?;
     let fixture = load(&raw)?;
@@ -199,5 +200,5 @@ fn main() -> Result<(), &'static str> {
     if fail != 0 || render_fail != 0 {
         return Err("pull-in assertions failed, inspect the private step receipts");
     }
-    Ok(())
+    boundaries::run()
 }
