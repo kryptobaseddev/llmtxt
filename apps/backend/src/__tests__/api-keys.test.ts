@@ -7,10 +7,6 @@
  *
  * Or via the pnpm test script (once configured).
  *
- * PostgreSQL mode:
- *   DATABASE_URL_PG=postgres://test:test@localhost:5432/llmtxt_test \
- *     node --import tsx/esm --test src/__tests__/api-keys.test.ts
- *
  * Test groups:
  *   1. Key generation utility
  *   2. Key hash verification
@@ -24,7 +20,7 @@ import Fastify from 'fastify';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
 import { generateApiKey, hashApiKey, isApiKeyFormat } from '../utils/api-keys.js';
-import { setupTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
+import { createSQLiteTestDb, teardownTestDb, type TestDbContext } from './helpers/test-db.js';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // 1. Key generation utility
@@ -198,7 +194,7 @@ describe('API key database operations (integration)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
     user = seedUser(ctx.db);
   });
 
@@ -404,7 +400,7 @@ describe('Key rotation (integration)', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
     user = seedUser(ctx.db);
   });
 
@@ -472,7 +468,7 @@ describe('HTTP endpoint smoke tests', async () => {
   let user: { id: string; email: string };
 
   before(async () => {
-    ctx = await setupTestDb();
+    ctx = await createSQLiteTestDb();
     user = seedUser(ctx.db);
     app = await buildTestApp(ctx.db, user.id);
   });

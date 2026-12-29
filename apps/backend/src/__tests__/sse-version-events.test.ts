@@ -137,7 +137,9 @@ describe('SSE version event live-push (T724)', () => {
   });
 
   after(async () => {
-    await app.close();
+    await app?.close();
+    const { db } = await import('../db/index.js');
+    await db.$client.end();
   });
 
   // ── T724-1: version.created event delivered within 10s ───────────────────────

@@ -31,6 +31,11 @@ const MIGRATION_SQL_PATHS = [
   path.resolve(__dirname, '../../db/migrations-pg/20260415235846_square_sentinel/migration.sql'),
   path.resolve(__dirname, '../../db/migrations-pg/20260416000001_w1_constraints/migration.sql'),
   path.resolve(__dirname, '../../db/migrations-pg/20260416000002_event_seq_counter/migration.sql'),
+  path.resolve(__dirname, '../../db/migrations-pg/20260416021212_natural_shiva/migration.sql'),
+  path.resolve(__dirname, '../../db/migrations-pg/20260416030000_w3_bft_a2a_inbox/migration.sql'),
+  path.resolve(__dirname, '../../db/migrations-pg/20260418100000_data_residency_region/migration.sql'),
+  path.resolve(__dirname, '../../db/migrations-pg/20260418220000_rls_documents/migration.sql'),
+  path.resolve(__dirname, '../../db/migrations-pg/20260419000000_users_retention_cols/migration.sql'),
 ];
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -57,7 +62,8 @@ export interface TestDbContext {
 // SQLite path
 // ────────────────────────────────────────────────────────────────────────────
 
-async function createSQLiteTestDb(): Promise<TestDbContext> {
+/** Use for fixtures that rely on synchronous SQLite statements. */
+export async function createSQLiteTestDb(): Promise<TestDbContext> {
   const { DatabaseSync } = await import('node:sqlite');
   const { drizzle } = await import('drizzle-orm/node-sqlite');
   const schema = await import('../../db/schema.js');

@@ -235,6 +235,7 @@ Combine salt and pepper for defense in depth.`,
         console.log(`  ⚠ Failed to delete ${docId}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    await db.$client.end();
   });
 
   // Test 1: Verify pgvector extension is active
