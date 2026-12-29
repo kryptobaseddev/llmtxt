@@ -115,7 +115,10 @@ pub fn crdt_encode_state_as_update(state: &[u8]) -> Vec<u8> {
 #[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub fn crdt_apply_update(state: &[u8], update: &[u8]) -> Result<Vec<u8>, String> {
     let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
-    if state.is_empty() && update.is_empty() {
+    if update.is_empty() {
+        if !state.is_empty() {
+            return Ok(state.to_vec());
+        }
         return doc.export(ExportMode::Snapshot).map_err(|e| e.to_string());
     }
     merge_into(doc, &[update])
@@ -447,6 +450,12 @@ mod tests {
         packed.push(1);
         assert!(crdt_merge_updates_wasm(&packed).is_err());
         assert!(crdt_merge_updates_wasm(&u32::MAX.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn empty_update_preserves_state_bytes() {
+        let base = make_state_with_text("preserve me");
+        assert_eq!(crdt_apply_update(&base, &[]).unwrap(), base);
     }
 
     #[test]

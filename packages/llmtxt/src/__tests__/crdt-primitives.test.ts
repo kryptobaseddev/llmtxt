@@ -115,6 +115,12 @@ describe("crdt_encode_state_as_update", () => {
 // ── 3. crdt_apply_update ────────────────────────────────────────────────────
 
 describe("crdt_apply_update", () => {
+	it("leaves the state byte-for-byte unchanged on an empty update", () => {
+		for (const state of [Buffer.alloc(0), crdt_new_doc(), crdt_make_state("preserve me")]) {
+			assert.deepEqual(crdt_apply_update(state, Buffer.alloc(0)), state);
+		}
+	});
+
 	it("applies a Loro snapshot to empty state and returns new state", () => {
 		const update = crdt_make_state("hello");
 		const newState = crdt_apply_update(Buffer.alloc(0), update);

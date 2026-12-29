@@ -120,6 +120,7 @@ export function crdt_encode_state_as_update(state: Buffer): Buffer {
  * @returns New Loro snapshot bytes ready for section_crdt_states.crdt_state.
  */
 export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
+	if (!update.length) return state;
 	return checkedSnapshot(
 		wasmModule.crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
 		state.length ? [state, update] : [update],
