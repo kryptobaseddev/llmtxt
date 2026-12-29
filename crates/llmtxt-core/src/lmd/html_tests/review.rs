@@ -78,7 +78,7 @@ fn missing_resolutions_have_a_shared_limit() {
         },
     );
     assert_eq!(resolver.0.get(), 1024);
-    assert_eq!(result.diagnostics.len(), 1024 + 1 + 1);
+    assert_eq!(result.diagnostics.len(), 1024 + 1);
     assert_eq!(
         result
             .diagnostics
@@ -87,10 +87,9 @@ fn missing_resolutions_have_a_shared_limit() {
             .count(),
         1
     );
-    assert!(result.html.contains(">#tag399</a>"));
-    assert!(result.html.contains("data-target=\"doc0\">cached</a>"));
-    assert!(result.html.contains("data-ref=\"beyond\""));
-    assert_eq!(result.html.matches("lmd-missing").count(), 1025);
+    assert_eq!(result.html.matches('…').count(), 1202);
+    assert!(!result.html.contains("data-"));
+    assert!(!result.html.contains("cached"));
 }
 
 #[test]

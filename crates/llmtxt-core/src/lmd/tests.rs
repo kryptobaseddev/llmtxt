@@ -291,10 +291,10 @@ fn pinned_fragments_and_map_addresses_expand_exactly() {
 }
 
 #[test]
-fn missing_and_refused_targets_remain_unchanged() {
+fn missing_and_refused_targets_only_leave_editor_spans() {
     let source = "α ![[no]] [[visible]]\n![[a#unknown]] ![[a|future]]";
     let result = expand(source, &Docs(&[("a", "known")]), ExpandOptions::default());
-    assert_eq!(source, result.text);
+    assert_eq!(result.text, "α … …\n… …");
     assert_eq!(
         result
             .diagnostics
@@ -303,6 +303,7 @@ fn missing_and_refused_targets_remain_unchanged() {
             .collect::<Vec<_>>(),
         [
             (DiagnosticCode::Missing, "![[no]]"),
+            (DiagnosticCode::Missing, "[[visible]]"),
             (DiagnosticCode::Missing, "![[a#unknown]]"),
             (DiagnosticCode::UnknownView, "![[a|future]]")
         ]
@@ -314,7 +315,7 @@ fn missing_and_refused_targets_remain_unchanged() {
 fn cycles_use_canonical_address_and_only_active_ancestors() {
     let docs = Docs(&[("a", "A ![[b]]"), ("b", "B ![[alias]]")]);
     let result = expand("![[a]]|![[a]]", &docs, ExpandOptions::default());
-    assert_eq!(result.text, "A B ![[alias]]|A B ![[alias]]");
+    assert_eq!(result.text, "A B …|A B …");
     assert_eq!(result.diagnostics.len(), 2);
     assert!(
         result
@@ -334,14 +335,14 @@ fn depth_default_three_and_zero_are_enforced() {
         ("d", "d"),
     ]);
     let result = expand("![[a]]", &docs, ExpandOptions::default());
-    assert_eq!(result.text, "abc![[d]]");
+    assert_eq!(result.text, "abc…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
     let disabled = ExpandOptions {
         max_depth: 0,
         ..Default::default()
     };
     let result = expand("![[a]]", &docs, disabled);
-    assert_eq!(result.text, "![[a]]");
+    assert_eq!(result.text, "…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
 }
 
@@ -354,17 +355,17 @@ fn byte_budget_counts_utf8_and_cumulative_nested_work() {
     };
     assert_eq!(expand("![[a]]", &docs, options).text, "🍎🍎");
     let result = expand("x![[a]]", &docs, options);
-    assert_eq!(result.text, "x![[a]]");
+    assert_eq!(result.text, "x…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
     let result = expand("![[b]]", &docs, options);
-    assert_eq!(result.text, "![[a]]");
+    assert_eq!(result.text, "…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::ByteLimit);
     let options = ExpandOptions {
         max_bytes: 14,
         ..options
     };
     let result = expand("![[a]]![[a]]", &docs, options);
-    assert_eq!(result.text, "🍎🍎![[a]]");
+    assert_eq!(result.text, "🍎🍎…");
     assert_eq!(result.diagnostics.len(), 1);
 }
 
@@ -466,7 +467,11 @@ fn mutated_inputs_never_panic_or_lose_bytes() {
                 assert!(s.get(span.clone()).is_some());
             }
             let output = expand(&s, &Docs(&[]), ExpandOptions::default());
-            assert_eq!(output.text, s);
+            let mut expected = s.clone();
+            for r in doc.references.iter().rev() {
+                expected.replace_range(r.span.clone(), "…");
+            }
+            assert_eq!(output.text, expected);
             let _ = lint(&s);
             let _ = graph(&[("a", &s)]);
             let _ = map(&[("a", &s)], 64);
@@ -493,7 +498,7 @@ fn highest_configured_depth_still_stops_a_chain() {
         ..Default::default()
     };
     let result = expand("![[0]]", &Chain, options);
-    assert_eq!(result.text, "![[255]]");
+    assert_eq!(result.text, "…");
     assert_eq!(result.diagnostics[0].code, DiagnosticCode::DepthLimit);
 }
 

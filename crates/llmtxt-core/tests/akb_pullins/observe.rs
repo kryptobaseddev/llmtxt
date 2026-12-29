@@ -105,6 +105,19 @@ struct Run {
     loaded: Option<String>,
 }
 
+// Each successful load also needs a delivery check, even on a duplicate.
+fn checked(calls: &Value, occurrences: usize) -> bool {
+    let Some(calls) = calls.as_array() else {
+        return false;
+    };
+    let accepted = calls
+        .iter()
+        .take(occurrences)
+        .filter(|c| c.get("versionUid").is_some())
+        .count();
+    calls.len() == occurrences + accepted && calls.iter().all(|c| c["requestedPinMatched"] == true)
+}
+
 impl Run {
     fn output(&self) -> Value {
         json!([self.text, self.html])
@@ -121,12 +134,10 @@ impl Run {
         })
     }
 
-    fn checked(&self) -> bool {
-        ["expand", "renderHtml"].iter().all(|&route| {
-            self.calls[route]
-                .as_array()
-                .is_some_and(|calls| calls.len() == 1 && calls[0]["requestedPinMatched"] == true)
-        })
+    fn checked(&self, occurrences: usize) -> bool {
+        ["expand", "renderHtml"]
+            .iter()
+            .all(|&route| checked(&self.calls[route], occurrences))
     }
 }
 
@@ -197,29 +208,13 @@ impl<'a> Reader<'a> {
         let missing = self.exercise(req, host, &input, Mode::Missing);
         let repeated = self.exercise(req, host, &pair, Mode::Normal);
         let repeat_missing = self.exercise(req, host, &pair, Mode::Missing);
-        let navigation = self.recorder(req, host, Mode::Normal);
         let links = format!("{} {}", req.target, req.target);
-        let link_control = self.recorder(req, host, Mode::Missing);
-        let control_links = render_html(
-            &links,
-            RenderOptions {
-                resolver: Some(&link_control),
-                ..Default::default()
-            },
-        );
-        let rendered_links = render_html(
-            &links,
-            RenderOptions {
-                resolver: Some(&navigation),
-                ..Default::default()
-            },
-        );
+        let navigation = self.exercise(req, host, &links, Mode::Normal);
+        let control_links = self.exercise(req, host, &links, Mode::Missing);
         let transition = host
             .before_return
             .as_ref()
             .map(|_| self.exercise(req, host, &pair, Mode::BetweenCalls));
-        let link_calls = navigation.calls.into_inner();
-        let missing_link_calls = link_control.calls.into_inner();
 
         // Expectations first enter here, after all resolver and render calls.
         let mut problems = Vec::new();
@@ -246,7 +241,12 @@ impl<'a> Reader<'a> {
         if !parsed {
             problems.push("unparsed pin")
         }
-        if !actual.checked() {
+        if !actual.checked(1)
+            || !missing.checked(1)
+            || [&repeated, &repeat_missing, &navigation, &control_links]
+                .iter()
+                .any(|run| !run.checked(2))
+        {
             problems.push("missing resolver check")
         }
         if proposal != step.expect_proposal {
@@ -269,8 +269,8 @@ impl<'a> Reader<'a> {
         let output = actual.output();
         let same_missing = output == missing.output()
             && repeated.output() == repeat_missing.output()
-            && json!(rendered_links) == json!(control_links);
-        let serialized = json!([output, repeated.output(), rendered_links]).to_string();
+            && navigation.output() == control_links.output();
+        let serialized = json!([output, repeated.output(), navigation.output()]).to_string();
         let hidden = req.actor == "reader" && forbidden.iter().any(|s| serialized.contains(s));
         if hidden {
             problems.push("restricted field evidence")
@@ -309,19 +309,16 @@ impl<'a> Reader<'a> {
             }
         }
         if let Some(run) = &transition
-            && run
-                .loaded
-                .as_ref()
-                .is_some_and(|t| run.text.text.contains(t) || run.html.html.contains(t))
+            && (!run.checked(2) || run.output() != repeat_missing.output())
         {
             problems.push("stale content during paired delivery");
         }
-        let repeat_checked = |calls: &Value| calls.as_array().is_some_and(|calls| calls.len() == 2);
         let rechecked = json!({
             "occurrencesPerProbe":2,
-            "textEmbeds":repeat_checked(&repeated.calls["expand"]),
-            "htmlEmbeds":repeat_checked(&repeated.calls["renderHtml"]),
-            "htmlLinks":repeat_checked(&json!(link_calls)),
+            "textEmbeds":checked(&repeated.calls["expand"], 2),
+            "htmlEmbeds":checked(&repeated.calls["renderHtml"], 2),
+            "textLinks":checked(&navigation.calls["expand"], 2),
+            "htmlLinks":checked(&navigation.calls["renderHtml"], 2),
         });
         self.previous_visible = !actual.text.sources.is_empty();
         let result = if !problems.is_empty() {
@@ -342,7 +339,8 @@ impl<'a> Reader<'a> {
                 "single":actual.report(), "missingControl":missing.report(),
                 "duplicateEmbeds":repeated.report(), "duplicateMissingControl":repeat_missing.report(),
                 "recheckedEachOccurrence":rechecked,
-                "duplicateLinkCalls":link_calls, "duplicateMissingLinkCalls":missing_link_calls, "duplicateLinkCount":rendered_links.html.matches("<a ").count(),
+                "duplicateLinkCalls":navigation.calls["renderHtml"], "duplicateMissingLinkCalls":control_links.calls["renderHtml"],
+                "duplicateTextLinkCalls":navigation.calls["expand"], "duplicateLinkCount":navigation.html.html.matches("<a ").count(),
                 "betweenCalls":transition.as_ref().map(Run::report),
                 "sameAsMissing":same_missing, "projectionMatches":problems.is_empty(), "echoedToken":echoed, "htmlAddress":html_address,
                 "echoedDigest":raw_hash, "forbiddenFieldEvidence":hidden

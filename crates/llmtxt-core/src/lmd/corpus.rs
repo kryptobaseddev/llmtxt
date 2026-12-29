@@ -1,5 +1,5 @@
 use super::address::fragment_span;
-use super::{LmdDoc, ReferenceKind, Span, scan};
+use super::{LmdDoc, ReferenceKind, Resolver, Span, expand::Expansion, scan};
 use crate::hash_content;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,14 +45,42 @@ fn index<'a>(docs: &[(&'a str, &'a str)]) -> BTreeMap<&'a str, Document<'a>> {
         .collect()
 }
 
-/// Build a graph from (unique address, source) pairs. Each occurrence gives one
-/// edge. Backlinks and missing targets are sorted and de-duplicated.
+/// Unfiltered authoring graph. Use `reader_graph` when access is restricted.
 pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a> {
+    build_graph(docs, None)
+}
+
+/// Build from authorized source documents, rechecking their outgoing references.
+/// Edge offsets count the neutral marker instead of a withheld token.
+pub fn reader_graph<'a>(docs: &[(&'a str, &'a str)], resolver: &dyn Resolver) -> LinkGraph<'a> {
+    build_graph(docs, Some(resolver))
+}
+
+fn build_graph<'a>(docs: &[(&'a str, &'a str)], resolver: Option<&dyn Resolver>) -> LinkGraph<'a> {
     let corpus = index(docs);
+    let mut state = resolver.map(|r| Expansion::new(r, Default::default(), 0));
+    let mut plans = BTreeMap::new();
+    if let Some(state) = &mut state {
+        for (&from, input) in &corpus {
+            plans.insert(from, state.prepare(&input.doc.references, true));
+        }
+        state.start_delivery();
+        for (from, plan) in &mut plans {
+            state.recheck(&corpus[from].doc.references, plan);
+        }
+    }
     let mut graph = LinkGraph::default();
     let mut dangling = BTreeSet::new();
     for (&from, input) in &corpus {
+        let mut visible = state.as_ref().map(|s| plans[from].reader_spans(&s.revoked));
         for r in &input.doc.references {
+            let span = match &mut visible {
+                Some(spans) => match spans.next() {
+                    Some(Some(span)) => span,
+                    _ => continue,
+                },
+                None => r.span.clone(),
+            };
             let to = r.address;
             graph.edges.push(Edge {
                 from,
@@ -60,7 +88,7 @@ pub fn graph<'a>(docs: &[(&'a str, &'a str)]) -> LinkGraph<'a> {
                 kind: r.kind,
                 relation: r.relation,
                 fragment: r.fragment,
-                span: r.span.clone(),
+                span,
             });
             graph.backlinks.entry(to).or_default().insert(from);
             match corpus.get(to) {

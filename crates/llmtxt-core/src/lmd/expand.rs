@@ -6,7 +6,6 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// The host checks permissions, interprets schemes and pins, and supplies the
@@ -53,7 +52,6 @@ pub enum View {
 pub struct ExpandOptions {
     pub max_depth: u8,
     /// Cumulative view bytes and maximum projected output, in UTF-8 bytes.
-    /// Original source is always preserved when a substitution cannot fit.
     pub max_bytes: usize,
     pub default_view: View,
 }
@@ -77,30 +75,31 @@ pub struct Source {
 #[derive(Debug, Default, Serialize)]
 pub struct Expanded {
     pub text: String,
+    /// Editor-only. Source offsets, addresses and failures never go to readers.
+    #[serde(skip)]
     pub diagnostics: Vec<Diagnostic>,
-    /// Unique resolved sources in order of first use.
+    /// Unique delivered sources in order of first use.
     pub sources: Vec<Source>,
 }
 
-/// Expand embeds only. Links and relations remain navigational references.
+/// Expand authorized embeds and preserve only authorized navigation.
 pub fn expand(source: &str, resolver: &dyn Resolver, options: ExpandOptions) -> Expanded {
-    let mut state = Expansion::new(resolver, options, source.len(), false);
+    let mut state = Expansion::new(resolver, options, source.len());
+    let plan = state.checked(source);
     let mut result = Expanded::default();
-    state.render(source, &mut HashSet::new(), &mut result);
+    plan.write(source, &state.revoked, &mut HashSet::new(), &mut result);
     result
 }
 
-// Also bound attempts that return no bytes, fail, or produce a tiny view.
+pub(super) const WITHHELD: &str = "…";
 const MAX_EMBEDS: usize = 256;
 const MAX_RESOLUTIONS: usize = 1024;
 
-type Quote = Result<(String, Arc<str>), DiagnosticCode>;
-type Cached = Result<(Rc<Resolution>, CitationStatus), DiagnosticCode>;
-
 pub(super) struct Lookup {
-    pub resolved: Rc<Resolution>,
     pub status: CitationStatus,
     pub text: Option<Arc<str>>,
+    body: String,
+    source: Source,
 }
 
 pub(super) struct Expansion<'a> {
@@ -108,24 +107,166 @@ pub(super) struct Expansion<'a> {
     options: ExpandOptions,
     projected: usize,
     remaining: usize,
-    scan_remaining: usize,
+    metadata_remaining: usize,
     attempts: usize,
-    pub(super) active: Vec<Arc<str>>,
-    cache_plain: bool,
-    cache: HashMap<(bool, String), Cached>,
-    planned: HashMap<String, Vec<super::Span>>,
-    passages: HashMap<(String, super::Span), Quote>,
-    lookups: usize,
+    active: Vec<Arc<str>>,
+    calls_left: usize,
     passage_remaining: usize,
-    cache_remaining: usize,
-    pub(super) resolution_limit_reported: bool,
+    target_remaining: usize,
+    pub revoked: HashSet<String>,
 }
 
-pub(super) struct Embed {
-    pub text: String,
-    pub source: Source,
-    pub full: bool,
+pub(super) struct Plan(Vec<Occurrence>);
+
+struct Occurrence {
+    span: super::Span,
+    line: usize,
+    result: Result<Box<Inclusion>, DiagnosticCode>,
+}
+
+struct Inclusion {
+    address: String,
+    source: Source,
+    status: CitationStatus,
+    body_hash: String,
+    embed: Option<Embed>,
+}
+
+struct Embed {
+    text: String,
+    index: usize,
+    plan: Plan,
+}
+
+impl Occurrence {
+    fn visible(&self, revoked: &HashSet<String>) -> Result<&Inclusion, DiagnosticCode> {
+        let item = self.result.as_deref().map_err(|code| *code)?;
+        if revoked.contains(&item.address) {
+            return Err(DiagnosticCode::Missing);
+        }
+        Ok(item)
+    }
+}
+
+impl Plan {
+    pub(super) fn reader_spans(
+        &self,
+        revoked: &HashSet<String>,
+    ) -> impl Iterator<Item = Option<super::Span>> {
+        let mut cursor = 0;
+        let mut projected = 0;
+        self.0.iter().map(move |item| {
+            projected += item.span.start - cursor;
+            cursor = item.span.end;
+            if item.visible(revoked).is_err() {
+                projected += WITHHELD.len();
+                return None;
+            }
+            let start = projected;
+            projected += item.span.len();
+            Some(start..projected)
+        })
+    }
+
+    fn write(
+        &self,
+        text: &str,
+        revoked: &HashSet<String>,
+        used: &mut HashSet<Source>,
+        out: &mut Expanded,
+    ) {
+        let mut cursor = 0;
+        for item in &self.0 {
+            out.text.push_str(&text[cursor..item.span.start]);
+            match item.visible(revoked) {
+                Ok(inclusion) => {
+                    if let Some(embed) = &inclusion.embed {
+                        if used.insert(inclusion.source.clone()) {
+                            out.sources.push(inclusion.source.clone());
+                        }
+                        let start = out.diagnostics.len();
+                        embed.plan.write(&embed.text, revoked, used, out);
+                        for issue in &mut out.diagnostics[start..] {
+                            issue
+                                .address
+                                .get_or_insert_with(|| inclusion.source.address.as_str().into());
+                        }
+                    } else {
+                        out.text.push_str(&text[item.span.clone()]);
+                    }
+                }
+                Err(code) => {
+                    out.text.push_str(WITHHELD);
+                    out.diagnostics.push(Diagnostic {
+                        code,
+                        address: None,
+                        span: item.span.clone(),
+                        line: item.line,
+                    });
+                }
+            }
+            cursor = item.span.end;
+        }
+        out.text.push_str(&text[cursor..]);
+    }
+
+    // Remove refusals before parsing Markdown, including heading slugs, the TOC
+    // and link/image labels. Child documents still get independent parsers.
+    pub(super) fn redact<'a>(
+        &'a self,
+        text: &'a str,
+        revoked: &HashSet<String>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Cow<'a, str>, HashMap<usize, Child<'a>>) {
+        let mut clean = String::new();
+        let mut children = HashMap::new();
+        let mut cursor = 0;
+        let mut limit_reported = false;
+        for item in &self.0 {
+            match item.visible(revoked) {
+                Ok(inclusion) => {
+                    if let Some(embed) = &inclusion.embed {
+                        let start = clean.len() + (item.span.start - cursor);
+                        children.insert(
+                            start,
+                            Child {
+                                text: &embed.text,
+                                address: &inclusion.source.address,
+                                index: embed.index,
+                                plan: &embed.plan,
+                            },
+                        );
+                    }
+                }
+                Err(code) => {
+                    clean.push_str(&text[cursor..item.span.start]);
+                    clean.push_str(WITHHELD);
+                    cursor = item.span.end;
+                    if code != DiagnosticCode::ResolutionLimit || !limit_reported {
+                        diagnostics.push(Diagnostic {
+                            code,
+                            address: None,
+                            span: item.span.clone(),
+                            line: item.line,
+                        });
+                        limit_reported |= code == DiagnosticCode::ResolutionLimit;
+                    }
+                }
+            }
+        }
+        if cursor == 0 {
+            return (Cow::Borrowed(text), children);
+        }
+        clean.push_str(&text[cursor..]);
+        (Cow::Owned(clean), children)
+    }
+}
+
+pub(super) struct Child<'a> {
+    pub text: &'a str,
+    pub address: &'a str,
     pub index: usize,
+    pub plan: &'a Plan,
 }
 
 impl<'a> Expansion<'a> {
@@ -133,224 +274,209 @@ impl<'a> Expansion<'a> {
         resolver: &'a dyn Resolver,
         options: ExpandOptions,
         projected: usize,
-        cache: bool,
     ) -> Self {
         Self {
             resolver,
             options,
             projected,
             remaining: options.max_bytes,
-            scan_remaining: options.max_bytes,
+            metadata_remaining: crate::DEFAULT_MAX_CONTENT_BYTES as usize,
             attempts: 0,
             active: Vec::new(),
-            cache_plain: cache,
-            cache: HashMap::new(),
-            planned: HashMap::new(),
-            passages: HashMap::new(),
-            lookups: 0,
+            calls_left: MAX_RESOLUTIONS,
             passage_remaining: options.max_bytes,
-            cache_remaining: options.max_bytes,
-            resolution_limit_reported: false,
+            target_remaining: options.max_bytes,
+            revoked: HashSet::new(),
         }
     }
 
-    fn render(&mut self, text: &str, used: &mut HashSet<Source>, result: &mut Expanded) {
-        let mut cursor = 0;
-        let doc = scan(text);
-        self.plan(&doc.references);
-        for r in &doc.references {
-            if r.kind != ReferenceKind::Embed {
-                continue;
-            }
-            result.text.push_str(&text[cursor..r.span.start]);
-            match self.embed(r) {
-                Ok(embed) => {
-                    if used.insert(embed.source.clone()) {
-                        result.sources.push(embed.source.clone());
-                    }
-                    if embed.full {
-                        self.active.push(embed.source.address.into());
-                        self.render(&embed.text, used, result);
-                        self.active.pop();
-                    } else {
-                        result.text.push_str(&embed.text);
-                    }
-                }
-                Err(code) => {
-                    result.text.push_str(&text[r.span.clone()]);
-                    result.diagnostics.push(Diagnostic {
-                        code,
-                        address: self.active.last().cloned(),
-                        span: r.span.clone(),
-                        line: r.line,
-                    });
-                }
-            }
-            cursor = r.span.end;
-        }
-        result.text.push_str(&text[cursor..]);
+    pub(super) fn checked(&mut self, source: &str) -> Plan {
+        let refs = scan(source).references;
+        let mut plan = self.prepare(&refs, true);
+        self.start_delivery();
+        self.recheck(&refs, &mut plan);
+        plan
     }
 
-    // Collect ranges before resolving so a large pinned document can be
-    // dropped immediately after extracting its requested passages.
-    pub(super) fn plan(&mut self, refs: &[Reference<'_>]) {
+    pub(super) fn prepare(&mut self, refs: &[Reference<'_>], allow_embeds: bool) -> Plan {
+        let mut items = Vec::with_capacity(refs.len());
         for r in refs {
-            if let Some(p) = &r.passage
-                && (self.cache_plain || r.kind == ReferenceKind::Embed)
-                && !self
-                    .passages
-                    .contains_key(&(r.address.into(), p.bytes.clone()))
-            {
-                self.planned
-                    .entry(r.address.into())
-                    .or_default()
-                    .push(p.bytes.clone());
-            }
+            items.push(Occurrence {
+                span: r.span.clone(),
+                line: r.line,
+                result: self.include(r, allow_embeds).map(Box::new),
+            });
         }
+        Plan(items)
     }
 
-    fn extract(&mut self, address: &str, body: &str) {
-        let Some(spans) = self.planned.remove(address) else {
-            return;
+    fn include(
+        &mut self,
+        r: &Reference<'_>,
+        allow_embeds: bool,
+    ) -> Result<Inclusion, DiagnosticCode> {
+        let view = if allow_embeds && r.kind == ReferenceKind::Embed {
+            Some(self.view(r)?)
+        } else {
+            None
         };
-        for span in spans {
-            self.passages
-                .entry((address.into(), span.clone()))
-                .or_insert_with(|| {
-                    let bytes = body.get(span).ok_or(DiagnosticCode::PassageNotFound)?;
-                    self.passage_remaining = self
-                        .passage_remaining
-                        .checked_sub(bytes.len())
-                        .ok_or(DiagnosticCode::ByteLimit)?;
-                    Ok((crate::hash_content(bytes), Arc::from(bytes)))
-                });
+        let found = self.lookup(r)?;
+        // Reserve a delivery call before any nested work can spend it.
+        self.calls_left = self
+            .calls_left
+            .checked_sub(1)
+            .ok_or(DiagnosticCode::ResolutionLimit)?;
+        let body_hash = crate::hash_content(&found.body);
+        let embed = if let Some(view) = view {
+            let text = self.select_view(r, &found, view)?;
+            let index = self.attempts;
+            self.active.push(found.source.address.as_str().into());
+            let plan = self.prepare(
+                &scan(&text).references,
+                view == View::Full && r.passage.is_none(),
+            );
+            self.active.pop();
+            Some(Embed { text, index, plan })
+        } else {
+            None
+        };
+        Ok(Inclusion {
+            address: r.address.into(),
+            source: found.source,
+            status: found.status,
+            body_hash,
+            embed,
+        })
+    }
+
+    pub(super) fn start_delivery(&mut self) {
+        self.target_remaining = self.options.max_bytes;
+        self.passage_remaining = self.options.max_bytes;
+        self.metadata_remaining = crate::DEFAULT_MAX_CONTENT_BYTES as usize;
+    }
+
+    // No output is committed until all occurrences, including nested ones,
+    // have had their delivery check. A late denial invalidates earlier copies.
+    pub(super) fn recheck(&mut self, refs: &[Reference<'_>], plan: &mut Plan) {
+        for (r, item) in refs.iter().zip(&mut plan.0) {
+            let Ok(inclusion) = &mut item.result else {
+                continue;
+            };
+            let fresh = self.resolve_target(r);
+            let failure = match fresh {
+                Ok(f)
+                    if f.source == inclusion.source
+                        && f.status == inclusion.status
+                        && crate::hash_content(&f.body) == inclusion.body_hash =>
+                {
+                    None
+                }
+                Ok(_) => Some(DiagnosticCode::Missing),
+                Err(code) => Some(code),
+            };
+            if let Some(code) = failure {
+                self.revoked.insert(r.address.to_owned());
+                item.result = Err(code);
+            } else if let Some(embed) = &mut inclusion.embed
+                && !embed.plan.0.is_empty()
+            {
+                self.recheck(&scan(&embed.text).references, &mut embed.plan);
+            }
         }
     }
 
     pub(super) fn lookup(&mut self, r: &Reference<'_>) -> Result<Lookup, DiagnosticCode> {
-        let (resolved, status) = self.fetch(r)?;
-        let mut text = None;
-        if matches!(resolved.as_ref(), Resolution::Found { .. })
-            && let Some(p) = &r.passage
-        {
-            let (hash, quoted) = self
-                .passages
-                .get(&(r.address.into(), p.bytes.clone()))
-                .ok_or(DiagnosticCode::PassageNotFound)?
-                .as_ref()
-                .map_err(|code| *code)?;
-            if hash != p.sha256 {
+        self.calls_left = self
+            .calls_left
+            .checked_sub(1)
+            .ok_or(DiagnosticCode::ResolutionLimit)?;
+        let result = self.resolve_target(r);
+        if matches!(result, Err(DiagnosticCode::Missing)) {
+            self.revoked.insert(r.address.into());
+        }
+        result
+    }
+
+    fn resolve_target(&mut self, r: &Reference<'_>) -> Result<Lookup, DiagnosticCode> {
+        let (body, address, hash, status) =
+            if r.passage.is_some() || matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
+                let (doc, address) = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
+                    self.resolver
+                        .resolve_digest(r)
+                        .ok_or(DiagnosticCode::Missing)?
+                        .verify(r, pin)?
+                } else {
+                    let doc = self
+                        .resolver
+                        .resolve_citation(r)
+                        .ok_or(DiagnosticCode::Missing)?;
+                    (doc, r.address.to_owned())
+                };
+                if Some(doc.revision.as_str()) != r.revision {
+                    return Err(DiagnosticCode::Missing);
+                }
+                let status = match doc.state {
+                    RevisionState::Current => CitationStatus::Current,
+                    RevisionState::Changed => CitationStatus::Changed,
+                    RevisionState::Replaced { successor } => CitationStatus::Replaced {
+                        successor: successor.into(),
+                    },
+                };
+                let hash = crate::hash_content(&doc.text);
+                (doc.text, address, hash, status)
+            } else {
+                let Resolution::Found {
+                    text,
+                    address,
+                    hash,
+                } = self.resolver.resolve(r)
+                else {
+                    return Err(DiagnosticCode::Missing);
+                };
+                (text, address, hash, CitationStatus::Current)
+            };
+        let successor = match &status {
+            CitationStatus::Replaced { successor } => successor.len(),
+            _ => 0,
+        };
+        self.metadata_remaining = self
+            .metadata_remaining
+            .checked_sub(
+                address
+                    .len()
+                    .saturating_add(hash.len())
+                    .saturating_add(successor),
+            )
+            .ok_or(DiagnosticCode::ByteLimit)?;
+        let text = if let Some(passage) = &r.passage {
+            let bytes = body
+                .get(passage.bytes.clone())
+                .ok_or(DiagnosticCode::PassageNotFound)?;
+            self.passage_remaining = self
+                .passage_remaining
+                .checked_sub(bytes.len())
+                .ok_or(DiagnosticCode::ByteLimit)?;
+            if crate::hash_content(bytes) != passage.sha256 {
                 return Err(DiagnosticCode::PassageNotFound);
             }
-            text = Some(quoted.clone());
-        }
+            Some(Arc::from(bytes))
+        } else {
+            if body.len() > self.target_remaining {
+                self.target_remaining = 0;
+                return Err(DiagnosticCode::ByteLimit);
+            }
+            self.target_remaining -= body.len();
+            None
+        };
         Ok(Lookup {
-            resolved,
+            body,
+            source: Source { address, hash },
             status,
             text,
         })
     }
 
-    fn fetch(&mut self, r: &Reference<'_>) -> Cached {
-        if !self.cache_plain
-            && r.passage.is_none()
-            && !matches!(r.akb_pin(), Some(AkbPin::Digest(_)))
-        {
-            return Ok((Rc::new(self.resolver.resolve(r)), CitationStatus::Current));
-        }
-        // A normal link must never satisfy a checked lookup of the same pin.
-        let key = (r.passage.is_some(), r.address.to_owned());
-        if let Some(found) = self.cache.get(&key) {
-            // A nested document may request a range unseen in its parent.
-            if !key.0
-                || !self.planned.contains_key(r.address)
-                || !matches!(found, Ok((value, _)) if matches!(value.as_ref(), Resolution::Found { .. }))
-            {
-                return found.clone();
-            }
-        }
-        if self.lookups >= MAX_RESOLUTIONS {
-            return Err(DiagnosticCode::ResolutionLimit);
-        }
-        if self.cache_remaining == 0 && r.passage.is_none() {
-            return Err(DiagnosticCode::ByteLimit);
-        }
-        self.lookups += 1;
-        let result = self.resolve_target(r);
-        self.cache.insert(key, result.clone());
-        result
-    }
-
-    fn resolve_target(&mut self, r: &Reference<'_>) -> Cached {
-        let missing = || Ok((Rc::new(Resolution::Missing), CitationStatus::Missing));
-        let digest = matches!(r.akb_pin(), Some(AkbPin::Digest(_)));
-        let (mut text, address, mut hash, status) = if r.passage.is_some() || digest {
-            let (doc, address) = if let Some(AkbPin::Digest(pin)) = r.akb_pin() {
-                let Some(target) = self.resolver.resolve_digest(r) else {
-                    return missing();
-                };
-                target.verify(r, pin)?
-            } else {
-                let Some(doc) = self.resolver.resolve_citation(r) else {
-                    return missing();
-                };
-                (doc, r.address.to_owned())
-            };
-            if Some(doc.revision.as_str()) != r.revision {
-                return missing();
-            }
-            let status = match doc.state {
-                RevisionState::Current => CitationStatus::Current,
-                RevisionState::Changed => CitationStatus::Changed,
-                RevisionState::Replaced { successor } => CitationStatus::Replaced {
-                    successor: successor.into(),
-                },
-            };
-            (doc.text, address, String::new(), status)
-        } else {
-            let Resolution::Found {
-                text,
-                address,
-                hash,
-            } = self.resolver.resolve(r)
-            else {
-                return missing();
-            };
-            (text, address, hash, CitationStatus::Current)
-        };
-        let metadata = match &status {
-            CitationStatus::Replaced { successor } => successor.len(),
-            _ if r.passage.is_some() => 0,
-            _ => address.len().saturating_add(hash.len()),
-        };
-        let cost = if r.passage.is_some() {
-            metadata
-        } else {
-            text.len().saturating_add(metadata)
-        };
-        if cost > self.cache_remaining {
-            self.cache_remaining = 0;
-            return Err(DiagnosticCode::ByteLimit);
-        }
-        self.cache_remaining -= cost;
-        if digest || r.passage.is_some() {
-            hash = crate::hash_content(&text);
-        }
-        if r.passage.is_some() {
-            self.extract(r.address, &text);
-            text = String::new();
-        }
-        Ok((
-            Rc::new(Resolution::Found {
-                text,
-                address,
-                hash,
-            }),
-            status,
-        ))
-    }
-
-    pub(super) fn embed(&mut self, r: &Reference<'_>) -> Result<Embed, DiagnosticCode> {
+    fn view(&mut self, r: &Reference<'_>) -> Result<View, DiagnosticCode> {
         if self.active.len() >= usize::from(self.options.max_depth) {
             return Err(DiagnosticCode::DepthLimit);
         }
@@ -368,30 +494,26 @@ impl<'a> Expansion<'a> {
             Some("card") => View::Card,
             _ => return Err(DiagnosticCode::UnknownView),
         };
-        if self.scan_remaining == 0 && r.passage.is_none() {
+        if self.target_remaining == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
-        let resolution = self.lookup(r)?;
-        let Resolution::Found {
-            text,
-            address,
-            hash,
-        } = resolution.resolved.as_ref()
-        else {
-            return Err(DiagnosticCode::Missing);
-        };
+        Ok(view)
+    }
+
+    fn select_view(
+        &mut self,
+        r: &Reference<'_>,
+        found: &Lookup,
+        view: View,
+    ) -> Result<String, DiagnosticCode> {
+        let address = &found.source.address;
+        let text = &found.body;
         if self.active.iter().any(|a| a.as_ref() == address) {
             return Err(DiagnosticCode::Cycle);
         }
-        let replacement = if let Some(passage) = resolution.text.as_deref() {
+        let replacement = if let Some(passage) = found.text.as_deref() {
             Cow::Borrowed(passage)
         } else {
-            // A fresh Markdown view still incurs a scan on every embed.
-            if text.len() > self.scan_remaining {
-                self.scan_remaining = 0;
-                return Err(DiagnosticCode::ByteLimit);
-            }
-            self.scan_remaining -= text.len();
             select(text, address, r.fragment, view)?
         };
         let base = self.projected.saturating_sub(r.span.len());
@@ -400,15 +522,7 @@ impl<'a> Expansion<'a> {
         }
         self.projected = base + replacement.len();
         self.remaining -= replacement.len();
-        Ok(Embed {
-            text: replacement.into_owned(),
-            source: Source {
-                address: address.clone(),
-                hash: hash.clone(),
-            },
-            full: view == View::Full && r.passage.is_none(),
-            index: self.attempts,
-        })
+        Ok(replacement.into_owned())
     }
 }
 

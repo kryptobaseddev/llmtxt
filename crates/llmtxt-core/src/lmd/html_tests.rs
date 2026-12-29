@@ -186,8 +186,9 @@ fn resolver_marks_links_and_inlines_only_authorized_body() {
         },
     );
     assert!(rendered.html.contains("class=\"lmd-ref\""));
-    assert!(rendered.html.contains("class=\"lmd-ref lmd-missing\""));
-    assert!(rendered.html.contains("class=\"lmd-embed lmd-missing\""));
+    assert_eq!(rendered.html.matches('…').count(), 2);
+    assert!(!rendered.html.contains("denied"));
+    assert!(!rendered.html.contains("absent"));
     assert!(rendered.html.contains("<strong>Child</strong>"));
     assert!(rendered.html.contains("&lt;script&gt;bad()&lt;/script&gt;"));
     assert!(!rendered.html.contains("hidden"));
@@ -590,7 +591,7 @@ fn audit_small_views() {
         let resolver = Counting {
             text: &big,
             calls: Default::default(),
-            limit: 6,
+            limit: 11,
         };
         let count = if syntax == "![[big|card]]" {
             10_000
@@ -598,7 +599,7 @@ fn audit_small_views() {
             10
         };
         let expanded = expand(&syntax.repeat(count), &resolver, ExpandOptions::default());
-        assert!(expanded.text.ends_with(syntax));
+        assert!(expanded.text.ends_with('…'));
         assert_eq!(expanded.diagnostics[0].code, DiagnosticCode::ByteLimit);
         assert_eq!(expanded.diagnostics.len(), count - 5);
     }
@@ -609,7 +610,7 @@ fn audit_embed_count() {
     let resolver = Counting {
         text: "",
         calls: Default::default(),
-        limit: 256,
+        limit: 512,
     };
     let input = "![[tiny]]".repeat(300);
     let result = expand(&input, &resolver, ExpandOptions::default());
@@ -620,15 +621,15 @@ fn audit_embed_count() {
             .iter()
             .all(|d| d.code == DiagnosticCode::EmbedLimit)
     );
-    assert_eq!(result.text, "![[tiny]]".repeat(44));
+    assert_eq!(result.text, "…".repeat(44));
 }
 
 #[test]
-fn audit_resolution_cache() {
+fn audit_resolution_calls_per_occurrence() {
     let resolver = Counting {
         text: "ok",
         calls: Default::default(),
-        limit: 4,
+        limit: 900,
     };
     let result = render_html(
         &"[[doc]] [[doc#Intro|label]] @Ada #ops [[missing]] ".repeat(100),
@@ -637,8 +638,8 @@ fn audit_resolution_cache() {
             ..Default::default()
         },
     );
-    assert_eq!(resolver.calls.get(), 4);
-    assert_eq!(result.html.matches("lmd-missing").count(), 100);
+    assert_eq!(resolver.calls.get(), 900);
+    assert_eq!(result.html.matches('…').count(), 100);
 }
 
 #[test]
@@ -673,7 +674,7 @@ fn audit_isolated_embeds() {
         let resolver = Counting {
             text,
             calls: Default::default(),
-            limit: 1,
+            limit: 8,
         };
         let result = render_html(
             source,
@@ -730,11 +731,11 @@ fn audit_source_limit() {
 }
 
 #[test]
-fn embedded_scopes_share_cache_and_stop_cycles() {
+fn embedded_scopes_recheck_and_stop_cycles() {
     let resolver = Counting {
         text: "## Notes\n\nHello ^config\n\n[block](#^config)\n\n![[ext]]",
         calls: Default::default(),
-        limit: 1,
+        limit: 8,
     };
     let result = render_html(
         "## Notes\n\n[[ext]] ![[ext]] tail ![[ext]]",

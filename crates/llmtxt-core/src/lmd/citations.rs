@@ -235,15 +235,13 @@ pub struct CheckedCitation<'a> {
     pub text: Option<Arc<str>>,
 }
 
-/// Stream fingerprinted passages and whole-document digest pins. The
-/// bounded cache and all authority decisions expire with this iterator.
+/// Editor-only checks. Resolve each occurrence separately as the iterator advances.
 pub fn check_citations<'a>(
     source: &'a str,
     resolver: &'a dyn Resolver,
 ) -> impl Iterator<Item = CheckedCitation<'a>> {
-    let mut state = Expansion::new(resolver, ExpandOptions::default(), source.len(), true);
+    let mut state = Expansion::new(resolver, ExpandOptions::default(), source.len());
     let refs = scan(source).references;
-    state.plan(&refs);
     refs.into_iter().filter_map(move |r| {
         if r.passage.is_none() && !matches!(r.akb_pin(), Some(AkbPin::Digest(_))) {
             return None;
