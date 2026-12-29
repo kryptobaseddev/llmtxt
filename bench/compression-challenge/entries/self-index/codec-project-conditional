@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export SELF_INDEX_GIT_REPO="${SELF_INDEX_GIT_REPO:-/Users/keatonhoskins/projects/cleocode}"
+export SELF_INDEX_GIT_MAP="${SELF_INDEX_GIT_MAP:-$HOME/.cache/llmtxt-bench/corpus-v1-git-identical.tsv}"
+exec "$DIR/target/release/self-index" "$@"

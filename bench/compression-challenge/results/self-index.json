@@ -1,0 +1,20 @@
+{
+  "codec": "/Users/keatonhoskins/orca/workspaces/llmtxt/council-self-index/bench/compression-challenge/entries/self-index/codec",
+  "objects": 5111,
+  "raw_bytes": 186999555,
+  "lossless": true,
+  "pack_seconds": 19.7,
+  "store_bytes": 9764864,
+  "asset_bytes": 0,
+  "ratio": 19.15,
+  "ratio_store_only": 19.15,
+  "sqlite_store": true,
+  "unpack_seconds": 1.26,
+  "warm_get_ms_avg": 1.401,
+  "cold_get_ms_p50": 227.89,
+  "cold_get_ms_max": 380.68,
+  "search_queries": 20,
+  "search_wrong": 0,
+  "search_ms_p50": 448.24,
+  "search_ms_max": 518.63
+}
