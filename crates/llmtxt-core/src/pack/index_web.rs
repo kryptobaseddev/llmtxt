@@ -281,6 +281,17 @@ pub struct IndexWeb {
 }
 
 impl IndexWeb {
+    pub(super) fn pack_mismatch(&self, reader: &PackReader) -> Option<String> {
+        let digest = reader.pack_digest();
+        (self.pack_digest != digest).then(|| {
+            format!(
+                "index pack_digest mismatch: index={} pack={}",
+                hex::encode(self.pack_digest),
+                hex::encode(digest)
+            )
+        })
+    }
+
     /// Rebuild an [`IndexWeb`] using the default compact profile (`IndexProfile::Default`).
     ///
     /// If any object cannot be read (e.g. missing external source or over limits), it is recorded

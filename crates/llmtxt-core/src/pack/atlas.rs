@@ -181,14 +181,10 @@ pub fn lookup(
     source: Option<&dyn Source>,
     limits: &Limits,
 ) -> LookupResult {
-    if web.pack_digest != reader.pack_digest() {
+    if let Some(error) = web.pack_mismatch(reader) {
         return LookupResult {
             stop_reason: StopReason::Error,
-            error: Some(format!(
-                "index pack_digest mismatch: index={} pack={}",
-                hex::encode(web.pack_digest),
-                hex::encode(reader.pack_digest())
-            )),
+            error: Some(error),
             ambiguous_candidates: Vec::new(),
             index_complete: web.complete,
             doc_id: None,
@@ -857,52 +853,43 @@ fn changed_chunks_since(
 ///
 /// Returns [`StopReason::Ambiguous`] if a bare slug matches 2+ allowed documents, and
 /// [`StopReason::NotFound`] / [`StopReason::Error`] if `since_version` is unknown or cannot be diffed.
+/// A foreign index returns [`StopReason::Error`] before resolving the document.
 pub fn outline(
     web: &IndexWeb,
+    reader: &PackReader,
     doc_id: &str,
     since_version: Option<&str>,
     cursor: Option<&str>,
     budget_tokens: usize,
     allowed_ids: Option<&HashSet<String>>,
 ) -> OutlineResult {
+    let empty = |stop_reason, error, ambiguous_candidates| OutlineResult {
+        index_complete: web.complete,
+        error,
+        ambiguous_candidates,
+        doc_id: doc_id.to_string(),
+        version_uid: String::new(),
+        since_version: since_version.map(str::to_string),
+        entries: Vec::new(),
+        total_entries: 0,
+        changed_count: 0,
+        tokens_used: 0,
+        budget_tokens,
+        stop_reason,
+        next_cursor: None,
+    };
+    if let Some(error) = web.pack_mismatch(reader) {
+        return empty(StopReason::Error, Some(error), Vec::new());
+    }
     let doc = match resolve_document(web, doc_id, allowed_ids) {
         TargetMatch::Unique(d) => d,
-        TargetMatch::NotFound => {
-            return OutlineResult {
-                index_complete: web.complete,
-                error: None,
-                ambiguous_candidates: Vec::new(),
-                doc_id: doc_id.to_string(),
-                version_uid: String::new(),
-                since_version: since_version.map(str::to_string),
-                entries: Vec::new(),
-                total_entries: 0,
-                changed_count: 0,
-                tokens_used: 0,
-                budget_tokens,
-                stop_reason: StopReason::NotFound,
-                next_cursor: None,
-            };
-        }
+        TargetMatch::NotFound => return empty(StopReason::NotFound, None, Vec::new()),
         TargetMatch::Ambiguous(cands) => {
-            return OutlineResult {
-                index_complete: web.complete,
-                error: Some(format!(
-                    "ambiguous document identifier '{doc_id}': matches {}",
-                    cands.join(", ")
-                )),
-                ambiguous_candidates: cands,
-                doc_id: doc_id.to_string(),
-                version_uid: String::new(),
-                since_version: since_version.map(str::to_string),
-                entries: Vec::new(),
-                total_entries: 0,
-                changed_count: 0,
-                tokens_used: 0,
-                budget_tokens,
-                stop_reason: StopReason::Ambiguous,
-                next_cursor: None,
-            };
+            let error = format!(
+                "ambiguous document identifier '{doc_id}': matches {}",
+                cands.join(", ")
+            );
+            return empty(StopReason::Ambiguous, Some(error), cands);
         }
     };
 
