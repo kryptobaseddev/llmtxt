@@ -207,7 +207,8 @@ fn never_cache_a_failed_load_or_a_failed_pin() {
         };
         let out = expand(&format!("{token} {token}"), &host, Default::default());
         assert_eq!(out.text, "… …");
-        assert_eq!((host.checks.get(), host.loads.get()), (2, 2));
+        // The delivery check needs access only, so it loads nothing.
+        assert_eq!((host.checks.get(), host.loads.get()), (4, 2));
     }
 }
 
@@ -229,7 +230,7 @@ fn distinct_ranges_load_separately_and_cached_bytes_still_spend_budget() {
     let out = expand("[[a]][[a]]", &host, options);
     assert_eq!(out.text, "[[a]]⟨incomplete⟩");
     assert_eq!(out.incomplete, Some(DiagnosticCode::ByteLimit));
-    assert_eq!((host.checks.get(), host.loads.get()), (3, 1));
+    assert_eq!((host.checks.get(), host.loads.get()), (4, 1));
 }
 
 #[test]

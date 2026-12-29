@@ -591,7 +591,8 @@ fn audit_small_views() {
         let resolver = Counting {
             text: &big,
             calls: Default::default(),
-            limit: 11,
+            // Five shown and one over the limit, each checked twice.
+            limit: 12,
         };
         let count = if syntax == "![[big|card]]" {
             10_000

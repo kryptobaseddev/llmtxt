@@ -199,6 +199,8 @@ pub(super) struct Expansion<'a> {
     refused: HashSet<String>,
     // Canonical addresses supplied for each request in this try.
     granted: HashMap<String, HashSet<String>>,
+    // The address granted by the latest host call, even if that target then failed.
+    last_grant: Option<String>,
     // Granted and then refused. Later tries treat these as missing from the start.
     withdrawn: HashSet<String>,
     // This try used a document that it later lost, so its output is discarded.
@@ -214,8 +216,14 @@ struct Occurrence {
     line: usize,
     attempted_embed: bool,
     result: Result<Box<Inclusion>, DiagnosticCode>,
-    // Loaded but not shown. It spent budget, so its access is checked again too.
-    unshown: Option<Box<Binding>>,
+    unshown: Option<Unshown>,
+}
+
+/// Granted but not shown. It spent budget, so its access is checked again too.
+enum Unshown {
+    Loaded(Box<Binding>),
+    /// The canonical address of a target that failed after the host granted it.
+    Failed(String),
 }
 
 struct Inclusion {
@@ -516,6 +524,7 @@ impl<'a> Expansion<'a> {
             denied_requests: HashSet::new(),
             refused: HashSet::new(),
             granted: HashMap::new(),
+            last_grant: None,
             withdrawn: HashSet::new(),
             tainted: false,
             halted: false,
@@ -628,7 +637,7 @@ impl<'a> Expansion<'a> {
         &mut self,
         r: &Reference<'_>,
         allow_embeds: bool,
-        unshown: &mut Option<Box<Binding>>,
+        unshown: &mut Option<Unshown>,
     ) -> Result<Inclusion, DiagnosticCode> {
         let view = if allow_embeds && r.kind == ReferenceKind::Embed {
             Some(self.view(r)?)
@@ -636,8 +645,10 @@ impl<'a> Expansion<'a> {
             None
         };
         let found = self.lookup(r);
+        let mut granted = self.last_grant.take();
         if matches!(found, Err(DiagnosticCode::Missing)) {
             self.denied_requests.insert(r.address.into());
+            granted = None;
         }
         // The same request was both granted and refused, in either order.
         if self.denied_requests.contains(r.address)
@@ -646,12 +657,17 @@ impl<'a> Expansion<'a> {
             self.withdrawn.extend(addresses);
             self.tainted = true;
         }
-        let found = found?;
         // Reserve a delivery call before any nested work can spend it.
-        self.calls_left = self
-            .calls_left
-            .checked_sub(1)
-            .ok_or(DiagnosticCode::ResolutionLimit)?;
+        if granted.is_some() {
+            self.calls_left = self
+                .calls_left
+                .checked_sub(1)
+                .ok_or(DiagnosticCode::ResolutionLimit)?;
+        }
+        if found.is_err() {
+            *unshown = granted.map(Unshown::Failed);
+        }
+        let found = found?;
         match self.prepare(r, &found, view) {
             Ok((pin_checks, pin_text, embed)) => Ok(Inclusion {
                 binding: found.binding,
@@ -660,7 +676,7 @@ impl<'a> Expansion<'a> {
                 embed,
             }),
             Err(code) => {
-                *unshown = Some(Box::new(found.binding));
+                *unshown = Some(Unshown::Loaded(Box::new(found.binding)));
                 Err(code)
             }
         }
@@ -713,16 +729,22 @@ impl<'a> Expansion<'a> {
             if self.halted {
                 return;
             }
-            let binding = match (&item.result, &item.unshown) {
-                (Ok(inclusion), _) => &inclusion.binding,
-                (Err(_), Some(binding)) => binding,
+            let admitted = match (&item.result, &item.unshown) {
+                (Ok(inclusion), _) => Ok(&inclusion.binding),
+                (_, Some(Unshown::Loaded(binding))) => Ok(&**binding),
+                (_, Some(Unshown::Failed(address))) => Err(address),
                 _ => continue,
             };
-            match self.resolve_target(&item.reference(source), Some(binding)) {
-                Ok(fresh) if fresh.binding == *binding => continue,
+            let fresh =
+                self.resolve_target(&item.reference(source), Check::Delivery, admitted.ok());
+            let granted = self.last_grant.take();
+            match (fresh, admitted) {
+                (Ok(fresh), Ok(binding)) if fresh.binding == *binding => continue,
+                // Nothing of it is shown, so only its access matters.
+                (_, Err(address)) if granted.as_ref() == Some(address) => continue,
                 // Only a changed document can overrun the budget that admission
                 // stayed within. After an earlier change, this one may be innocent.
-                Err(code) if code.is_limit() => {
+                (Err(code), _) if code.is_limit() => {
                     self.halted = true;
                     if self.tainted {
                         return;
@@ -730,7 +752,8 @@ impl<'a> Expansion<'a> {
                 }
                 _ => {}
             }
-            self.withdrawn.insert(binding.address.clone());
+            let address = admitted.map_or_else(|address| address, |b| &b.address);
+            self.withdrawn.insert(address.clone());
             self.tainted = true;
         }
     }
@@ -743,7 +766,7 @@ impl<'a> Expansion<'a> {
         if self.refused.contains(r.address) {
             return Err(DiagnosticCode::Missing);
         }
-        self.resolve_target(r, None)
+        self.resolve_target(r, Check::Admission, None)
     }
 
     // A withdrawn document has to fail before it spends anything but the call.
@@ -755,6 +778,7 @@ impl<'a> Expansion<'a> {
             .entry(r.address.into())
             .or_default()
             .insert(address.into());
+        self.last_grant = Some(address.into());
         Ok(())
     }
 
@@ -762,13 +786,9 @@ impl<'a> Expansion<'a> {
         &mut self,
         store: &dyn ImmutableSource,
         r: &Reference<'_>,
+        check: Check,
         admitted: Option<&Binding>,
     ) -> Result<SourceKey, DiagnosticCode> {
-        let check = if admitted.is_some() {
-            Check::Delivery
-        } else {
-            Check::Admission
-        };
         let identity = store.authorize(r, check).ok_or(DiagnosticCode::Missing)?;
         if identity.range.as_ref() != r.passage.as_ref().map(|p| &p.bytes)
             || identity.revision.as_deref() != r.revision
@@ -804,15 +824,20 @@ impl<'a> Expansion<'a> {
     fn resolve_target(
         &mut self,
         r: &Reference<'_>,
+        check: Check,
         admitted: Option<&Binding>,
     ) -> Result<Lookup, DiagnosticCode> {
-        if admitted.is_none() && self.target_remaining == 0 && r.passage.is_none() {
+        if check == Check::Admission && self.target_remaining == 0 && r.passage.is_none() {
             return Err(DiagnosticCode::ByteLimit);
         }
         let mut key = None;
         let (body, address, supplied_hash, status) =
             if let Some(store) = self.resolver.immutable_source(r) {
-                let identity = self.authorize(store, r, admitted)?;
+                let identity = self.authorize(store, r, check, admitted)?;
+                // Access is all that matters for a target that already failed.
+                if check == Check::Delivery && admitted.is_none() {
+                    return Err(DiagnosticCode::Missing);
+                }
                 let text = self
                     .cached_bytes
                     .get(&identity)
@@ -830,19 +855,24 @@ impl<'a> Expansion<'a> {
                         .resolver
                         .resolve_digest(r)
                         .ok_or(DiagnosticCode::Missing)?;
-                    self.grant(r, target.address())?;
-                    target.verify(r, pin)?
+                    let address = target.address().to_owned();
+                    let doc = target.verify(r, pin);
+                    // Another revision than the pinned one was never granted.
+                    if !matches!(doc, Err(DiagnosticCode::Missing)) {
+                        self.grant(r, &address)?;
+                    }
+                    doc?
                 } else {
                     let doc = self
                         .resolver
                         .resolve_citation(r)
                         .ok_or(DiagnosticCode::Missing)?;
+                    if Some(doc.revision.as_str()) != r.revision {
+                        return Err(DiagnosticCode::Missing);
+                    }
                     self.grant(r, &doc.address)?;
                     doc
                 };
-                if Some(doc.revision.as_str()) != r.revision {
-                    return Err(DiagnosticCode::Missing);
-                }
                 let status = match doc.state {
                     RevisionState::Current => CitationStatus::Current,
                     RevisionState::Changed => CitationStatus::Changed,
@@ -904,7 +934,7 @@ impl<'a> Expansion<'a> {
             {
                 return Err(DiagnosticCode::DigestMismatch);
             }
-            if admitted.is_none()
+            if check == Check::Admission
                 && body.capacity() <= self.cache_remaining
                 && let std::collections::hash_map::Entry::Vacant(slot) =
                     self.cached_bytes.entry(identity.clone())

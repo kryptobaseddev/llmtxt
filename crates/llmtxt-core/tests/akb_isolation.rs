@@ -645,3 +645,74 @@ fn a_host_that_never_settles_gets_nothing_shown() {
     let graph = reader_graph(&[("root", &source)], &Unsettled::default());
     assert!(graph.truncated && graph.edges.is_empty());
 }
+
+#[test]
+fn a_target_that_fails_after_loading_is_checked_again() {
+    let options = ExpandOptions {
+        max_bytes: 1000,
+        ..Default::default()
+    };
+    for split in [false, true] {
+        let host = |p, grants| {
+            let mut host = Host::new(p, 0, grants);
+            host.q = "q".repeat(600);
+            host.split = split;
+            host
+        };
+        let body = |p| host(p, 0).p;
+        let passage = format!("!{}", cite("q@1", &"q".repeat(600), 0..600).unwrap());
+        let failed = format!("!{}", cite("p@7", &"z".repeat(600), 0..600).unwrap());
+        let digest = format!("[[ref:p@{}]]", hash_content("other"));
+        let alias = format!("!{}", cite("alias@7", &body(200), 0..11).unwrap());
+        for (p, source) in [
+            (50, format!("{failed} [[alias]] {passage}")),
+            (50, format!("{failed} {passage}")),
+            (50, format!("{digest} {passage}")),
+            (200, "![[p]] [[alias]] [[q]]".into()),
+            (200, "![[p]] [[q]]".into()),
+            (200, format!("![[p]] {alias} [[q]]")),
+        ] {
+            let missing = expand(&source, &host(p, 0), options);
+            assert!(missing.incomplete.is_none());
+            let refused = expand(&source, &host(p, 1), options);
+            assert_eq!(
+                json!([refused, refused.diagnostics]),
+                json!([missing, missing.diagnostics]),
+                "split={split} {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrong_revision_does_not_withhold_the_document_elsewhere() {
+    struct Stale(Cell<usize>);
+    impl Resolver for Stale {
+        fn resolve(&self, _: &Reference<'_>) -> Resolution {
+            self.0.set(self.0.get() + 1);
+            Resolution::Found {
+                text: "ok".into(),
+                address: "doc".into(),
+                hash: hash_content("ok"),
+            }
+        }
+        fn resolve_citation(&self, _: &Reference<'_>) -> Option<CitationTarget> {
+            self.0.set(self.0.get() + 1);
+            Some(CitationTarget {
+                address: "doc".into(),
+                revision: "9".into(),
+                text: "ok".into(),
+                state: RevisionState::Current,
+            })
+        }
+    }
+    for pin in [
+        cite("doc@2", "ok", 0..2).unwrap(),
+        format!("[[ref:doc@{}]]", hash_content("ok")),
+    ] {
+        let host = Stale(Cell::new(0));
+        let out = expand(&format!("![[doc]] {pin}"), &host, Default::default());
+        assert_eq!((out.text.as_str(), host.0.get()), ("ok …", 3));
+        assert_eq!(out.sources.len(), 1);
+    }
+}
