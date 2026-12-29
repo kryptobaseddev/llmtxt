@@ -229,14 +229,18 @@ fn large_embeds_leave_both_checks_for_siblings() {
         route: "ordinary",
         calls: RefCell::default(),
     };
-    let text = expand("![[atlas]] ![[beacon]]", &host, Default::default());
-    let calls = host.calls.take();
-    assert_eq!(calls.len(), 514);
-    assert_eq!(calls[..2], ["atlas", "beacon"]);
-    assert_eq!(calls[..257], calls[257..]);
-    assert_eq!(text.incomplete, Some(DiagnosticCode::ResolutionLimit));
-    assert!(text.text.ends_with(SIGNAL));
-    assert_eq!(text.text.matches("[[shoal-1]]").count(), 255);
+    let visible = "[[shoal-1]] ".repeat(255) + &format!("{LIMIT} ").repeat(600 - 255);
+    for roots in [["atlas", "beacon"], ["beacon", "atlas"]] {
+        let source = roots.map(|name| format!("![[{name}]]")).join(" ");
+        let text = expand(&source, &host, Default::default());
+        let calls = host.calls.take();
+        assert_eq!(calls.len(), 514);
+        assert_eq!(calls[..2], roots);
+        assert_eq!(calls[..257], calls[257..]);
+        assert_eq!(text.incomplete, Some(DiagnosticCode::ResolutionLimit));
+        let expected = roots.map(|name| if name == "atlas" { &visible } else { SIGNAL });
+        assert_eq!(text.text, expected.join(" "));
+    }
 
     // Without a sibling the single root still gets the full budget.
     let alone = expand("![[atlas]]", &host, Default::default());
