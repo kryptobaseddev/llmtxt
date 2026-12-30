@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import * as rust from '../../wasm/llmtxt_core.js';
 import { hashBlob, hashContent, fnv1aHash } from '../hash.js';
 import { bodyHashHex } from '../identity/index.js';
@@ -21,6 +22,8 @@ it('portable digest and UTF-8 comparison parity with the Rust core', async () =>
   const portable: typeof import('../hash.js') = await import(`../hash.js?${'portable'}`);
   Object.assign(process, { getBuiltinModule });
   assert.notEqual(portable.hashBlob, hashBlob);
+  const foreign = runInNewContext('new Uint8Array([97, 98, 99])') as Uint8Array;
+  for (const hash of [hashBlob, portable.hashBlob]) assert.equal(hash(foreign), hashContent('abc'));
   for (const wrong of ['text', new DataView(new ArrayBuffer(4)), new Uint16Array(2)]) {
     // @ts-expect-error JavaScript callers can pass anything.
     for (const hash of [hashBlob, portable.hashBlob]) assert.throws(() => hash(wrong), TypeError);
