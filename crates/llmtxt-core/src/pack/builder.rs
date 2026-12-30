@@ -144,12 +144,15 @@ struct PendingObject {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_COMPRESS_THREADS: usize = 8;
 
-/// Digest and compressed bytes of every block, in order. Blocks do not depend on each
+/// SHA-256 of the raw bytes, and the compressed bytes.
+type CompressedBlock = ([u8; 32], Vec<u8>);
+
+/// Compresses every block, in order. Blocks do not depend on each
 /// other, so the result is the same for any number of threads.
 fn compress_blocks(
     codec: &dyn BlockCodec,
     blocks: &[Vec<u8>],
-) -> Result<Vec<([u8; 32], Vec<u8>)>, PackError> {
+) -> Result<Vec<CompressedBlock>, PackError> {
     let compress = |raw: &Vec<u8>| Ok((sha256_bytes(raw), codec.compress(raw)?));
 
     #[cfg(not(target_arch = "wasm32"))]
