@@ -2,9 +2,9 @@
  * CRDT collaborative editing SDK — T397 (Loro migration).
  *
  * Provides:
- *  - `subscribeSection(slug, sectionId, callback)` — WebSocket-backed
+ *  - `subscribeSection(slug, sectionId, callback, options)` — WebSocket-backed
  *    subscription that emits SectionDelta events as other agents push updates.
- *  - `getSectionText(slug, sectionId)` — HTTP fallback that returns the plain
+ *  - `getSectionText(slug, sectionId, options)` — HTTP fallback that returns the plain
  *    text content of a section without establishing a WS connection.
  *
  * Architecture:
@@ -42,9 +42,11 @@
  * ```ts
  * import { subscribeSection, getSectionText } from 'llmtxt/crdt';
  *
+ * const options = { baseUrl: 'https://api.example.test' };
  * const unsub = subscribeSection('my-doc', 'intro', (delta) => {
  *   console.log('Section updated:', delta.text, 'at seq', delta.seq);
- * });
+ * }, options);
+ * const text = await getSectionText('my-doc', 'intro', options);
  *
  * // Later:
  * unsub();
@@ -79,7 +81,7 @@ export type Unsubscribe = () => void;
 export interface SubscribeSectionOptions {
     /**
      * Base URL of the llmtxt API.
-     * Defaults to `https://api.llmtxt.my`.
+     * Required at runtime for both section operations.
      */
     baseUrl?: string;
     /**

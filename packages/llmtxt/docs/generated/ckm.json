@@ -2,7 +2,7 @@
   "$schema": "https://forge-ts.dev/schemas/ckm/v1.json",
   "version": "1.0.0",
   "project": "llmtxt",
-  "generated": "2026-04-23T22:06:28.361Z",
+  "generated": "2026-12-29T22:38:46.649Z",
   "concepts": [
     {
       "id": "concept-AwarenessState",
@@ -678,7 +678,7 @@
         {
           "name": "baseUrl",
           "type": "string | undefined",
-          "description": "Base URL of the llmtxt API. Defaults to `https://api.llmtxt.my`."
+          "description": "Base URL of the llmtxt API. Required at runtime for both section operations."
         },
         {
           "name": "token",
@@ -1292,7 +1292,7 @@
         {
           "name": "hubUrl",
           "type": "string",
-          "description": "URL of the hub API instance (e.g. 'https://api.llmtxt.my'). REQUIRED — validation MUST fail fast if absent."
+          "description": "URL of the hub API instance (e.g. 'https://api.example.test'). REQUIRED — validation MUST fail fast if absent."
         },
         {
           "name": "apiKey",
@@ -1407,6 +1407,11 @@
           "name": "crsqliteExtPath",
           "type": "string | undefined",
           "description": "Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash)."
+        },
+        {
+          "name": "crsqliteRequired",
+          "type": "boolean | undefined",
+          "description": "When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql_as_crr throws, or crsql_db_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync."
         },
         {
           "name": "maxBlobSizeBytes",
@@ -2007,6 +2012,48 @@
       "what": ""
     },
     {
+      "id": "concept-BuildA2AOptions",
+      "name": "BuildA2AOptions",
+      "what": "Options for building an A2A message.",
+      "properties": [
+        {
+          "name": "from",
+          "type": "string",
+          "description": ""
+        },
+        {
+          "name": "to",
+          "type": "string",
+          "description": ""
+        },
+        {
+          "name": "payload",
+          "type": "unknown",
+          "description": ""
+        },
+        {
+          "name": "contentType",
+          "type": "string | undefined",
+          "description": ""
+        },
+        {
+          "name": "identity",
+          "type": "AgentIdentity",
+          "description": ""
+        },
+        {
+          "name": "nowMs",
+          "type": "number | undefined",
+          "description": ""
+        },
+        {
+          "name": "nonce",
+          "type": "string | undefined",
+          "description": ""
+        }
+      ]
+    },
+    {
       "id": "concept-PeerSyncState",
       "name": "PeerSyncState",
       "what": "In-memory peer sync state. Persisted externally via llmtxt_mesh_state table.",
@@ -2163,7 +2210,7 @@
     {
       "id": "concept-DocumentEventBusLike",
       "name": "DocumentEventBusLike",
-      "what": "Shape of the document event bus used by PostgresBackend (injected from apps/backend realtime layer).  Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.",
+      "what": "Shape of the document event bus used by PostgresBackend (injected by the host). Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.",
       "properties": [
         {
           "name": "on",
@@ -2174,6 +2221,190 @@
           "name": "off",
           "type": "(event: \"document\", listener: (payload: unknown) => void) => void",
           "description": ""
+        }
+      ]
+    },
+    {
+      "id": "concept-RevisionState",
+      "name": "RevisionState",
+      "what": "Standing of a pinned revision."
+    },
+    {
+      "id": "concept-DiagnosticsOptions",
+      "name": "DiagnosticsOptions",
+      "what": "Options for functions that keep editor-only details out of their result.",
+      "properties": [
+        {
+          "name": "onDiagnostics",
+          "type": "((diagnostics: Diagnostic[]) => void) | undefined",
+          "description": "Receives the diagnostics, with spans in UTF-8 bytes of the input. Convert them with `utf16Span`. For a non-null `address`, they are relative to the selected part of that document."
+        }
+      ]
+    },
+    {
+      "id": "concept-ExpandOptions",
+      "name": "ExpandOptions",
+      "what": "Options for `Lmd.expand`.",
+      "properties": [
+        {
+          "name": "maxDepth",
+          "type": "number | undefined",
+          "description": "Maximum nesting of embeds, from 0 to 255. Defaults to 3."
+        },
+        {
+          "name": "maxBytes",
+          "type": "number | undefined",
+          "description": "Maximum size of the expansion in UTF-8 bytes. Defaults to 5 MiB."
+        },
+        {
+          "name": "defaultView",
+          "type": "View | undefined",
+          "description": "View for embeds that do not name one. Defaults to `'full'`."
+        }
+      ]
+    },
+    {
+      "id": "concept-RenderOptions",
+      "name": "RenderOptions",
+      "what": "Options for `Lmd.renderHtml`.",
+      "properties": [
+        {
+          "name": "resolver",
+          "type": "Resolver | undefined",
+          "description": "Checks every reference and includes the authorized embeds. Without it the HTML shows all references unchecked, which is only for authors."
+        },
+        {
+          "name": "embedUrlTemplate",
+          "type": "string | undefined",
+          "description": "URL that loads an embed on reveal. `{ref}` becomes the encoded address."
+        },
+        {
+          "name": "baseUrl",
+          "type": "string | undefined",
+          "description": "HTTP(S) URL against which relative links and images are resolved."
+        },
+        {
+          "name": "maxBytes",
+          "type": "number | undefined",
+          "description": "Maximum size of the source, and of its expansion, in UTF-8 bytes. A larger source returns empty HTML and `byteLimit`. Defaults to 5 MiB."
+        },
+        {
+          "name": "toc",
+          "type": "boolean | undefined",
+          "description": "Whether to fill `Rendered.toc`. Defaults to `false`."
+        }
+      ]
+    },
+    {
+      "id": "concept-TocEntry",
+      "name": "TocEntry",
+      "what": "An entry of the table of contents.",
+      "properties": [
+        {
+          "name": "level",
+          "type": "number",
+          "description": "Heading level, from 1 to 6."
+        },
+        {
+          "name": "id",
+          "type": "string",
+          "description": "HTML id of the heading."
+        },
+        {
+          "name": "title",
+          "type": "string",
+          "description": "Heading as plain text. Escape it before inserting it into HTML."
+        }
+      ]
+    },
+    {
+      "id": "concept-CitationStatus",
+      "name": "CitationStatus",
+      "what": "Outcome of checking one citation."
+    },
+    {
+      "id": "concept-SubjectRecord",
+      "name": "SubjectRecord",
+      "what": "A candidate for `Lmd.lookupSubject`.",
+      "properties": [
+        {
+          "name": "subject",
+          "type": "string",
+          "description": "Subject, compared exactly."
+        },
+        {
+          "name": "scope",
+          "type": "string",
+          "description": "Scope, compared exactly."
+        },
+        {
+          "name": "address",
+          "type": "string",
+          "description": "Address of this particular revision."
+        },
+        {
+          "name": "target",
+          "type": "CitationTarget",
+          "description": "The revision itself."
+        }
+      ]
+    },
+    {
+      "id": "concept-Result",
+      "name": "Result",
+      "what": "A value, or the conflict that prevented it."
+    },
+    {
+      "id": "concept-AgentViewOptions",
+      "name": "AgentViewOptions",
+      "what": "Options for `Lmd.agentView`.",
+      "properties": [
+        {
+          "name": "leafIds",
+          "type": "readonly string[] | undefined",
+          "description": "Only these leaves."
+        },
+        {
+          "name": "section",
+          "type": "string | undefined",
+          "description": "Only the leaves of this section."
+        },
+        {
+          "name": "cursor",
+          "type": "number | undefined",
+          "description": "Where to resume, from the `!cut` line of the previous view."
+        },
+        {
+          "name": "maxBytes",
+          "type": "number | undefined",
+          "description": "Maximum size in UTF-8 bytes."
+        },
+        {
+          "name": "maxTokens",
+          "type": "number | undefined",
+          "description": "Maximum size at four UTF-8 bytes per token."
+        }
+      ]
+    },
+    {
+      "id": "concept-RewriteOptions",
+      "name": "RewriteOptions",
+      "what": "Options for `Lmd.rewriteReferences`.",
+      "properties": [
+        {
+          "name": "kind",
+          "type": "ReferenceKind | undefined",
+          "description": "Syntax to rewrite. Defaults to `'link'`."
+        },
+        {
+          "name": "scheme",
+          "type": "string | null | undefined",
+          "description": "Scheme to rewrite. By default only references without a scheme."
+        },
+        {
+          "name": "offsets",
+          "type": "OffsetUnit | undefined",
+          "description": "Unit of the returned spans, `'utf8'` by default."
         }
       ]
     },
@@ -2309,48 +2540,6 @@
           "name": "delta",
           "type": "Uint8Array<ArrayBufferLike> | undefined",
           "description": "Delta changeset bytes to return in the response body (bidirectional sync)."
-        }
-      ]
-    },
-    {
-      "id": "concept-BuildA2AOptions",
-      "name": "BuildA2AOptions",
-      "what": "Options for building an A2A message.",
-      "properties": [
-        {
-          "name": "from",
-          "type": "string",
-          "description": ""
-        },
-        {
-          "name": "to",
-          "type": "string",
-          "description": ""
-        },
-        {
-          "name": "payload",
-          "type": "unknown",
-          "description": ""
-        },
-        {
-          "name": "contentType",
-          "type": "string | undefined",
-          "description": ""
-        },
-        {
-          "name": "identity",
-          "type": "AgentIdentity",
-          "description": ""
-        },
-        {
-          "name": "nowMs",
-          "type": "number | undefined",
-          "description": ""
-        },
-        {
-          "name": "nonce",
-          "type": "string | undefined",
-          "description": ""
         }
       ]
     },
@@ -2712,9 +2901,15 @@
       }
     },
     {
+      "id": "op-buildA2AMessage",
+      "name": "buildA2AMessage",
+      "what": "Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical_bytes()).",
+      "inputs": []
+    },
+    {
       "id": "op-createPgBackend",
       "name": "createPgBackend",
-      "what": "Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies all migrations (except pgvector), injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.",
+      "what": "Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies the test schema, injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.",
       "inputs": []
     },
     {
@@ -2749,9 +2944,41 @@
       ]
     },
     {
+      "id": "op-createLmd",
+      "name": "createLmd",
+      "what": "Build the typed functions over a set of bindings.",
+      "inputs": [
+        {
+          "name": "bindings",
+          "type": "unknown",
+          "required": true,
+          "description": "Returns the bindings, or throws if they are not loaded yet."
+        }
+      ],
+      "outputs": {
+        "text": "Functions that do not depend on `this`."
+      }
+    },
+    {
+      "id": "op-init",
+      "name": "init",
+      "what": "Load the WASM. Each worker or page has to do this once.",
+      "inputs": [
+        {
+          "name": "source",
+          "type": "unknown",
+          "required": true,
+          "description": "The WASM to load. There is no default."
+        }
+      ],
+      "preconditions": [
+        "If the WASM cannot be fetched, compiled or instantiated."
+      ]
+    },
+    {
       "id": "op-createMeshChangesetHandler",
       "name": "createMeshChangesetHandler",
-      "what": "Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Intended usage in apps/backend (Hono):",
+      "what": "Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Example using Hono:",
       "inputs": [
         {
           "name": "options",
@@ -2761,14 +2988,8 @@
         }
       ],
       "outputs": {
-        "text": "An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.  TODO: Wire into apps/backend/src/routes/ once adapter is fully implemented."
+        "text": "An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`."
       }
-    },
-    {
-      "id": "op-buildA2AMessage",
-      "name": "buildA2AMessage",
-      "what": "Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical_bytes()).",
-      "inputs": []
     },
     {
       "id": "op-buildApprovalCanonicalPayload",
@@ -2872,6 +3093,11 @@
       "id": "constraint-createBackend--TopologyConfigError--when-con",
       "rule": "`TopologyConfigError` when config is invalid.",
       "enforcedBy": "createBackend"
+    },
+    {
+      "id": "constraint-init-If-the-WASM-cannot-be-fetched-",
+      "rule": "If the WASM cannot be fetched, compiled or instantiated.",
+      "enforcedBy": "init"
     }
   ],
   "workflows": [],
@@ -2949,7 +3175,7 @@
     {
       "key": "SubscribeSectionOptions.baseUrl",
       "type": "string | undefined",
-      "description": "Base URL of the llmtxt API. Defaults to `https://api.llmtxt.my`."
+      "description": "Base URL of the llmtxt API. Required at runtime for both section operations."
     },
     {
       "key": "SubscribeSectionOptions.token",
@@ -3164,7 +3390,7 @@
     {
       "key": "HubSpokeConfig.hubUrl",
       "type": "string",
-      "description": "URL of the hub API instance (e.g. 'https://api.llmtxt.my'). REQUIRED — validation MUST fail fast if absent."
+      "description": "URL of the hub API instance (e.g. 'https://api.example.test'). REQUIRED — validation MUST fail fast if absent."
     },
     {
       "key": "HubSpokeConfig.apiKey",
@@ -3262,6 +3488,11 @@
       "description": "Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash)."
     },
     {
+      "key": "BackendConfig.crsqliteRequired",
+      "type": "boolean | undefined",
+      "description": "When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql_as_crr throws, or crsql_db_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync."
+    },
+    {
       "key": "BackendConfig.maxBlobSizeBytes",
       "type": "number | undefined",
       "description": "Maximum blob size in bytes. Defaults to 100 * 1024 * 1024 (100 MB)."
@@ -3295,6 +3526,41 @@
       "key": "BackendConfig.s3SecretAccessKey",
       "type": "string | undefined",
       "description": "S3/R2 secret access key."
+    },
+    {
+      "key": "BuildA2AOptions.from",
+      "type": "string",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.to",
+      "type": "string",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.payload",
+      "type": "unknown",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.contentType",
+      "type": "string | undefined",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.identity",
+      "type": "AgentIdentity",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.nowMs",
+      "type": "number | undefined",
+      "description": ""
+    },
+    {
+      "key": "BuildA2AOptions.nonce",
+      "type": "string | undefined",
+      "description": ""
     },
     {
       "key": "SyncEngineOptions.backend",
@@ -3355,6 +3621,91 @@
       "key": "PostgresBackendConfig.maxConnections",
       "type": "number | undefined",
       "description": "Maximum number of connections in the pool. Defaults to 10."
+    },
+    {
+      "key": "DiagnosticsOptions.onDiagnostics",
+      "type": "((diagnostics: Diagnostic[]) => void) | undefined",
+      "description": "Receives the diagnostics, with spans in UTF-8 bytes of the input. Convert them with `utf16Span`. For a non-null `address`, they are relative to the selected part of that document."
+    },
+    {
+      "key": "ExpandOptions.maxDepth",
+      "type": "number | undefined",
+      "description": "Maximum nesting of embeds, from 0 to 255. Defaults to 3."
+    },
+    {
+      "key": "ExpandOptions.maxBytes",
+      "type": "number | undefined",
+      "description": "Maximum size of the expansion in UTF-8 bytes. Defaults to 5 MiB."
+    },
+    {
+      "key": "ExpandOptions.defaultView",
+      "type": "View | undefined",
+      "description": "View for embeds that do not name one. Defaults to `'full'`."
+    },
+    {
+      "key": "RenderOptions.resolver",
+      "type": "Resolver | undefined",
+      "description": "Checks every reference and includes the authorized embeds. Without it the HTML shows all references unchecked, which is only for authors."
+    },
+    {
+      "key": "RenderOptions.embedUrlTemplate",
+      "type": "string | undefined",
+      "description": "URL that loads an embed on reveal. `{ref}` becomes the encoded address."
+    },
+    {
+      "key": "RenderOptions.baseUrl",
+      "type": "string | undefined",
+      "description": "HTTP(S) URL against which relative links and images are resolved."
+    },
+    {
+      "key": "RenderOptions.maxBytes",
+      "type": "number | undefined",
+      "description": "Maximum size of the source, and of its expansion, in UTF-8 bytes. A larger source returns empty HTML and `byteLimit`. Defaults to 5 MiB."
+    },
+    {
+      "key": "RenderOptions.toc",
+      "type": "boolean | undefined",
+      "description": "Whether to fill `Rendered.toc`. Defaults to `false`."
+    },
+    {
+      "key": "AgentViewOptions.leafIds",
+      "type": "readonly string[] | undefined",
+      "description": "Only these leaves."
+    },
+    {
+      "key": "AgentViewOptions.section",
+      "type": "string | undefined",
+      "description": "Only the leaves of this section."
+    },
+    {
+      "key": "AgentViewOptions.cursor",
+      "type": "number | undefined",
+      "description": "Where to resume, from the `!cut` line of the previous view."
+    },
+    {
+      "key": "AgentViewOptions.maxBytes",
+      "type": "number | undefined",
+      "description": "Maximum size in UTF-8 bytes."
+    },
+    {
+      "key": "AgentViewOptions.maxTokens",
+      "type": "number | undefined",
+      "description": "Maximum size at four UTF-8 bytes per token."
+    },
+    {
+      "key": "RewriteOptions.kind",
+      "type": "ReferenceKind | undefined",
+      "description": "Syntax to rewrite. Defaults to `'link'`."
+    },
+    {
+      "key": "RewriteOptions.scheme",
+      "type": "string | null | undefined",
+      "description": "Scheme to rewrite. By default only references without a scheme."
+    },
+    {
+      "key": "RewriteOptions.offsets",
+      "type": "OffsetUnit | undefined",
+      "description": "Unit of the returned spans, `'utf8'` by default."
     },
     {
       "key": "PresenceManagerOptions.agentId",
@@ -3435,41 +3786,6 @@
       "key": "MeshChangesetRouteOptions.maxChangesetBytes",
       "type": "number | undefined",
       "description": "Maximum changeset size in bytes (default: 10 MB per P3 spec §10)."
-    },
-    {
-      "key": "BuildA2AOptions.from",
-      "type": "string",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.to",
-      "type": "string",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.payload",
-      "type": "unknown",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.contentType",
-      "type": "string | undefined",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.identity",
-      "type": "AgentIdentity",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.nowMs",
-      "type": "number | undefined",
-      "description": ""
-    },
-    {
-      "key": "BuildA2AOptions.nonce",
-      "type": "string | undefined",
-      "description": ""
     },
     {
       "key": "SendScratchpadOptions.content",

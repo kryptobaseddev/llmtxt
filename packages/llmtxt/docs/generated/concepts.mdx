@@ -85,7 +85,7 @@ llmtxt processes your TypeScript source with a single AST traversal, extracting 
 - **`SectionDelta`** — A delta event emitted when the CRDT state for a section changes.
 - **`Unsubscribe`** — Function to call to unsubscribe and close the WebSocket connection.
 - **`SubscribeSectionOptions`** — Options for `subscribeSection`.
-- **`EmbeddingProvider`** — Standard embedding provider interface — matches apps/backend/src/utils/embeddings.ts. Implemented by both the local ONNX provider and the TF-IDF fallback.
+- **`EmbeddingProvider`** — Standard embedding provider interface. Implemented by both the local ONNX provider and the TF-IDF fallback.
 - **`SignatureHeaders`** — HTTP headers produced by `AgentIdentity.buildSignatureHeaders` / `signRequest`.
 - **`CanonicalPayloadOptions`** — Options for `buildCanonicalPayload`.  All fields map directly to the Rust `canonical_payload()` parameters in `crates/llmtxt-core/src/identity.rs`.
 - **`PredefinedSchemaName`** — Union of all registered predefined schema name strings.
@@ -258,6 +258,11 @@ llmtxt processes your TypeScript source with a single AST traversal, extracting 
 - **`NewBlobAttachment`** — The `NewBlobAttachment` type.
 - **`InsertDocument`** — The `InsertDocument` type.
 - **`SelectDocument`** — The `SelectDocument` type.
+- **`A2AEnvelope`** — Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
+- **`BuildA2AOptions`** — Options for building an A2A message.
+- **`InboxDeliveryResponse`** — Response from POST /agents/:id/inbox.
+- **`InboxMessage`** — Message in agent inbox response.
+- **`InboxPollResponse`** — Response from GET /agents/:id/inbox.
 - **`PeerTransport`** — PeerTransport — transport abstraction for P2P mesh (P3 spec §4.1).  Implementations MUST complete Ed25519 mutual handshake before any changeset data is exchanged. Unauthenticated peers MUST be rejected.
 - **`TransportIdentity`** — Local identity used by the transport layer for handshakes.
 - **`PeerInfo`** — The `PeerInfo` interface.
@@ -277,7 +282,63 @@ llmtxt processes your TypeScript source with a single AST traversal, extracting 
 - **`EventSubscriber`** — An object that can return an async iterable of typed events from a channel.  The iterable MUST yield events in the order they were published. Calling `return()` on the iterator MUST unsubscribe from the channel.
 - **`EventStream`** — A bidirectional event stream that can both publish and subscribe.
 - **`EmitterLike`** — Minimal EventEmitter surface required by makeEventStream.
-- **`DocumentEventBusLike`** — Shape of the document event bus used by PostgresBackend (injected from apps/backend realtime layer).  Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+- **`DocumentEventBusLike`** — Shape of the document event bus used by PostgresBackend (injected by the host). Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+- **`OffsetUnit`** — Unit of the offsets in a `Span`. `'utf16'` offsets index JavaScript strings, so `source.slice(span.start, span.end)` returns the spanned text.
+- **`Span`** — A half-open range of offsets. Each function that returns spans says which text they index. They count UTF-8 bytes unless it was asked for `'utf16'`.
+- **`Section`** — A section. Together, the section spans cover the entire source.
+- **`BlockKind`** — Syntax of a top-level `Block`.
+- **`Block`** — A top-level block. Together, the block spans cover the entire source.
+- **`Fence`** — A fenced code block.
+- **`Heading`** — A Markdown heading.
+- **`ReferenceKind`** — Syntax that produced a reference.
+- **`Passage`** — The `~start:end:sha256` suffix of a checked citation.
+- **`Reference`** — A wikilink, embed, typed relation, mention or tag.
+- **`BlockId`** — An addressable block marked with `^id`.
+- **`Component`** — A `:::name` fence, a `CleoQuery` element or a `cleo-html` page.
+- **`LmdDoc`** — Structure of one document, as returned by `Lmd.scan`.
+- **`DiagnosticCode`** — Reason for a `Diagnostic`.
+- **`Diagnostic`** — A problem found in a document. It can name a withheld reference, so show diagnostics only to someone who may edit the document.
+- **`LimitCode`** — Limit that made a result incomplete.
+- **`ResolverRequest`** — The reference that a `Resolver` has to look up.
+- **`ResolvedDocument`** — A document supplied by the host.
+- **`RevisionState`** — Standing of a pinned revision.
+- **`CitationTarget`** — The pinned revision that the host served for a citation.
+- **`DigestTarget`** — The record behind a `ref:id@digest` pin. Choose the kind from its type.
+- **`Resolver`** — The host's access check and store. Return `null` for a target that does not exist and for one that this reader may not see.
+- **`DiagnosticsOptions`** — Options for functions that keep editor-only details out of their result.
+- **`View`** — How an embed shows its document.
+- **`ExpandOptions`** — Options for `Lmd.expand`.
+- **`Source`** — A document that contributed to an expansion.
+- **`Expanded`** — Result of `Lmd.expand` and `Lmd.readerMap`, safe for the reader.
+- **`RenderOptions`** — Options for `Lmd.renderHtml`.
+- **`TocEntry`** — An entry of the table of contents.
+- **`Rendered`** — Result of `Lmd.renderHtml`, safe for the reader if a resolver was given.
+- **`CorpusDocument`** — A document of a corpus, as a pair of unique address and source.
+- **`Edge`** — One occurrence of a reference in a corpus.
+- **`LinkGraph`** — Result of `Lmd.graph`.
+- **`CitationStatus`** — Outcome of checking one citation.
+- **`CheckedCitation`** — One citation, as returned by `Lmd.checkCitations`. For editors only.
+- **`AkbPin`** — Pin of a complete AKB address: a revision counter or a content digest.
+- **`SubjectRecord`** — A candidate for `Lmd.lookupSubject`.
+- **`SubjectLookup`** — Result of `Lmd.lookupSubject`.
+- **`EditConflict`** — Why an edit or a view was refused. Nothing was changed.
+- **`Result`** — A value, or the conflict that prevented it.
+- **`SectionEdit`** — A replaced section or block.
+- **`SpanChange`** — One replacement of a `Rewrite`.
+- **`Rewrite`** — Several replacements, made at once.
+- **`BlockAnchor`** — Position and content of a block in one revision.
+- **`BlockIdMap`** — The caller's own block ids for one revision. It may cover only some blocks.
+- **`TrackedEdit`** — An edit that carried the caller's ids to the new revision.
+- **`ComponentManifest`** — Components and references of a page, with nothing resolved or executed.
+- **`JsonValue`** — A value that JSON can represent.
+- **`LeafContent`** — Content of a `Leaf`: exact Markdown, or the fields of a record.
+- **`Leaf`** — An independently addressed part of a document.
+- **`AgentViewInput`** — Input of `Lmd.agentView`. Prefer the source: JavaScript turns `1.0` into `1` and rounds large integers, and a leaf changed that way is refused.
+- **`AgentViewOptions`** — Options for `Lmd.agentView`.
+- **`RewriteOptions`** — Options for `Lmd.rewriteReferences`.
+- **`Lmd`** — The Linked Markdown functions, identical in both entries.
+- **`LmdBindings`** — The WASM exports that `createLmd` needs. Structured values are JSON.
+- **`InitSource`** — Where `init` gets the WASM: a URL to fetch, its bytes, or a compiled module. The file is exported as `llmtxt/lmd/web.wasm`.
 - **`PresenceEntry`** — Presence state broadcast by an agent to all connected peers. Matches the JSON structure in spec §6.1.
 - **`PresenceManagerOptions`** — The `PresenceManagerOptions` interface.
 - **`AgentSessionState`** — Session state machine: Idle - Open - Active - Closing - Closed  - Idle: Initial state, waiting for open() - Open: Backend initialization in progress (transient; transitions to Active) - Active: Ready for contributions via contribute() - Closing: Teardown in progress (mutex-protected) - Closed: Teardown complete, receipt emitted
@@ -289,11 +350,6 @@ llmtxt processes your TypeScript source with a single AST traversal, extracting 
 - **`PostgresChangesetAdapterOptions`** — Options for constructing a PostgresChangesetAdapter.
 - **`MeshChangesetRouteOptions`** — Options for the POST /mesh/changeset route handler.
 - **`MeshChangesetResult`** — Generic POST /mesh/changeset handler result.  The route handler is framework-agnostic: the caller (Hono/Express/etc.) provides the request body and receives a structured result to render.
-- **`A2AEnvelope`** — Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
-- **`BuildA2AOptions`** — Options for building an A2A message.
-- **`InboxDeliveryResponse`** — Response from POST /agents/:id/inbox.
-- **`InboxMessage`** — Message in agent inbox response.
-- **`InboxPollResponse`** — Response from GET /agents/:id/inbox.
 - **`BFTApprovalStatus`** — BFT approval status.
 - **`SignedApprovalEnvelope`** — Signed approval envelope ready to POST to /bft/approve.
 - **`BFTApprovalResponse`** — Response from POST /documents/:slug/bft/approve.

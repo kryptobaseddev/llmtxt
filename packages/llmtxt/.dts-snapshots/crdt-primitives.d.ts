@@ -3,7 +3,7 @@
  *
  * These six functions implement the core Loro sync protocol at the binary
  * level. They are the single source of truth for CRDT operations in the
- * backend. All callers (apps/backend) MUST import from this module via the
+ * backend. All callers MUST import from this module via the
  * `llmtxt/crdt-primitives` subpath rather than importing `yjs` or `loro-crdt`
  * directly.
  *

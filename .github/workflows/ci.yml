@@ -102,28 +102,6 @@ jobs:
           node-version: '24'
       - uses: ./.github/actions/verify-wasm
 
-  image:
-    name: Production image WASM parity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Build the Railway Dockerfile from the checkout
-        run: docker build -t llmtxt-ci .
-
-      - name: Compare image exports and WASM bytes with the SDK test input
-        run: |
-          node scripts/wasm-exports.mjs > sdk.txt
-          docker run --rm -i llmtxt-ci node --input-type=module < scripts/wasm-exports.mjs > image.txt
-          diff -u sdk.txt image.txt
-          sha256sum packages/llmtxt/wasm/llmtxt_core_bg.wasm | tee sdk.sha256
-          docker run --rm -i llmtxt-ci sha256sum --check < sdk.sha256
-
   typescript:
     name: TypeScript (build + typecheck)
     # The drift job saves the browser package before it compares anything.
@@ -132,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: postgres:16-alpine
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -144,15 +122,6 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
-      redis:
-        image: redis:7-alpine
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
-        ports:
-          - 6379:6379
     env:
       DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_test
     steps:
@@ -192,110 +161,3 @@ jobs:
         run: |
           sha256sum wasm/llmtxt_core_bg.wasm
           pnpm run test
-
-      - name: Lint (backend)
-        working-directory: apps/backend
-        run: pnpm run lint
-
-      - name: Backend tests
-        working-directory: apps/backend
-        timeout-minutes: 10
-        env:
-          NODE_ENV: test
-          DATABASE_URL: ${{ env.DATABASE_URL_PG }}
-          SEMANTIC_BACKEND: pgvector
-          REDIS_TEST_URL: redis://localhost:6379
-          # observability-smoke.test.ts requires the deployed Railway stack.
-        run: |
-          pnpm run db:migrate
-          pnpm run test
-
-      # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
-      # Re-enable after April 2026 when the version aligns with the calendar again
-      # - name: Validate version (CalVer guard)
-      #   working-directory: packages/llmtxt
-      #   run: pnpm exec versionguard validate
-
-  migration-check:
-    name: Migration safety check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        working-directory: apps/backend
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint migrations (static duplicate detection)
-        working-directory: apps/backend
-        run: bash scripts/check-migrations.sh
-
-      - name: Run migrations against fresh DB (idempotency check)
-        working-directory: apps/backend
-        run: bash scripts/ci-migrate-check.sh
-
-  openapi-drift:
-    name: OpenAPI spec — drift check, validation, and artifacts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build SDK against committed WASM
-        working-directory: packages/llmtxt
-        run: pnpm run build
-
-      - name: Regenerate OpenAPI spec
-        working-directory: apps/backend
-        run: pnpm run openapi:gen
-
-      - name: Fail if OpenAPI spec is out of sync
-        # Postman collection excluded — its UUIDs regenerate nondeterministically
-        run: |
-          git diff --exit-code apps/backend/openapi.json apps/docs/public/api/openapi.json || {
-            echo "ERROR: openapi.json is out of sync. Run 'pnpm --filter backend run openapi:gen' and commit."
-            exit 1
-          }
-
-      - name: Validate OpenAPI 3.1 spec (openapi-schema-validator)
-        working-directory: apps/backend
-        run: node scripts/validate-openapi.mjs openapi.json
-
-      - name: Verify TypeScript client can be generated (openapi-typescript)
-        working-directory: apps/backend
-        run: pnpm run openapi:ts-client
-
-      - name: Upload Postman collection as build artifact
-        # Upload on push and PRs so reviewers can import the collection.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: postman-collection
-          path: apps/backend/postman-collection.json
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload OpenAPI spec as build artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openapi-spec
-          path: apps/backend/openapi.json
-          retention-days: 30
-          if-no-files-found: warn

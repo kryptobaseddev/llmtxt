@@ -15,9 +15,6 @@
  * - Hub outage: persistent spoke (HubSpokeBackend) surfaces hub unreachability
  *   on write operations
  *
- * Full live-server spoke convergence is tested in apps/backend integration tests
- * (out of scope for packages/llmtxt unit suite — no server process).
- *
  * Ref: docs/specs/ARCH-T429-hub-spoke-topology.md §5.2, §7.1
  */
 

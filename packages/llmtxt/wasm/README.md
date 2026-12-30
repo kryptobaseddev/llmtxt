@@ -7,7 +7,7 @@ Portable Rust primitives for llmtxt content workflows.
 `llmtxt-core` is the single source of truth for compression, hashing, signing,
 patching, similarity, and CRDT used by both:
 
-- native Rust consumers like the LLMtxt backend (Fastify via WASM, plus native Axum callers)
+- native Rust consumers
 - the TypeScript package `llmtxt` via WASM bindings
 
 **v2026.4.13**: Multi-modal `classify_content()` pipeline — magic-byte layer (`infer`) → text-vs-binary gate (`content_inspector`) → heuristic layer. Classifies 20+ formats (PDF/PNG/JPEG/JSON/markdown/code/text) with a `ClassificationResult { format, confidence, layers }`. `detect_document_format` delegates to the new classifier; WASM-exported as `classify_content_wasm`.
@@ -73,7 +73,7 @@ assert_eq!(blob_hash.len(), 64);
 
 // Signed URLs
 let url = generate_signed_url(&SignedUrlBuildRequest {
-    base_url: "https://api.llmtxt.my",
+    base_url: "https://api.example.test",
     path_prefix: "attachments",
     slug: "xK9mP2nQ",
     agent_id: "agent-1",

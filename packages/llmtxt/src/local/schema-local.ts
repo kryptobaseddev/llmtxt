@@ -1,8 +1,6 @@
 /**
  * LocalBackend SQLite schema — Drizzle ORM schema for embedded LLMtxt storage.
  *
- * This is a SQLite-compatible port of apps/backend/src/db/schema-pg.ts.
- *
  * Key differences from the Postgres schema:
  * - `timestamp` columns → `integer` (unix ms, bigint mode)
  * - `bytea` → `blob` (Buffer / Uint8Array)

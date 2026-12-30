@@ -83,7 +83,7 @@ export interface StandaloneConfig {
 export interface HubSpokeConfig {
   topology: 'hub-spoke';
   /**
-   * URL of the hub API instance (e.g. 'https://api.llmtxt.my').
+   * URL of the hub API instance (e.g. 'https://api.example.test').
    * REQUIRED — validation MUST fail fast if absent.
    */
   hubUrl: string;

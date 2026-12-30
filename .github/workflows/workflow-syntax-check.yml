@@ -34,9 +34,6 @@ jobs:
           bash <(curl -s https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
 
       - name: Run actionlint on release-critical workflow files
-        # Scope to release.yml, ci.yml, and this workflow.
-        # Pre-existing style issues in other workflows (restore-drill-monthly,
-        # slo-report) are tracked separately and do not block release safety.
         run: |
           ./actionlint -color \
             .github/workflows/release.yml \

@@ -108,7 +108,7 @@ deprecation but MUST additionally:
 1. Add a `console.warn` in the subpath `index.ts` during the warning period:
    ```ts
    console.warn('[llmtxt] llmtxt/graph is deprecated and will be removed in 2026.7.0. ' +
-                'Use the replacement API documented at https://docs.llmtxt.my/migration/graph.');
+                'Use the replacement API documented at https://your-server.example/migration/graph.');
    ```
 2. Keep the subpath entry in `package.json` `"exports"` until the removal
    release.

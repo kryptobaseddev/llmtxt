@@ -16,7 +16,7 @@
  *
  * Environment variables (see .env.example):
  *   LLMTXT_API_KEY    Bearer token (required)
- *   LLMTXT_API_BASE   API base URL (default: https://api.llmtxt.my)
+ *   LLMTXT_API_BASE   API base URL (required)
  */
 
 import { createIdentity } from 'llmtxt/identity';
@@ -65,10 +65,10 @@ Review rules JSON format:
 
 Environment:
   LLMTXT_API_KEY     Bearer token (required)
-  LLMTXT_API_BASE    API base URL (default: https://api.llmtxt.my)
+  LLMTXT_API_BASE    API base URL (required)
 
 Example:
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --review-rules ./rules.json
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --review-rules ./rules.json
 `);
   process.exit(0);
 }
@@ -81,9 +81,14 @@ if (!values.slug) {
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 const API_KEY    = process.env.LLMTXT_API_KEY ?? '';
-const API_BASE   = (process.env.LLMTXT_API_BASE ?? 'https://api.llmtxt.my').replace(/\/$/, '');
+const API_BASE   = process.env.LLMTXT_API_BASE?.trim().replace(/\/$/, '');
 const SLUG       = values.slug;
 const TIMEOUT_MS = Number(values.timeout);
+
+if (!API_BASE) {
+  console.error('LLMTXT_API_BASE is required.');
+  process.exit(1);
+}
 
 if (!API_KEY) {
   console.error('[reviewer-agent] ERROR: LLMTXT_API_KEY env var is required.');

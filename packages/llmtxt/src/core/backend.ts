@@ -3,7 +3,7 @@
  *
  * Every method in this interface MUST be implemented by both LocalBackend and
  * RemoteBackend. LocalBackend provides offline-first SQLite + in-process EventEmitter
- * semantics. RemoteBackend delegates to a running api.llmtxt.my instance via HTTP/WS.
+ * semantics. RemoteBackend delegates to a compatible API server via HTTP/WS.
  *
  * Consumers MUST NOT import directly from LocalBackend or RemoteBackend unless they
  * intend to use backend-specific features. All portable code SHOULD depend on this
