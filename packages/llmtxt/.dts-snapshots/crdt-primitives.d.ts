@@ -172,4 +172,38 @@ export declare function crdt_diff_text(before: string, after: string): CrdtTextO
  * 10,000 operations throw.
  */
 export declare function crdt_make_text_update(state: Buffer, operations: readonly CrdtTextOp[]): Buffer;
+/**
+ * Keeps one section open for many edits.
+ *
+ * Every edit is stored with an author identity. {@link crdt_make_text_update} needs a new
+ * one each time, about 65 bytes per edit. A session uses one for all its edits, so 1,000
+ * one-letter edits take about 0.5 KB. The identity never leaves the session. Open a new
+ * session after a restart, and one per open editor. Call close() when done, because the
+ * section stays in WASM memory until then.
+ */
+export declare class CrdtTextSession {
+    #private;
+    /** @param state - Saved state of the section. Leave it out to start a new one. */
+    constructor(state?: Uint8Array);
+    /**
+     * Edit the current text. Operations as in {@link crdt_make_text_update}.
+     * @returns The update to send to the others.
+     * @throws If an operation is invalid. The text then stays as it was.
+     */
+    edit(operations: readonly CrdtTextOp[]): Buffer;
+    /**
+     * Take in an update or a whole state from someone else, in any order, also repeatedly.
+     * @throws If the bytes are invalid, or if earlier edits are missing. The session keeps
+     * an early update and applies it as soon as the missing edits arrive.
+     */
+    receive(update: Uint8Array): void;
+    /** The current text. */
+    text(): string;
+    /** The state to save. It leaves out updates that still wait for earlier edits. */
+    state(): Buffer;
+    /** The version to send to others, so that they can answer with what is missing here. */
+    stateVector(): Buffer;
+    /** Release the memory. Calling it again does nothing. */
+    close(): void;
+}
 //# sourceMappingURL=crdt-primitives.d.ts.map
