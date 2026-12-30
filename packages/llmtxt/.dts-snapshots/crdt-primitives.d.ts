@@ -15,10 +15,9 @@
  * version + 16-byte checksum + payload). This format is bitwise INCOMPATIBLE
  * with the previous Yrs lib0 v1 format.
  *
- * All six core functions delegate to the Rust/WASM implementation in
- * crates/llmtxt-core (built with --features crdt). The crdt_get_text helper
- * and test-construction helpers use the loro-crdt npm package for client-side
- * LoroText extraction (crdt_get_text is not exported from WASM).
+ * All functions delegate to the Rust/WASM implementation in crates/llmtxt-core
+ * (built with --features crdt). Bytes that crash Loro give an error, and the
+ * next call gets a new engine.
  *
  * All six functions are synchronous and pure (no side effects).
  */
