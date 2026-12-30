@@ -2,9 +2,9 @@
 
 use super::text::edit_document;
 use super::{CrdtTextOp, load_doc};
-use loro::{ExportMode, LoroDoc};
+use loro::{ExportMode, LoroDoc, VersionVector};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Keeps one section open for many edits.
 ///
@@ -17,9 +17,14 @@ use std::collections::HashSet;
 /// [`crdt_make_text_update`]: super::crdt_make_text_update
 pub struct CrdtTextSession {
     doc: LoroDoc,
-    /// Digests and total size of the updates that came before the edits they build on.
-    early: HashSet<[u8; 32]>,
+    /// Updates that came before the edits they build on, by digest.
+    early: HashMap<[u8; 32], Early>,
     early_bytes: usize,
+}
+
+struct Early {
+    end: VersionVector,
+    bytes: usize,
 }
 
 /// Loro keeps early updates in memory until their base arrives, which may be never.
@@ -34,7 +39,7 @@ impl CrdtTextSession {
         let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
         Ok(Self {
             doc,
-            early: HashSet::new(),
+            early: HashMap::new(),
             early_bytes: 0,
         })
     }
@@ -54,27 +59,48 @@ impl CrdtTextSession {
     /// # Errors
     /// Reports invalid bytes, and an update whose earlier edits are missing. The session
     /// keeps such an update and applies it as soon as the missing edits arrive. After 16 MiB
-    /// of early updates it takes in nothing new: open a new session from a complete state.
+    /// of early updates it takes in only what it can apply at once.
     pub fn receive(&mut self, update: &[u8]) -> Result<(), String> {
         const WAITING: &str = "Missing earlier edits: this update waits until they arrive";
 
         let digest: [u8; 32] = Sha256::digest(update).into();
-        if self.early.contains(&digest) {
-            // Loro would store another copy of an update that still waits.
-            let meta = LoroDoc::decode_import_blob_meta(update, true).map_err(|e| e.to_string())?;
-            return if self.doc.oplog_vv().includes_vv(&meta.partial_end_vv) {
-                Ok(())
-            } else {
-                Err(WAITING.into())
-            };
+        if self.early.contains_key(&digest) {
+            // Loro would store another copy.
+            return Err(WAITING.into());
         }
         if self.early_bytes >= MAX_EARLY_BYTES {
-            return Err("Too many updates wait for earlier edits. Open a new session".into());
+            // Only what can be applied now, such as the edits the others wait for.
+            let trial = self.doc.fork();
+            if trial
+                .import(update)
+                .map_err(|e| e.to_string())?
+                .pending
+                .is_some()
+            {
+                return Err("Too many updates wait for earlier edits. Open a new session".into());
+            }
         }
         let status = self.doc.import(update).map_err(|e| e.to_string())?;
         if status.pending.is_some() {
-            self.early.insert(digest);
-            self.early_bytes = self.early_bytes.saturating_add(update.len());
+            let end = LoroDoc::decode_import_blob_meta(update, true)
+                .map_err(|e| e.to_string())?
+                .partial_end_vv;
+            let bytes = update.len();
+            self.early.insert(digest, Early { end, bytes });
+            self.early_bytes = self.early_bytes.saturating_add(bytes);
+        }
+        if !self.early.is_empty() {
+            let known = self.doc.oplog_vv();
+            let bytes = &mut self.early_bytes;
+            self.early.retain(|_, early| {
+                let waits = !known.includes_vv(&early.end);
+                if !waits {
+                    *bytes = bytes.saturating_sub(early.bytes);
+                }
+                waits
+            });
+        }
+        if status.pending.is_some() {
             return Err(WAITING.into());
         }
         Ok(())
@@ -237,7 +263,7 @@ mod tests {
     #[test]
     fn early_updates_take_a_limited_amount_of_memory() {
         let mut writer = CrdtTextSession::new(&[]).unwrap();
-        writer.edit(&insert(0, "never sent")).unwrap();
+        let first = writer.edit(&insert(0, "sent last")).unwrap();
         let mut reader = CrdtTextSession::new(&[]).unwrap();
         let mut noise = 1u64;
         let mut early = |writer: &mut CrdtTextSession| {
@@ -263,6 +289,26 @@ mod tests {
         });
         assert!(full.is_some());
         assert!(reader.early_bytes < MAX_EARLY_BYTES + 2 * update.len());
+        // The first edit is still welcome, and it settles all that wait.
+        let state = writer.state().unwrap();
+        reader.receive(&first).unwrap();
+        assert_eq!((reader.early.len(), reader.early_bytes), (0, 0));
+        assert_eq!(reader.state_vector().len(), writer.state_vector().len());
+        reader.receive(&state).unwrap();
+        assert_eq!(reader.text(), writer.text());
+
+        // Updates that arrive early and are settled soon never add up.
+        for _ in 0..12 {
+            let base = early(&mut writer);
+            let next = early(&mut writer);
+            assert!(reader.receive(&next).is_err());
+            reader.receive(&base).unwrap();
+        }
+        assert_eq!(
+            (reader.text() == writer.text(), reader.early_bytes),
+            (true, 0)
+        );
+        let mut reader = CrdtTextSession::new(&[]).unwrap();
         // Its own work goes on and can be saved.
         reader.edit(&insert(0, "mine")).unwrap();
         assert_eq!(
