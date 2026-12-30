@@ -2264,6 +2264,71 @@ fn many_shared_chunks_do_not_make_a_scan_slow() {
     let mut reader = PackReader::from_flat(&flat).unwrap();
     let start = std::time::Instant::now();
     assert_eq!(reader.unpack_all(None).unwrap().len(), 2);
-    // Under a second in a debug build. Handling chunks one by one takes minutes.
+    // About a second in a debug build. Handling chunks one by one takes minutes.
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn many_empty_blocks_do_not_make_a_scan_slow() {
+    // Block 0 fills the cache queue. Every other block is a batch of its own, costs
+    // nothing to store and is never decoded, because its only object is empty.
+    const CHUNKS: u32 = 100_000;
+    const BLOCKS: u32 = 60_000;
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    let big = builder.add_object(vec![0; CHUNKS as usize]);
+    let empty = builder.add_object(Vec::new());
+    let (mut tables, _) = builder.build_tables().unwrap();
+    let raw = vec![0; 1 << 20];
+    tables.blocks[0].raw_len = raw.len() as u32;
+    tables.blocks[0].sha256 = sha256_bytes(&raw);
+    tables.blocks[0].data = ZstdCodec { level: 1 }.compress(&raw).unwrap();
+    tables.chunks = (0..CHUNKS)
+        .map(|offset| ChunkLoc {
+            block_id: 0,
+            offset,
+            len: 1,
+            decoded_len: 1,
+        })
+        .collect();
+    for row in &mut tables.objects {
+        let used = if row.sha256 == big { CHUNKS } else { 0 };
+        row.slice_chunks = vec![(0..used).map(ChunkRef::Local).collect()];
+    }
+    let first = tables.blocks[0].clone();
+    tables.blocks.extend((1..=BLOCKS).map(|id| BlockRow {
+        id,
+        raw_len: 64 << 20,
+        data: Vec::new(),
+        ..first.clone()
+    }));
+    let mut reader = PackReader::from_tables(tables).unwrap();
+    let limits = reader.limits;
+    let mut budget = crate::pack::error::AllocBudget::new(usize::MAX);
+    for cid in 0..CHUNKS {
+        reader
+            .get_decoded_chunk_bounded(cid, &limits, &mut budget)
+            .unwrap();
+    }
+    let queued = reader.chunk_cache_order.len();
+    assert_eq!(queued, CHUNKS as usize);
+    // One batch per block, with nothing to load and nothing to keep.
+    let empty = reader.sha_to_obj[&empty];
+    let order = (1..=BLOCKS).map(|block| (block, empty)).collect();
+    let start = std::time::Instant::now();
+    reader
+        .scan_batches(
+            &limits,
+            &mut budget,
+            order,
+            &Default::default(),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }

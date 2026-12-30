@@ -159,6 +159,8 @@ pub struct PackReader {
     pub(crate) block_cache_bytes: usize,
     pub(crate) chunk_cache: HashMap<u32, Arc<[u8]>>,
     pub(crate) chunk_cache_order: VecDeque<u32>,
+    /// Chunks the running scan keeps, whatever the queue says.
+    pinned_chunks: HashSet<u32>,
     pub(crate) chunk_cache_bytes: usize,
     pub(crate) object_page_cache: HashMap<usize, (Arc<[ObjectRow]>, usize)>,
     pub(crate) object_page_order: VecDeque<usize>,
@@ -459,6 +461,7 @@ impl PackReader {
             block_cache_bytes: 0,
             chunk_cache: HashMap::new(),
             chunk_cache_order: VecDeque::new(),
+            pinned_chunks: HashSet::new(),
             chunk_cache_bytes: 0,
             object_page_cache: HashMap::new(),
             object_page_order: VecDeque::new(),
@@ -691,8 +694,8 @@ impl PackReader {
         }
         order.sort_unstable();
 
-        let mut pinned = HashSet::new();
-        let result = self.scan_batches(limits, budget, order, &shared, &mut pinned, visit);
+        let result = self.scan_batches(limits, budget, order, &shared, visit);
+        let pinned = std::mem::take(&mut self.pinned_chunks);
         for cid in &pinned {
             if let Some(chunk) = self.chunk_cache.remove(cid) {
                 self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(chunk.len());
@@ -702,13 +705,12 @@ impl PackReader {
         result
     }
 
-    fn scan_batches<F>(
+    pub(crate) fn scan_batches<F>(
         &mut self,
         limits: &Limits,
         budget: &mut AllocBudget,
         mut order: Vec<(u32, usize)>,
         shared: &BTreeSet<(u32, u32)>,
-        pinned: &mut HashSet<u32>,
         mut visit: F,
     ) -> Result<(), PackError>
     where
@@ -736,35 +738,18 @@ impl PackReader {
             // Later batches need these chunks again. Keep them, so that a few bytes do not
             // decode their whole block again.
             let (first, last) = (batch[0].0.max(pinned_to), batch[batch.len() - 1].0);
-            let range = (first, 0)..(last.saturating_add(1), 0);
-            let wanted: HashSet<u32> = shared.range(range).map(|&(_, cid)| cid).collect();
-            // Out of the queue, so nothing evicts them before the scan ends.
-            self.chunk_cache_order.retain(|cid| !wanted.contains(cid));
-            pinned.extend(&wanted);
-            let mut wanted: Vec<u32> = wanted.into_iter().collect();
-            wanted.sort_unstable_by_key(|&cid| (self.chunks[cid as usize].block_id, cid));
-            let mut failed = false;
-            for cid in wanted {
+            for &(_, cid) in shared.range((first, 0)..(last.saturating_add(1), 0)) {
                 let fits = |len: usize| pinned_bytes + len <= limits.max_cache_bytes / 4;
-                let keep = !failed
-                    && fits(self.chunks[cid as usize].decoded_len as usize)
-                    // Whoever needs this chunk reports the error, if anyone does.
-                    && match self.get_decoded_chunk_bounded(cid, limits, budget) {
-                        Ok(chunk) if fits(chunk.len()) => {
-                            pinned_bytes += chunk.len();
-                            true
-                        }
-                        Ok(_) => false,
-                        Err(_) => {
-                            failed = true;
-                            false
-                        }
-                    };
-                if self.chunk_cache_order.back() == Some(&cid) {
-                    self.chunk_cache_order.pop_back();
+                if !fits(self.chunks[cid as usize].decoded_len as usize) {
+                    continue;
                 }
-                if !keep && self.chunk_cache.contains_key(&cid) {
-                    self.chunk_cache_order.push_back(cid);
+                // Whoever needs this chunk reports the error, if anyone does.
+                let Ok(chunk) = self.get_decoded_chunk_bounded(cid, limits, budget) else {
+                    break;
+                };
+                if fits(chunk.len()) {
+                    pinned_bytes += chunk.len();
+                    self.pinned_chunks.insert(cid);
                 }
             }
             pinned_to = last.saturating_add(1);
@@ -1065,7 +1050,10 @@ impl PackReader {
             if self.object_page_order.len() > 1 {
                 self.evict_object_page();
             } else if let Some(old_cid) = self.chunk_cache_order.pop_front() {
-                if let Some(v) = self.chunk_cache.remove(&old_cid) {
+                // A chunk that a scan keeps only leaves the queue.
+                if !self.pinned_chunks.contains(&old_cid)
+                    && let Some(v) = self.chunk_cache.remove(&old_cid)
+                {
                     self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(v.len());
                 }
             } else if let Some(old_bid) = self.block_cache_order.pop_front() {
@@ -1076,6 +1064,7 @@ impl PackReader {
                 // Only chunks that a scan keeps are left. The limit comes first.
                 self.chunk_cache.clear();
                 self.chunk_cache_bytes = 0;
+                self.pinned_chunks.clear();
             } else if !self.evict_object_page() {
                 break;
             }
