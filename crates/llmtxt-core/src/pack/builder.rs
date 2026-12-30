@@ -174,14 +174,18 @@ fn compress_blocks(
                 done
             };
             let mut done: Vec<_> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-                handles
-                    .into_iter()
-                    .flat_map(|handle| match handle.join() {
-                        Ok(part) => part,
+                // This thread works too, so a system that refuses more threads is only slower.
+                let handles: Vec<_> = (1..threads)
+                    .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                    .collect();
+                let mut done = work();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(part) => done.extend(part),
                         Err(panic) => std::panic::resume_unwind(panic),
-                    })
-                    .collect()
+                    }
+                }
+                done
             });
             done.sort_unstable_by_key(|(i, _)| *i);
             return done.into_iter().map(|(_, result)| result).collect();
