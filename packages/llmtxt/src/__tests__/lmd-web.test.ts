@@ -13,6 +13,7 @@ import { Worker } from 'node:worker_threads';
 import { scan } from '../lmd/index.js';
 import type { LmdDoc } from '../lmd/index.js';
 import * as web from '../lmd/web.js';
+import * as pack from '../pack/web.js';
 
 interface Manifest {
   version: number;
@@ -66,6 +67,7 @@ describe('lmd web init', () => {
     await assert.rejects(web.init(new Uint8Array([0])));
     assert.throws(() => web.scan(''), /await init\(\)/);
     await web.init(wasm);
+    assert.throws(() => pack.build([]), /await init/);
     assert.deepEqual(web.scan(fixtures[0].source), fixtures[0].utf8);
     assert.throws(() => web.scan('', 'bytes' as 'utf8'), Error);
   });

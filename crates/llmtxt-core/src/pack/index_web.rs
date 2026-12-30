@@ -593,7 +593,8 @@ impl IndexWeb {
             }
         }
 
-        for obj in &tables.objects {
+        let mut budget = AllocBudget::new(limits.max_decode_bytes);
+        for (oi, obj) in tables.objects.iter().enumerate() {
             let is_head = head_shas.contains(&obj.sha256);
             let include_comp_for_obj = match options.profile {
                 IndexProfile::Minimal => false,
@@ -611,7 +612,7 @@ impl IndexWeb {
                         let prefix = if let Some(&p) = chunk_sha4.get(&cid) {
                             p
                         } else {
-                            let dec = reader.get_decoded_chunk_bounded(cid, limits)?;
+                            let dec = reader.get_decoded_chunk_bounded(cid, limits, &mut budget)?;
                             let full = sha256_bytes(&dec);
                             let p = [full[0], full[1], full[2], full[3]];
                             chunk_sha4.insert(cid, p);
@@ -643,7 +644,7 @@ impl IndexWeb {
                 IndexProfile::Full => true,
             };
             if scan_idents_for_obj {
-                match reader.get(&obj.sha256, source) {
+                match reader.reconstruct_object_bounded(oi, source, limits, &mut budget) {
                     Ok(bytes) => {
                         let (doc_id, version_uid) = sha_to_doc_ver
                             .get(&obj.sha256)
