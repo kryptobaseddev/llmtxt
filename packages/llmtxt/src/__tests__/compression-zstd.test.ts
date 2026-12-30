@@ -120,8 +120,15 @@ describe("bounded decompression (T862)", () => {
     const compressed = zstdCompressBytes(new Uint8Array(8 * 1024 * 1024));
     assert.throws(
       () => zstdDecompressBytesBounded(compressed, 1024),
-      /exceeds 1024-byte limit/
+      { name: "Error", message: /exceeds 1024-byte limit/ }
     );
+  });
+
+  it("refuses legacy zlib data that was cut off", async () => {
+    const compressed = zlib.deflateSync(Buffer.from("legacy document ".repeat(40)));
+    const cut = compressed.subarray(0, compressed.length - 6);
+    await assert.rejects(decompressBounded(cut), { name: "Error", message: /cut off/ });
+    await assert.rejects(decompress(cut));
   });
 
   it("accepts output exactly at the cap and rejects one byte over", () => {

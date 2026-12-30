@@ -8,6 +8,7 @@
  */
 import * as wasmModule from '../wasm/llmtxt_core.js';
 import { DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
+import { withError } from './wasm-error.js';
 
 // ── Compression ─────────────────────────────────────────────────
 
@@ -57,7 +58,8 @@ export async function decompressBounded(
   data: Buffer,
   maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<string> {
-  return wasmModule.decompress_bounded(new Uint8Array(data), checkedLimit(maxLen));
+  const limit = checkedLimit(maxLen);
+  return withError(() => wasmModule.decompress_bounded(new Uint8Array(data), limit));
 }
 
 /**
@@ -94,7 +96,8 @@ export function zstdDecompressBytes(data: Uint8Array): Uint8Array {
  * @throws Error if decompression fails or output exceeds `maxLen`.
  */
 export function zstdDecompressBytesBounded(data: Uint8Array, maxLen: number): Uint8Array {
-  return wasmModule.zstd_decompress_bytes_bounded(data, checkedLimit(maxLen));
+  const limit = checkedLimit(maxLen);
+  return withError(() => wasmModule.zstd_decompress_bytes_bounded(data, limit));
 }
 
 // ── Base62 ──────────────────────────────────────────────────────

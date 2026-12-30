@@ -25,6 +25,7 @@
 
 import loro from "loro-crdt";
 import * as wasmModule from "../wasm/llmtxt_core.js";
+import { withError } from "./wasm-error.js";
 
 const { decodeImportBlobMeta, Loro } = loro;
 
@@ -52,15 +53,6 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 		offset += u.length;
 	}
 	return packed;
-}
-
-// The WASM throws plain strings. Callers expect an Error with a message.
-function withError<T>(run: () => T): T {
-	try {
-		return run();
-	} catch (error) {
-		throw error instanceof Error ? error : new Error(String(error));
-	}
 }
 
 // The committed WASM may predate the pending-import check. Never persist a

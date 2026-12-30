@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decompressSnapshot`, `decompressSessionData` and the PostgreSQL export refuse content that expands beyond 128 MiB. The first two take a `maxLen` argument to change that. (T862)
 
 ### Fixed
+- `decompress` reports an error for legacy zlib data that was cut off. Before, it returned the readable part as if it were the whole document. (T862)
 - Concurrent edits to one section are no longer dropped when they are merged without their base. `LocalBackend` applies replicated changes in one transaction, and mesh peers advance only after a matching signed receipt. (T856, #17)
 
 ### Added

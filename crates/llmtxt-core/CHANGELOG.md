@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `zstd_decompress_bounded`, `decompress_bytes_bounded` and `decompress_bounded` limit the output size. (T862)
 
+### Fixed
+- Legacy zlib data that was cut off is an error in every decompression function, not a shorter result. (T862)
+
 ### Changed
 - **Breaking, feature `crdt`:** `crdt_apply_update` and `crdt_merge_updates` return a `Result`. They fail on corrupt input and on updates whose earlier edits are missing, instead of silently losing them. (T856)
 

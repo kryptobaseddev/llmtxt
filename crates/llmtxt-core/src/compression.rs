@@ -1,5 +1,5 @@
-use flate2::Compression;
-use flate2::read::{ZlibDecoder, ZlibEncoder};
+use flate2::read::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::{Cursor, Read};
 
 #[cfg(feature = "wasm")]
@@ -90,9 +90,8 @@ pub fn decompress_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         return zstd_decompress(data);
     }
     if data.len() >= 2 && data[0] == 0x78 {
-        let mut decoder = ZlibDecoder::new(data);
         let mut out = Vec::new();
-        decoder
+        ZlibReader::new(data)
             .read_to_end(&mut out)
             .map_err(|e| format!("zlib decompression failed: {e}"))?;
         return Ok(out);
@@ -110,10 +109,53 @@ pub fn decompress_bytes_bounded(data: &[u8], max_len: usize) -> Result<Vec<u8>, 
         return zstd_decompress_bounded(data, max_len);
     }
     if data.len() >= 2 && data[0] == 0x78 {
-        let mut decoder = ZlibDecoder::new(data);
-        return read_bounded(&mut decoder, max_len, "zlib");
+        return read_bounded(&mut ZlibReader::new(data), max_len, "zlib");
     }
     Err(unknown_codec(data))
+}
+
+/// Reads one zlib stream. The reader in `flate2` reports a stream that was cut
+/// off as a normal end, which would pass a partial document as complete.
+struct ZlibReader<'a> {
+    data: &'a [u8],
+    inner: Decompress,
+    done: bool,
+}
+
+impl<'a> ZlibReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            inner: Decompress::new(true),
+            done: false,
+        }
+    }
+}
+
+impl Read for ZlibReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while !self.done && !out.is_empty() {
+            let (consumed, written) = (self.inner.total_in(), self.inner.total_out());
+            let status = self
+                .inner
+                .decompress(self.data, out, FlushDecompress::None)
+                .map_err(std::io::Error::other)?;
+            let consumed = (self.inner.total_in() - consumed) as usize;
+            let written = (self.inner.total_out() - written) as usize;
+            self.data = &self.data[consumed..];
+            self.done = status == Status::StreamEnd;
+            if written > 0 {
+                return Ok(written);
+            }
+            if !self.done && consumed == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the data is cut off",
+                ));
+            }
+        }
+        Ok(0)
+    }
 }
 
 fn unknown_codec(data: &[u8]) -> String {
@@ -275,6 +317,34 @@ mod tests {
         let mut compressed = zstd_compress(&vec![0; 4096]).expect("zstd compress");
         compressed.truncate(compressed.len() - 2);
         assert!(zstd_decompress_bounded(&compressed, 4096).is_err());
+    }
+
+    #[test]
+    fn test_truncated_zlib_is_an_error_at_every_length() {
+        let input: Vec<u8> = (0..60_000_u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .take(40_000)
+            .collect();
+        for input in [b"".as_slice(), b"short", &input] {
+            let compressed = zlib_compress(input).expect("zlib compress");
+            assert_eq!(decompress_bytes(&compressed).expect("complete"), input);
+            // Every cut near both ends, and a sample between them.
+            for len in 2..compressed.len() {
+                if len > 64 && len + 64 < compressed.len() && !len.is_multiple_of(997) {
+                    continue;
+                }
+                let cut = &compressed[..len];
+                assert!(decompress_bytes(cut).is_err(), "cut at {len}");
+                assert!(
+                    decompress_bytes_bounded(cut, 1 << 20).is_err(),
+                    "cut at {len}"
+                );
+            }
+            // Bytes after a complete stream were always ignored.
+            let mut longer = compressed.clone();
+            longer.extend_from_slice(b"tail");
+            assert_eq!(decompress_bytes(&longer).expect("tail"), input);
+        }
     }
 
     #[test]
