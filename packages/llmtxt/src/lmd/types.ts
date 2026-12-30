@@ -299,6 +299,11 @@ export type DigestTarget =
  * honoured. Decide access on every call. Answers prepared in advance are only
  * as recent as the moment they were prepared.
  *
+ * Expansion, resolver-backed rendering, reader maps and reader graphs allow
+ * 256 embed attempts and 1,024 resolver calls per try, including misses and
+ * delivery checks. Access changes can trigger up to four tries in total
+ * (4,096 calls). Citation checking has a separate limit of 1,024 calls.
+ *
  * If a method throws, the whole operation fails with that error.
  */
 export interface Resolver {

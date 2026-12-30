@@ -39,6 +39,34 @@ export enum DocumentState {
 }
 
 /**
+ * A paged pack reader. wasm-bindgen supplies free() for deterministic release.
+ */
+export class PackArchive {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * List all aliases without decompressing any blocks.
+     */
+    list(): string;
+    /**
+     * Validate the pack directory before exposing any entries. Blocks stay lazy.
+     */
+    constructor(data: any);
+    /**
+     * Restore and verify the exact bytes of one logical version.
+     */
+    read(version: any): Uint8Array;
+    /**
+     * Return all manifest aliases for exact indexed byte matches.
+     */
+    search(literal: any): string;
+    /**
+     * Reconstruct and verify every object, including historical versions.
+     */
+    verify(): void;
+}
+
+/**
  * WASM: build and sign an A2A message.
  *
  * Parameters:
@@ -838,6 +866,11 @@ export function min_hash_fingerprint_wasm(text: string, num_hashes: number, ngra
  * `{"error": "<message>"}` on failure.
  */
 export function multi_way_diff_wasm(base: string, versions_json: string): string;
+
+/**
+ * Build one self-contained pack from version records and their raw byte views.
+ */
+export function pack_build(versions: any): Uint8Array;
 
 /**
  * Execute a JSONPath query against JSON content.

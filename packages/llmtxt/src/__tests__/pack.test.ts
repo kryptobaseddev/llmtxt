@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { it } from 'node:test';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import type { PackApi, PackVersion } from '../pack/index.js';
+
+// Exercise the published entry points without requiring dist during tsc.
+const entry = 'llmtxt/pack';
+const pack: PackApi = await import(entry);
+const web: typeof import('../pack/web.js') = await import(entry + '/web');
+const lmdEntry = 'llmtxt/lmd';
+const lmd: typeof import('../lmd/index.js') = await import(lmdEntry);
+const lmdWeb: typeof import('../lmd/web.js') = await import(lmdEntry + '/web');
+const encode = (text: string) => new TextEncoder().encode(text);
+const doc = { task: 'notes', slug: 'résumé', mime: 'text/markdown' };
+const binary = { task: 'notes', slug: 'data', mime: 'application/octet-stream' };
+const versions: PackVersion[] = [
+  { ...doc, versionUid: '1', bytes: encode('') },
+  { ...doc, versionUid: '2', parentVersionUid: '1', bytes: encode('\uFEFF# Café\r\n東京 🌊\r\n') },
+  { ...binary, versionUid: '1', bytes: Uint8Array.of(9, 0xff, 0, 0x80, 8).subarray(1, 4) },
+  { ...binary, versionUid: '2', parentVersionUid: '1', bytes: encode('new\r\n') },
+  { ...doc, task: 'copy', versionUid: '2', bytes: encode('\uFEFF# Café\r\n東京 🌊\r\n') },
+];
+
+function roundTrip(writer: PackApi, reader: PackApi) {
+  const data = writer.build(versions);
+  assert.ok(data instanceof Uint8Array);
+  const archive = reader.open(data);
+  try {
+    data.fill(0); // The reader owns a snapshot.
+    archive.verify();
+    const entries = archive.list();
+    assert.equal(entries.length, versions.length);
+    for (const { bytes, ...version } of versions) {
+      const match = entries.find(e => e.task === version.task && e.slug === version.slug
+        && e.versionUid === version.versionUid);
+      assert.deepEqual(match, {
+        ...version,
+        parentVersionUid: version.parentVersionUid ?? null,
+        byteSize: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        cold: false,
+      });
+      assert.deepEqual(archive.read(version), bytes);
+    }
+    assert.deepEqual(
+      archive.search(encode('東京 🌊')),
+      entries.filter(e => e.slug === doc.slug && e.versionUid === '2'),
+    );
+    assert.deepEqual(
+      archive.search(Uint8Array.of(0xff, 0)),
+      entries.filter(e => e.slug === binary.slug && e.versionUid === '1'),
+    );
+    assert.deepEqual(archive.search(encode('absent')), []);
+    assert.deepEqual(archive.search(new Uint8Array()), entries);
+    assert.throws(() => archive.read({ ...doc, versionUid: 'missing' }), /version not found/);
+    assert.throws(() => archive.search(new Uint8Array(65_537)), /byte limit/);
+  } finally {
+    archive.close();
+  }
+}
+
+it('round-trips all versions and shared bodies through llmtxt/pack', () => roundTrip(pack, pack));
+
+it('exchanges packs in both directions with the browser build', async () => {
+  assert.throws(() => web.build(versions), /await init/);
+  await web.init(readFileSync(new URL(import.meta.resolve('llmtxt/pack/web.wasm'))));
+  assert.throws(() => lmdWeb.scan(''), /await init/);
+  await lmdWeb.init(readFileSync(new URL(import.meta.resolve('llmtxt/lmd/web.wasm'))));
+  assert.deepEqual(lmdWeb.scan('Hello'), lmd.scan('Hello'));
+  roundTrip(pack, web);
+  roundTrip(web, pack);
+});
+
+it('refuses truncated input, excessive lengths and damaged metadata or payloads', () => {
+  const data = pack.build(versions);
+  assert.throws(() => pack.open(data.subarray(0, 11)), /truncated/);
+  const oversized = data.slice();
+  oversized.fill(0xff, -48, -40); // Footer index length.
+  assert.throws(() => pack.open(oversized), /limit/);
+  const damaged = data.slice();
+  damaged[damaged.length - 57] ^= 1; // Last index byte.
+  assert.throws(() => pack.open(damaged), /digest mismatch/);
+
+  data[12] ^= 1; // First compressed block, after the magic and version.
+  const archive = pack.open(data);
+  try {
+    assert.throws(() => archive.verify(), /codec failed|digest mismatch/);
+  } finally {
+    archive.close();
+  }
+});
+
+function reseal(payload: Buffer, index: Buffer, footer: Buffer) {
+  footer.writeBigUInt64LE(BigInt(payload.length));
+  footer.writeBigUInt64LE(BigInt(index.length), 8);
+  createHash('sha256').update(index).digest().copy(footer, 16);
+  return Buffer.concat([payload, index, footer]);
+}
+
+it('refuses an uncacheable block before decoding any chunks', () => {
+  const data = Buffer.from(pack.build([{ ...versions[0], bytes: encode('abc') }]));
+  const footer = data.subarray(-56);
+  const offset = Number(footer.readBigUInt64LE());
+  const index = data.subarray(offset, -56);
+  // Block offset, compressed length and raw length each take one byte here.
+  const pos = index.indexOf('zstd/1') + 6 + 2;
+  assert.equal(index[pos], 3);
+  const huge = Buffer.from([0x80, 0x80, 0x80, 0x40]); // 128 MiB as unsigned LEB128.
+  const changed = Buffer.concat([index.subarray(0, pos), huge, index.subarray(pos + 1)]);
+  const oversized = reseal(data.subarray(0, offset), changed, footer);
+  assert.throws(() => pack.open(oversized), /block exceeds WASM cache limit/);
+});
+
+it('refuses xz/1 at open even with a valid index digest', () => {
+  const data = Buffer.from(pack.build(versions));
+  const footer = data.subarray(-56);
+  const offset = Number(footer.readBigUInt64LE());
+  const index = data.subarray(offset, -56);
+  const method = index.indexOf('\x06zstd/1');
+  assert.ok(method >= 0);
+  const changed = Buffer.concat([
+    index.subarray(0, method), Buffer.from('\x04xz/1'), index.subarray(method + 7),
+  ]);
+  const unsupported = reseal(data.subarray(0, offset), changed, footer);
+  assert.throws(() => pack.open(unsupported), /unknown LTXP block codec id: xz\/1/);
+});
+
+it('rejects duplicate keys and oversized or ill-typed versions before building', () => {
+  const v = versions[0];
+  assert.throws(() => pack.build(Array<PackVersion>(16_385)), /too many/);
+  assert.throws(() => pack.build([v, v]), /duplicate pack version/);
+  assert.throws(() => pack.build([{ ...v, versionUid: 'é'.repeat(257) }]), /too long/);
+  assert.throws(() => pack.build([{ ...v, bytes: new Uint8Array((16 << 20) + 1) }]), /byte limit/);
+  // @ts-expect-error JavaScript callers can pass text in place of a byte view.
+  assert.throws(() => pack.build([{ ...v, bytes: 'not bytes' }]), /Uint8Array/);
+});
+
+function checkBadCalls(api: PackApi, scan: typeof lmd.scan) {
+  const v = versions[1];
+  const archive = api.open(api.build([v]));
+  const detached = Uint8Array.of(1);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  try {
+    for (const bytes of [
+      detached,
+      Object.defineProperty(Uint8Array.of(1), 'length', { get: () => 0 }),
+      Object.defineProperty(Uint8Array.of(1), 'length', { get: () => 100_000 }),
+    ]) {
+      for (let i = 0; i < 2048; i++) {
+        assert.throws(() => api.open(bytes), TypeError);
+        assert.throws(() => api.build([{ ...v, bytes }]), TypeError);
+        assert.throws(() => archive.search(bytes), TypeError);
+      }
+      roundTrip(api, api);
+      assert.deepEqual(scan('Hello').references, []);
+    }
+  } finally {
+    archive.close();
+  }
+  archive.close();
+  for (let i = 0; i < 2048; i++) {
+    assert.throws(() => archive.read(v), /closed/);
+    assert.throws(() => archive.list(), /closed/);
+    assert.throws(() => archive.search(v.bytes), /closed/);
+    assert.throws(() => archive.verify(), /closed/);
+  }
+  roundTrip(api, api);
+  assert.deepEqual(scan('Hello').references, []);
+}
+
+it('keeps both WASM instances usable after invalid views and calls after close', async () => {
+  checkBadCalls(pack, lmd.scan);
+  await web.init(readFileSync(new URL(import.meta.resolve('llmtxt/pack/web.wasm'))));
+  await lmdWeb.init(readFileSync(new URL(import.meta.resolve('llmtxt/lmd/web.wasm'))));
+  checkBadCalls(web, lmdWeb.scan);
+});
+
+it('refuses a resealed manifest with the wrong version length', () => {
+  const version = { ...doc, versionUid: 'size-check', bytes: encode('abc') };
+  const data = Buffer.from(pack.build([version]));
+  const footer = data.subarray(-56);
+  const offset = Number(footer.readBigUInt64LE());
+  const index = data.subarray(offset, -56);
+  // One small block, one-byte table offset and two-byte compressed length.
+  const directory = index.lastIndexOf('zstd/1') + 6;
+  const start = index[directory];
+  const tables = zstdDecompressSync(data.subarray(start, offset));
+  // The UID is followed by no parent, MIME index 0, local object 0, size 3.
+  const pos = tables.indexOf(version.versionUid) + version.versionUid.length;
+  assert.deepEqual([...tables.subarray(pos, pos + 5)], [0, 0, 1, 0, 3]);
+  tables[pos + 4] = 4;
+  const compressed = zstdCompressSync(tables);
+  assert.ok(compressed.length >= 128 && compressed.length < 16_384);
+  index[directory + 1] = (compressed.length & 127) | 128;
+  index[directory + 2] = compressed.length >> 7;
+  createHash('sha256').update(tables).digest().copy(index, index.length - 32);
+  const payload = Buffer.concat([data.subarray(0, start), compressed]);
+  const archive = pack.open(reseal(payload, index, footer));
+  try {
+    assert.throws(() => archive.read(version), /length mismatch/);
+    assert.throws(() => archive.verify(), /length mismatch/);
+  } finally {
+    archive.close();
+  }
+});

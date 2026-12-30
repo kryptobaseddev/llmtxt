@@ -385,6 +385,11 @@ pub struct Limits {
     pub max_unwrap_expanded: usize,
     /// Maximum distinct blocks a single read operation may decompress (default: 64).
     pub max_blocks_per_read: usize,
+    /// Decoded block, chunk and object-page bytes per operation, including cached chunks.
+    ///
+    /// Unlimited by default, so a pack of any size can be verified and unpacked. Set it when
+    /// reading untrusted packs. The WASM binding uses 1 GiB.
+    pub max_decode_bytes: usize,
     /// Cumulative working-memory allocation budget charged across open/decode (default: 256 MiB).
     ///
     /// Bounds what a reader allocates at one time — NOT the total on-disk size of an archive.
@@ -411,6 +416,7 @@ impl Default for Limits {
             max_unwrap_depth: 4,
             max_unwrap_expanded: 32 * 1024 * 1024,
             max_blocks_per_read: 64,
+            max_decode_bytes: usize::MAX,
             max_total_alloc: 256 * 1024 * 1024,
             max_slices_per_object: 4_096,
             max_cache_bytes: 64 * 1024 * 1024,
@@ -432,6 +438,7 @@ impl Limits {
             max_unwrap_depth: self.max_unwrap_depth.min(other.max_unwrap_depth),
             max_unwrap_expanded: self.max_unwrap_expanded.min(other.max_unwrap_expanded),
             max_blocks_per_read: self.max_blocks_per_read.min(other.max_blocks_per_read),
+            max_decode_bytes: self.max_decode_bytes.min(other.max_decode_bytes),
             max_total_alloc: self.max_total_alloc.min(other.max_total_alloc),
             max_slices_per_object: self.max_slices_per_object.min(other.max_slices_per_object),
             max_cache_bytes: self.max_cache_bytes.min(other.max_cache_bytes),

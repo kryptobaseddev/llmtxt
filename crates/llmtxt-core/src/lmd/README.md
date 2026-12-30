@@ -242,7 +242,16 @@ JavaScript turns the record value `1.0` into `1` and rounds integers above 2^53.
 
 The npm package includes the fixtures below `llmtxt/fixtures/lmd/`, starting at `manifest.json`.
 
-T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
+### Scanner size in WASM
+
+The scanner uses `icu_properties` for Unicode letters and numbers. In a control build we removed that direct dependency and replaced `letter_or_number` with `char::is_alphanumeric`. The control also accepts some combining marks, so it is unsuitable for matching IDs. Both builds still use ICU indirectly through `url` and `idna`.
+
+The table gives byte counts for `llmtxt_core_bg.wasm` alone, first raw and then compressed with Node's `gzipSync` at level 9. Both builds used Rust 1.101.0 and wasm-pack 0.15.2 on macOS arm64 with the same locked versions, release profile and wasm-opt settings.
+
+| Target and features | With scanner ICU, raw / gzip | Without scanner ICU, raw / gzip | Change from using ICU |
+| --- | ---: | ---: | ---: |
+| Node (`nodejs`, `crdt,pack`) | 3,881,184 / 1,447,876 | 3,881,176 / 1,448,668 | +8 / −792 |
+| Browser (`web`, `pack`) | 2,399,842 / 871,492 | 2,401,214 / 871,320 | −1,372 / +172 |
 
 ## Leaves and views
 
