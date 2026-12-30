@@ -168,7 +168,8 @@ export declare function crdt_diff_text(before: string, after: string): CrdtTextO
 /**
  * Export one section's edits as an incremental Loro update against the base snapshot.
  * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
- * and tied inserts keep input order. Overlaps and partial graphemes throw.
+ * and tied inserts keep input order. Overlaps, partial graphemes and more than
+ * 10,000 operations throw.
  */
 export declare function crdt_make_text_update(state: Buffer, operations: readonly CrdtTextOp[]): Buffer;
 //# sourceMappingURL=crdt-primitives.d.ts.map
