@@ -7,6 +7,8 @@ const nodeHash = globalThis.process?.getBuiltinModule?.('crypto')?.hash;
 
 /** SHA-256 of raw bytes, as lowercase hexadecimal. */
 export function hashBlob(data: Uint8Array): string {
+  // Node would also hash strings and other views, which the portable code refuses.
+  if (!(data instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
   // The one-shot function costs less than a hash object on short input.
   return nodeHash ? nodeHash('sha256', data, 'hex') : bytesToHex(sha256(data));
 }

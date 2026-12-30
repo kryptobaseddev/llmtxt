@@ -21,7 +21,10 @@ it('portable digest and UTF-8 comparison parity with the Rust core', async () =>
   const portable: typeof import('../hash.js') = await import(`../hash.js?${'portable'}`);
   Object.assign(process, { getBuiltinModule });
   assert.notEqual(portable.hashBlob, hashBlob);
-  assert.match(portable.hashBlob.toString(), /bytesToHex/);
+  for (const wrong of ['text', new DataView(new ArrayBuffer(4)), new Uint16Array(2)]) {
+    // @ts-expect-error JavaScript callers can pass anything.
+    for (const hash of [hashBlob, portable.hashBlob]) assert.throws(() => hash(wrong), TypeError);
+  }
   for (const text of [...samples, '\ud800', 'long '.repeat(50_000)]) {
     assert.equal(portable.hashContent(text), rust.hash_content(text));
     const bytes = new TextEncoder().encode(text);
