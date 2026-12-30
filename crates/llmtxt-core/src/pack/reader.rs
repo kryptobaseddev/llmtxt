@@ -22,11 +22,14 @@ use crate::pack::tables::{
 };
 use crate::pack::wrt::WrtDict;
 use memchr::memmem::Finder;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// A SHA-256-verified `(digest, raw_bytes)` object entry returned by batch reads.
 pub type VerifiedObject = ([u8; 32], Vec<u8>);
+
+/// Most object rows, and most shared chunks, that a scan keeps at once.
+const SCAN_ROWS: usize = 65_536;
 
 pub(crate) enum BlockBackend {
     InMemory(Vec<BlockRow>),
@@ -46,6 +49,14 @@ impl BlockBackend {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn raw_len(&self, block_id: u32) -> usize {
+        let raw_len = match self {
+            BlockBackend::InMemory(v) => v.get(block_id as usize).map(|b| b.raw_len),
+            BlockBackend::Flat { metas, .. } => metas.get(block_id as usize).map(|b| b.raw_len),
+        };
+        raw_len.unwrap_or(0) as usize
     }
 
     pub fn decompress_block(
@@ -643,7 +654,121 @@ impl PackReader {
         Ok(out)
     }
 
+    /// Visit the objects that pass `keep`, block by block. In ordinal order a pack whose
+    /// content exceeds the cache would decode the same blocks again for almost every object.
+    ///
+    /// Rows are loaded in ordinal order for a few blocks at a time, so object pages are not
+    /// decoded again for every object either.
+    pub(crate) fn scan_objects<K, F>(
+        &mut self,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+        keep: K,
+        visit: F,
+    ) -> Result<(), PackError>
+    where
+        K: Fn(&Self, &ObjectRow) -> bool,
+        F: FnMut(&mut Self, usize, ObjectRow, &mut AllocBudget) -> Result<(), PackError>,
+    {
+        let mut order: Vec<(u32, usize)> = Vec::new();
+        // Chunks that an object in another block uses too, often a few shared bytes.
+        let mut shared: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for idx in 0..self.objects.len() {
+            let row = self.load_object_row(idx, limits, budget)?;
+            if !keep(self, &row) {
+                continue;
+            }
+            order.push((row.block, idx));
+            for chunk in row.slice_chunks.iter().flatten() {
+                if let ChunkRef::Local(cid) = *chunk
+                    && let Some(loc) = self.chunks.get(cid as usize)
+                    && loc.block_id != row.block
+                    && shared.len() < SCAN_ROWS
+                {
+                    shared.insert((loc.block_id, cid));
+                }
+            }
+        }
+        order.sort_unstable();
+
+        let mut pinned = Vec::new();
+        let result = self.scan_batches(limits, budget, order, &shared, &mut pinned, visit);
+        for cid in pinned {
+            if let Some(chunk) = self.chunk_cache.remove(&cid) {
+                self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(chunk.len());
+            }
+        }
+        result
+    }
+
+    fn scan_batches<F>(
+        &mut self,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+        mut order: Vec<(u32, usize)>,
+        shared: &BTreeSet<(u32, u32)>,
+        pinned: &mut Vec<u32>,
+        mut visit: F,
+    ) -> Result<(), PackError>
+    where
+        F: FnMut(&mut Self, usize, ObjectRow, &mut AllocBudget) -> Result<(), PackError>,
+    {
+        let mut pinned_bytes = 0;
+        let mut pinned_to = 0;
+
+        let mut rest = order.as_mut_slice();
+        while !rest.is_empty() {
+            // Half of the cache for blocks leaves room for their chunks. A block with very
+            // many small objects is split, so that the rows stay small too.
+            let (mut end, mut raw) = (0, 0usize);
+            while end < rest.len() && end < SCAN_ROWS {
+                let block = rest[end].0;
+                raw = raw.saturating_add(self.blocks.raw_len(block));
+                if end > 0 && raw > limits.max_cache_bytes / 2 {
+                    break;
+                }
+                end += rest[end..].partition_point(|entry| entry.0 == block);
+            }
+            let (batch, tail) = rest.split_at_mut(end.min(SCAN_ROWS));
+            rest = tail;
+
+            // Later batches need these chunks again. Keep them, so that a few bytes do not
+            // decode their whole block again.
+            let (first, last) = (batch[0].0.max(pinned_to), batch[batch.len() - 1].0);
+            for &(_, cid) in shared.range((first, 0)..(last.saturating_add(1), 0)) {
+                if pinned_bytes >= limits.max_cache_bytes / 4 {
+                    break;
+                }
+                let len = self.get_decoded_chunk_bounded(cid, limits, budget)?.len();
+                if !self.chunk_cache.contains_key(&cid) {
+                    continue;
+                }
+                // Out of the queue, so nothing evicts it before the scan ends.
+                if self.chunk_cache_order.back() == Some(&cid) {
+                    self.chunk_cache_order.pop_back();
+                } else {
+                    self.chunk_cache_order.retain(|&queued| queued != cid);
+                }
+                pinned_bytes += len;
+                pinned.push(cid);
+            }
+            pinned_to = last.saturating_add(1);
+
+            batch.sort_unstable_by_key(|entry| entry.1);
+            let mut rows = Vec::with_capacity(batch.len());
+            for &mut (_, idx) in batch {
+                rows.push((idx, self.load_object_row(idx, limits, budget)?));
+            }
+            rows.sort_by_key(|(_, row)| row.block);
+            for (idx, row) in rows {
+                visit(self, idx, row, budget)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stream and SHA-256-verify every object in the pack one at a time in bounded memory.
+    /// The order follows the blocks, not the object ordinals.
     pub fn for_each_object<F>(
         &mut self,
         source: Option<&dyn Source>,
@@ -659,19 +784,18 @@ impl PackReader {
             let all_ext: Vec<usize> = (0..n_refs).collect();
             self.prefetch_externals(&all_ext, source)?;
         }
-        let n_objs = self.objects.len();
-        for idx in 0..n_objs {
-            let sha = self
-                .objects
-                .sha_at(idx)
-                .ok_or(PackError::OutOfRangeOrdinal("object_id"))?;
-            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
-            f(sha, bytes)?;
-        }
-        Ok(())
+        self.scan_objects(
+            &lim,
+            &mut budget,
+            |_, _| true,
+            |reader, _, row, budget| {
+                let bytes = reader.reconstruct_row_bounded(&row, source, &lim, budget)?;
+                f(row.sha256, bytes)
+            },
+        )
     }
 
-    /// Unpack and SHA-256-verify every object in the pack.
+    /// Unpack and SHA-256-verify every object in the pack, in ordinal order.
     pub fn unpack_all(
         &mut self,
         source: Option<&dyn Source>,
@@ -681,6 +805,7 @@ impl PackReader {
             out.push((sha, bytes));
             Ok(())
         })?;
+        out.sort_by_key(|(sha, _)| self.sha_to_obj.get(sha).copied());
         Ok(out)
     }
 
@@ -731,41 +856,29 @@ impl PackReader {
             let qlen = literal.len();
             let edge_len = qlen.saturating_sub(1);
             let mut seam_buf = Vec::with_capacity(qlen * 2);
-            let n_objs = self.objects.len();
-
-            for oi in 0..n_objs {
-                if self.obj_to_ref.contains_key(&(oi as u32)) {
-                    continue;
-                }
-                let obj = self.load_object_row(oi, &lim, &mut budget)?;
-                if obj.stages.iter().any(|s| s == STAGE_DERIVE_1) {
-                    continue;
-                }
-                if !cand_block_mask
-                    .get(obj.block as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-
+            let keep = |reader: &Self, obj: &ObjectRow| {
+                !reader.obj_to_ref.contains_key(&obj.id)
+                    && !obj.stages.iter().any(|s| s == STAGE_DERIVE_1)
+                    && cand_block_mask.get(obj.block as usize) == Some(&true)
+            };
+            self.scan_objects(&lim, &mut budget, keep, |reader, _, obj, budget| {
                 let has_unwrap = obj.unwrap_tree.is_some();
                 let has_borrow = obj.slice_chunks.iter().any(|sl| {
                     sl.iter()
                         .any(|c| matches!(c, ChunkRef::BorrowedExternal { .. }))
                 });
                 if has_unwrap || has_borrow {
-                    let full = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
+                    let full = reader.reconstruct_row_bounded(&obj, source, &lim, budget)?;
                     if finder.find(&full).is_some() {
                         hits.push(obj.sha256);
                     }
-                    continue;
+                    return Ok(());
                 }
 
                 let Some(sl) = obj.slice_chunks.first() else {
-                    continue;
+                    return Ok(());
                 };
-                self.stages.validate(&obj.stages)?;
+                reader.stages.validate(&obj.stages)?;
 
                 let mut matched = false;
                 for cr in sl {
@@ -776,7 +889,7 @@ impl PackReader {
                                 break;
                             }
                         } else {
-                            let decoded = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
+                            let decoded = reader.get_decoded_chunk_bounded(cid, &lim, budget)?;
                             let h = finder.find(&decoded).is_some();
                             chunk_hit_cache.insert(cid, h);
                             if h {
@@ -790,7 +903,7 @@ impl PackReader {
                     let mut tail: Vec<u8> = Vec::with_capacity(qlen);
                     for cr in sl {
                         if let ChunkRef::Local(cid) = *cr {
-                            let slice = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
+                            let slice = reader.get_decoded_chunk_bounded(cid, &lim, budget)?;
                             if !tail.is_empty() {
                                 seam_buf.clear();
                                 seam_buf.extend_from_slice(&tail);
@@ -817,7 +930,8 @@ impl PackReader {
                 if matched {
                     hits.push(obj.sha256);
                 }
-            }
+                Ok(())
+            })?;
         }
 
         // 2. External objects via ext_search index (or full batched fetch if disabled)

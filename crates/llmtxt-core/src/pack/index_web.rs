@@ -594,7 +594,11 @@ impl IndexWeb {
         }
 
         let mut budget = AllocBudget::new(limits.max_decode_bytes);
-        for (oi, obj) in tables.objects.iter().enumerate() {
+        // Read block by block, then put the rows back in object order.
+        let mut order: Vec<usize> = (0..tables.objects.len()).collect();
+        order.sort_by_key(|&oi| tables.objects[oi].block);
+        for oi in order {
+            let obj = &tables.objects[oi];
             let is_head = head_shas.contains(&obj.sha256);
             let include_comp_for_obj = match options.profile {
                 IndexProfile::Minimal => false,
@@ -671,6 +675,14 @@ impl IndexWeb {
                 }
             }
         }
+        let ordinal: HashMap<[u8; 32], usize> = tables
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(oi, obj)| (obj.sha256, oi))
+            .collect();
+        composition.sort_by_key(|row| ordinal[&row.object_sha256]);
+        skipped.sort_by_key(|row| ordinal[&row.object_sha256]);
         ident_refs.sort();
         ident_refs.dedup();
 

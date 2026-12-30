@@ -2127,3 +2127,72 @@ fn a_full_cache_keeps_the_object_page_a_scan_is_using() {
     assert_eq!(reader.blocks_decoded(), 1);
     reader.search(b"not in this pack", None).unwrap();
 }
+
+#[test]
+fn full_scans_decode_each_block_once_even_when_blocks_exceed_the_cache() {
+    let mut builder = PackBuilder::new(PackOptions {
+        block_target_bytes: 16 << 10,
+        ..PackOptions::live()
+    });
+    let mut state = 1u64;
+    // A few shared bytes do not bring documents together, but all use one early chunk.
+    let footers = ["MIT", "Apache", "Private", "Draft", "Public domain"];
+    for i in 0..200 {
+        let mut body = format!("# Document {i}\n").into_bytes();
+        while body.len() < 6_000 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            body.extend_from_slice(format!("{:x} ", mixed >> 20).as_bytes());
+        }
+        let footer = footers[i % footers.len()];
+        body.extend_from_slice(format!("\n\n## License\n\n{footer}\n").as_bytes());
+        builder.add_object(body);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    let blocks = reader.block_count();
+    // Room for a few of the blocks.
+    reader.limits.max_cache_bytes = 256 << 10;
+    assert!(blocks > 20, "{blocks} blocks");
+
+    let mut decoded = 0;
+    let mut once = |reader: &PackReader, what: &str| {
+        let now = reader.blocks_decoded();
+        assert!(
+            now - decoded <= blocks,
+            "{what}: {} of {blocks}",
+            now - decoded
+        );
+        decoded = now;
+    };
+    let all = reader.unpack_all(None).unwrap();
+    once(&reader, "unpack_all");
+    let order: Vec<_> = all.iter().map(|(sha, _)| *sha).collect();
+    assert_eq!(
+        order,
+        reader.list_objects(),
+        "results keep the object order"
+    );
+    assert!(reader.cache_bytes() <= 256 << 10);
+
+    let mut seen = 0;
+    reader
+        .for_each_object(None, |sha, bytes| {
+            assert_eq!(sha256_bytes(&bytes), sha);
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 200);
+    once(&reader, "for_each_object");
+
+    assert_eq!(reader.search(b"Document 1", None).unwrap().len(), 111);
+    once(&reader, "search");
+    reader.rebuild_identifier_index(None).unwrap();
+    once(&reader, "rebuild_identifier_index");
+
+    // Nothing stays pinned after a scan, not even after one that stops early.
+    let stop = reader.for_each_object(None, |_, _| Err(PackError::CorruptData("stop".into())));
+    assert!(stop.is_err());
+    assert_eq!(reader.chunk_cache.len(), reader.chunk_cache_order.len());
+}

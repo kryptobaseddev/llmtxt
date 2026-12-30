@@ -72,8 +72,9 @@ export interface PackApi {
    * Each read, search or verify allows 1 GiB of combined block decompression
    * and decoded chunk bytes across all objects. Repeated decompressions and
    * each use of a cached chunk count toward that limit, as do object tables.
-   * A larger native pack still opens, and single versions can be read, but
-   * verify() and broad searches of it throw. Use the native library for those.
+   * A full scan spends about twice the content size, so packs with more than
+   * about 500 MB of content still open and single versions can be read, but
+   * verify() and broad searches of them can throw. Use the native library then.
    */
   open(data: Uint8Array): Pack;
 }
