@@ -9,7 +9,7 @@ use crate::pack::chunk::{
     ChunkDedup, ChunkRef, DocKind, ExternalBorrowIndex, order_by_similarity, simhash64,
     split_structural,
 };
-use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
+use crate::pack::codec::{BlockCodec, CODEC_ZSTD_1, CodecRegistry};
 use crate::pack::error::{Limits, PackError, SharedStr, sha256_bytes};
 use crate::pack::history::plan_history_layout;
 use crate::pack::ids::{IdentDict, escape_high_bytes};
@@ -138,6 +138,53 @@ struct PendingObject {
     sha256: [u8; 32],
     bytes: Vec<u8>,
     external: Option<(String, Vec<u8>)>, // (kind, locator)
+}
+
+/// Each thread needs its own compressor state, tens of megabytes at zstd level 19.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_COMPRESS_THREADS: usize = 8;
+
+/// Digest and compressed bytes of every block, in order. Blocks do not depend on each
+/// other, so the result is the same for any number of threads.
+fn compress_blocks(
+    codec: &dyn BlockCodec,
+    blocks: &[Vec<u8>],
+) -> Result<Vec<([u8; 32], Vec<u8>)>, PackError> {
+    let compress = |raw: &Vec<u8>| Ok((sha256_bytes(raw), codec.compress(raw)?));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(MAX_COMPRESS_THREADS))
+            .min(blocks.len());
+        if threads > 1 {
+            let next = AtomicUsize::new(0);
+            let work = || {
+                let mut done = Vec::new();
+                while let Some((i, raw)) = {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    blocks.get(i).map(|raw| (i, raw))
+                } {
+                    done.push((i, compress(raw)));
+                }
+                done
+            };
+            let mut done: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+                handles
+                    .into_iter()
+                    .flat_map(|handle| match handle.join() {
+                        Ok(part) => part,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    })
+                    .collect()
+            });
+            done.sort_unstable_by_key(|(i, _)| *i);
+            return done.into_iter().map(|(_, result)| result).collect();
+        }
+    }
+    blocks.iter().map(compress).collect()
 }
 
 /// Pure in-memory LTXP v2 pack builder (bytes in, bytes/tables out; zero I/O).
@@ -588,12 +635,14 @@ impl PackBuilder {
         let block_method = SharedStr::from(self.options.block_codec.as_str());
         let mut blocks: Vec<BlockRow> = Vec::with_capacity(blocks_raw.len());
         let mut text_blocks_bytes = 0usize;
-        for (bid, raw_blk) in blocks_raw.iter().enumerate() {
-            if raw_blk.len() > effective_limits.max_block_raw_len {
-                return Err(PackError::AllocationLimitExceeded("block len"));
-            }
-            let bsha = sha256_bytes(raw_blk);
-            let comp = bcodec.compress(raw_blk)?;
+        if blocks_raw
+            .iter()
+            .any(|raw| raw.len() > effective_limits.max_block_raw_len)
+        {
+            return Err(PackError::AllocationLimitExceeded("block len"));
+        }
+        let compressed = compress_blocks(bcodec, &blocks_raw)?;
+        for (bid, (raw_blk, (bsha, comp))) in blocks_raw.iter().zip(compressed).enumerate() {
             text_blocks_bytes += comp.len();
             blocks.push(BlockRow {
                 id: bid as u32,
@@ -846,5 +895,47 @@ impl PackBuilder {
             &effective_limits,
         )?;
         Ok((flat, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails on blocks that start with 0xFF, naming their second byte.
+    struct Picky;
+
+    impl BlockCodec for Picky {
+        fn id(&self) -> &str {
+            "picky/1"
+        }
+        fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, PackError> {
+            if raw[0] == 0xFF {
+                return Err(PackError::CorruptData(format!("block {}", raw[1])));
+            }
+            Ok(raw.iter().rev().copied().collect())
+        }
+        fn decompress(&self, _: &[u8], _: usize, _: &Limits) -> Result<Vec<u8>, PackError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn blocks_keep_their_order_and_the_first_error_wins() {
+        let mut blocks: Vec<Vec<u8>> = (0..100u8).map(|i| vec![i; 1 + i as usize * 50]).collect();
+        let done = compress_blocks(&Picky, &blocks).unwrap();
+        assert_eq!(done.len(), blocks.len());
+        for (raw, (digest, data)) in blocks.iter().zip(&done) {
+            assert_eq!(*digest, sha256_bytes(raw));
+            assert_eq!(*data, Picky.compress(raw).unwrap());
+        }
+        for bad in [90, 40, 41] {
+            blocks[bad] = vec![0xFF, bad as u8];
+        }
+        for _ in 0..20 {
+            let error = compress_blocks(&Picky, &blocks).unwrap_err().to_string();
+            assert!(error.contains("block 40"), "{error}");
+        }
+        assert!(compress_blocks(&Picky, &[]).unwrap().is_empty());
     }
 }

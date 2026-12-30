@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Performance
+- Building a pack compresses its blocks on up to eight threads, with the same bytes as before. 5,000 documents take 13 seconds instead of 51. Memory use while building is higher, about 85 MB per thread. (T917)
 - Verifying, unpacking, searching and indexing a pack decode each block once, also when the content is larger than the cache. A pack of 16,000 documents verifies in 4.8 seconds instead of about 146. `for_each_object` now visits objects block by block; `unpack_all` keeps the object order. (T912)
 
 ### Added
