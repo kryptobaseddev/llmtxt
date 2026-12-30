@@ -12,7 +12,7 @@
 LLMtxt's `LocalBackend` currently uses a plain SQLite file
 (`packages/llmtxt/src/local/local-backend.ts`) via `better-sqlite3`. Syncing
 between two LocalBackend instances requires either REST polling against
-api.llmtxt.my or a full snapshot comparison — both are bandwidth-heavy and do
+a remote server or a full snapshot comparison — both are bandwidth-heavy and do
 not support offline-first operation.
 
 **cr-sqlite** (from vlcn.io) is a runtime-loadable SQLite extension that makes
@@ -46,12 +46,12 @@ Agent A                       Agent B
 │  applyChanges()     │◄──────│  getChangesSince()  │
 └─────────────────────┘       └─────────────────────┘
         │                             │
-        └──────── api.llmtxt.my ──────┘
+        └───── your-server.example ───┘
                   (optional peer,
                    Postgres backend)
 ```
 
-The server (`api.llmtxt.my` with `PostgresBackend`) MAY participate as a
+The server (`https://your-server.example` with `PostgresBackend`) MAY participate as a
 peer by translating its Postgres rows into/from cr-sqlite changeset format.
 This is addressed in Phase 3.
 
@@ -354,8 +354,8 @@ exchange:
 llmtxt sync --from <peer-url-or-path> [--db <path>] [--since <db-version>]
 ```
 
-- `--from` accepts: HTTP URL (for api.llmtxt.my), file path (for local peer
-  database), Unix socket path.
+- `--from` accepts an HTTP URL (e.g. `https://your-server.example`), a local
+  peer database file path or a Unix socket path.
 - `--since` defaults to the last known sync version (stored in a local
   `llmtxt_sync_state` table).
 - The CLI MUST print: synced, created, updated, conflicts counts.

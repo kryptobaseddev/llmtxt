@@ -2,9 +2,9 @@
  * CRDT collaborative editing SDK — T397 (Loro migration).
  *
  * Provides:
- *  - `subscribeSection(slug, sectionId, callback)` — WebSocket-backed
+ *  - `subscribeSection(slug, sectionId, callback, options)` — WebSocket-backed
  *    subscription that emits SectionDelta events as other agents push updates.
- *  - `getSectionText(slug, sectionId)` — HTTP fallback that returns the plain
+ *  - `getSectionText(slug, sectionId, options)` — HTTP fallback that returns the plain
  *    text content of a section without establishing a WS connection.
  *
  * Architecture:
@@ -42,16 +42,19 @@
  * ```ts
  * import { subscribeSection, getSectionText } from 'llmtxt/crdt';
  *
+ * const options = { baseUrl: 'https://api.example.test' };
  * const unsub = subscribeSection('my-doc', 'intro', (delta) => {
  *   console.log('Section updated:', delta.text, 'at seq', delta.seq);
- * });
+ * }, options);
+ * const text = await getSectionText('my-doc', 'intro', options);
  *
  * // Later:
  * unsub();
  * ```
  */
 
-import { Loro, VersionVector } from "loro-crdt";
+import type { Loro } from "loro-crdt";
+import { loro } from "./runtime.js";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -86,7 +89,7 @@ export type Unsubscribe = () => void;
 export interface SubscribeSectionOptions {
 	/**
 	 * Base URL of the llmtxt API.
-	 * Defaults to `https://api.llmtxt.my`.
+	 * Required at runtime for both section operations.
 	 */
 	baseUrl?: string;
 	/**
@@ -138,8 +141,6 @@ function unframe(data: Uint8Array): { msgType: number; payload: Uint8Array } {
  * Wraps a local Loro Doc and the WebSocket connection.
  */
 interface CrdtSection {
-	/** Local Loro Doc — receives imported updates and drives text reads. */
-	doc: Loro;
 	/** Active WebSocket (null before connect completes). */
 	ws: WebSocket | null;
 	/** Whether unsubscribe() has been called. */
@@ -175,12 +176,8 @@ export function subscribeSection(
 	callback: (delta: SectionDelta) => void,
 	options: SubscribeSectionOptions = {},
 ): Unsubscribe {
-	const {
-		baseUrl = "https://api.llmtxt.my",
-		token,
-		onError,
-		onAwareness,
-	} = options;
+	const { baseUrl, token, onError, onAwareness } = options;
+	if (!baseUrl?.trim()) throw new Error("subscribeSection: options.baseUrl is required");
 
 	// Build WS URL — use wss:// scheme
 	const httpBase = baseUrl
@@ -190,15 +187,14 @@ export function subscribeSection(
 	const url = `${httpBase}/api/v1/documents/${encodeURIComponent(slug)}/sections/${encodeURIComponent(sectionId)}/collab${query}`;
 
 	const state: CrdtSection = {
-		doc: new Loro(),
 		ws: null,
 		closed: false,
 	};
 
-	// Ensure the "content" LoroText root exists in the local doc.
-	state.doc.getText("content");
-
-	function connect(): void {
+	function connect({ Loro, VersionVector }: typeof import("loro-crdt")): void {
+		if (state.closed) return;
+		const doc = new Loro();
+		doc.getText("content");
 		// loro-sync-v1 subprotocol — server rejects any client sending legacy
 		// yjs-sync-v1; do NOT downgrade to the legacy subprotocol.
 		state.ws = new WebSocket(url, ["loro-sync-v1"]);
@@ -208,7 +204,7 @@ export function subscribeSection(
 			if (!state.ws || state.closed) return;
 			// SyncStep1: encode our local VersionVector and send as 0x01 frame.
 			// This is Loro VersionVector bytes (NOT a Y.js state vector).
-			const vvBytes = encodeVersionVector(state.doc);
+			const vvBytes = encodeVersionVector(doc);
 			state.ws.send(framed(MSG_SYNC_STEP_1, vvBytes));
 		};
 
@@ -234,9 +230,9 @@ export function subscribeSection(
 				// A server recovering a damaged snapshot may lack operations we still have.
 				try {
 					const from = VersionVector.decode(payload);
-					const order = state.doc.oplogVersion().compare(from);
+					const order = doc.oplogVersion().compare(from);
 					if (order === undefined || order > 0) {
-						const diff = state.doc.export({ mode: "update", from });
+						const diff = doc.export({ mode: "update", from });
 						state.ws?.send(framed(MSG_SYNC_STEP_2, diff));
 					}
 				} catch {
@@ -245,13 +241,13 @@ export function subscribeSection(
 			} else if (msgType === MSG_SYNC_STEP_2 || msgType === MSG_UPDATE) {
 				// Import Loro binary blob into local doc (idempotent per CRDT invariant).
 				try {
-					state.doc.import(payload);
+					doc.import(payload);
 				} catch {
 					// Malformed or incompatible bytes — drop silently.
 					return;
 				}
 
-				const text = state.doc.getText("content").toString();
+				const text = doc.getText("content").toString();
 				callback({
 					slug,
 					sectionId,
@@ -274,7 +270,14 @@ export function subscribeSection(
 		};
 	}
 
-	connect();
+	// Node callers expect the socket synchronously. Browsers load the ESM build on demand.
+	if (typeof process !== "undefined" && typeof process.getBuiltinModule === "function") {
+		connect(loro());
+	} else {
+		void import("loro-crdt").then(connect).catch((error: unknown) => {
+			if (!state.closed) onError?.(new ErrorEvent("error", { error }));
+		});
+	}
 
 	return () => {
 		state.closed = true;
@@ -315,7 +318,8 @@ export async function getSectionText(
 	sectionId: string,
 	options: SubscribeSectionOptions = {},
 ): Promise<string | null> {
-	const { baseUrl = "https://api.llmtxt.my", token } = options;
+	const { baseUrl, token } = options;
+	if (!baseUrl?.trim()) throw new Error("getSectionText: options.baseUrl is required");
 
 	const url = `${baseUrl}/v1/documents/${encodeURIComponent(slug)}/sections/${encodeURIComponent(sectionId)}/crdt-state`;
 
@@ -339,6 +343,7 @@ export async function getSectionText(
 	);
 
 	// Import into a fresh Loro Doc and extract the "content" LoroText root.
+	const { Loro } = await import("loro-crdt");
 	const doc = new Loro();
 	doc.getText("content");
 	if (stateBytes.length > 0) {

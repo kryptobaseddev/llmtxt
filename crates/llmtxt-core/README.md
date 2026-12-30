@@ -7,7 +7,7 @@ Portable Rust primitives for llmtxt content workflows.
 `llmtxt-core` is the single source of truth for compression, hashing, signing,
 patching, similarity, and CRDT used by both:
 
-- native Rust consumers like the LLMtxt backend (Fastify via WASM, plus native Axum callers)
+- native Rust consumers
 - the TypeScript package `llmtxt` via WASM bindings
 
 **v2026.4.13**: Multi-modal `classify_content()` pipeline — magic-byte layer (`infer`) → text-vs-binary gate (`content_inspector`) → heuristic layer. Classifies 20+ formats (PDF/PNG/JPEG/JSON/markdown/code/text) with a `ClassificationResult { format, confidence, layers }`. `detect_document_format` delegates to the new classifier; WASM-exported as `classify_content_wasm`.
@@ -39,6 +39,7 @@ llmtxt-core = "2026.4"
 - **Loro CRDT** (replaces Yrs): `crdt_new_doc`, `crdt_encode_state_as_update`, `crdt_apply_update`, `crdt_merge_updates`, `crdt_state_vector`, `crdt_diff_update`
 - `canonical_frontmatter` serializer for deterministic document export frontmatter
 - `blob_name_validate` for attachment name validation (path traversal prevention)
+- **LTXP v2 Pack Engine** (feature `pack`, optional `pack-xz` / `pack-zlib` / `pack-preflate` / `pack-full`): deterministic pure bytes-in/bytes-out pack writer (`PackBuilder`), bounded streaming/paged reader (`PackReader`), and paged consolidation (`repack_flat`). `Limits::max_total_alloc` bounds what a reader allocates at one time — never the total archive size; eager materialization (`PackTables::from_flat_bytes` / `decode_tables_blob`) charges all materialized object pages cumulatively against that same budget and returns `PackError::TooLargeForEagerDecode` when a valid pack should be read through the paged `PackReader` instead (see `src/pack/FORMAT.md`).
 - WASM-exported functions for TypeScript consumers
 
 ## Example
@@ -72,7 +73,7 @@ assert_eq!(blob_hash.len(), 64);
 
 // Signed URLs
 let url = generate_signed_url(&SignedUrlBuildRequest {
-    base_url: "https://api.llmtxt.my",
+    base_url: "https://api.example.test",
     path_prefix: "attachments",
     slug: "xK9mP2nQ",
     agent_id: "agent-1",

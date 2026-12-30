@@ -409,6 +409,75 @@ API stabilisation target: 2026.6.
 
 ---
 
+### `llmtxt/leases`
+
+**Tier**: experimental
+
+Client for advisory section leases.
+
+| Export | Kind |
+|---|---|
+| (see `src/leases.ts`) | class + error + types |
+
+---
+
+### `llmtxt/lmd`
+
+**Tier**: experimental
+
+Linked Markdown v1 over the Rust/WASM core: scanning, linting, checked
+inclusion, safe HTML, citations, guarded edits, leaves and agent views, corpus
+maps and link graphs.
+
+| Export | Kind |
+|---|---|
+| `scan` | function |
+| `lint` | function |
+| `componentManifest` | function |
+| `expand` | function |
+| `renderHtml` | function |
+| `checkCitations` | function |
+| `cite` | function |
+| `akbPin` | function |
+| `lookupSubject` | function |
+| `map` | function |
+| `readerMap` | function |
+| `graph` | function |
+| `readerGraph` | function |
+| `read` | function |
+| `editSection` | function |
+| `editBlock` | function |
+| `editBlockAt` | function |
+| `rewriteReferences` | function |
+| `editTrackedSection` | function |
+| `editTrackedBlock` | function |
+| `rewriteTrackedReferences` | function |
+| `leaves` | function |
+| `recordLeaf` | function |
+| `humanView` | function |
+| `agentView` | function |
+| `fromAgentView` | function |
+| `utf16Span` | function |
+| (see `src/lmd/types.ts`) | types |
+
+---
+
+### `llmtxt/lmd/web`
+
+**Tier**: experimental
+
+The functions and types of `llmtxt/lmd` for browsers, workers and bundlers.
+Importing it loads nothing. `llmtxt/lmd/web.wasm` is the file to pass to
+`init`, and `llmtxt/fixtures/lmd/*` holds scan fixtures.
+
+| Export | Kind |
+|---|---|
+| `init` | function |
+| `InitSource` | type |
+| (the exports of `llmtxt/lmd`) | functions + types |
+
+---
+
 ### `llmtxt/export-backend`
 
 **Tier**: experimental

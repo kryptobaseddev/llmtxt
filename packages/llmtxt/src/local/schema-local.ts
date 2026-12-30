@@ -1,8 +1,6 @@
 /**
  * LocalBackend SQLite schema — Drizzle ORM schema for embedded LLMtxt storage.
  *
- * This is a SQLite-compatible port of apps/backend/src/db/schema-pg.ts.
- *
  * Key differences from the Postgres schema:
  * - `timestamp` columns → `integer` (unix ms, bigint mode)
  * - `bytea` → `blob` (Buffer / Uint8Array)
@@ -25,7 +23,9 @@ import {
   primaryKey,
   real,
 } from 'drizzle-orm/sqlite-core';
-import { createInsertSchema, createSelectSchema } from 'drizzle-orm/zod';
+import type { blobAttachments } from '../blob/table.js';
+import { deferredSchema } from '../deferred-schema.js';
+import { load } from '../runtime.js';
 import type { z } from 'zod';
 
 // ────────────────────────────────────────────────────────────────
@@ -421,50 +421,7 @@ export const sectionEmbeddings = sqliteTable(
 // Blob attachments — content-addressed binary blob registry (T458)
 // ────────────────────────────────────────────────────────────────
 
-/**
- * Blob attachments table for LocalBackend.
- *
- * Each row represents one attachment of a binary blob to a document.
- * Bytes are stored on disk at <storagePath>/blobs/<hash>.
- * LWW semantics: only one active record per (doc_slug, blob_name).
- * Soft-delete: deleted_at non-null = detached.
- */
-export const blobAttachments = sqliteTable(
-  'blob_attachments',
-  {
-    id: text('id').primaryKey(),
-    /** FK to documents.slug (logical FK, no constraint for perf). */
-    docSlug: text('doc_slug').notNull(),
-    /** User-visible attachment name (e.g. "diagram.png"), max 255 bytes. */
-    blobName: text('blob_name').notNull(),
-    /** SHA-256 hex digest (64 chars) — content address and storage key. */
-    hash: text('hash').notNull(),
-    /** Original byte count (uncompressed). */
-    size: integer('size').notNull(),
-    /** MIME type (e.g. "image/png"). */
-    contentType: text('content_type').notNull(),
-    /** Agent ID that uploaded this blob. */
-    uploadedBy: text('uploaded_by').notNull(),
-    /** Unix timestamp (milliseconds) when this version was uploaded. */
-    uploadedAt: integer('uploaded_at').notNull(),
-    /** Soft-delete timestamp (ms). Null = active, non-null = deleted. */
-    deletedAt: integer('deleted_at'),
-  },
-  (table) => ({
-    /** Fast per-document lookup. */
-    docSlugIdx: index('blob_attachments_doc_slug_idx').on(table.docSlug),
-    /** Fast hash-based lookup (for dedup and verification). */
-    hashIdx: index('blob_attachments_hash_idx').on(table.hash),
-    /**
-     * Index for (doc_slug, blob_name) lookups.
-     * Uniqueness of ACTIVE records is enforced at the application layer in
-     * BlobFsAdapter.attachBlob (soft-delete before insert). The raw migration
-     * adds a partial unique index via raw SQL. Drizzle does not support partial
-     * unique indexes, so this is declared as a plain index.
-     */
-    activeNameIdx: index('blob_attachments_active_name_idx').on(table.docSlug, table.blobName),
-  })
-);
+export { blobAttachments } from '../blob/table.js';
 
 // ────────────────────────────────────────────────────────────────
 // TypeScript type exports (Drizzle inferred)
@@ -503,22 +460,26 @@ export type NewBlobAttachment = typeof blobAttachments.$inferInsert;
 // Zod schemas (for runtime validation)
 // ────────────────────────────────────────────────────────────────
 
-export const insertDocumentSchema = createInsertSchema(documents);
-export const selectDocumentSchema = createSelectSchema(documents);
-export const insertVersionSchema = createInsertSchema(versions);
-export const selectVersionSchema = createSelectSchema(versions);
-export const insertApprovalSchema = createInsertSchema(approvals);
-export const selectApprovalSchema = createSelectSchema(approvals);
-export const insertDocumentEventSchema = createInsertSchema(documentEvents);
-export const selectDocumentEventSchema = createSelectSchema(documentEvents);
-export const insertAgentPubkeySchema = createInsertSchema(agentPubkeys);
-export const selectAgentPubkeySchema = createSelectSchema(agentPubkeys);
-export const insertSectionLeaseSchema = createInsertSchema(sectionLeases);
-export const selectSectionLeaseSchema = createSelectSchema(sectionLeases);
-export const insertAgentInboxMessageSchema = createInsertSchema(agentInboxMessages);
-export const selectAgentInboxMessageSchema = createSelectSchema(agentInboxMessages);
-export const insertScratchpadEntrySchema = createInsertSchema(scratchpadEntries);
-export const selectScratchpadEntrySchema = createSelectSchema(scratchpadEntries);
+function drizzleZod(): typeof import('drizzle-orm/zod') {
+  return load('drizzle-orm/zod');
+}
+
+export const insertDocumentSchema = deferredSchema(() => drizzleZod().createInsertSchema(documents));
+export const selectDocumentSchema = deferredSchema(() => drizzleZod().createSelectSchema(documents));
+export const insertVersionSchema = deferredSchema(() => drizzleZod().createInsertSchema(versions));
+export const selectVersionSchema = deferredSchema(() => drizzleZod().createSelectSchema(versions));
+export const insertApprovalSchema = deferredSchema(() => drizzleZod().createInsertSchema(approvals));
+export const selectApprovalSchema = deferredSchema(() => drizzleZod().createSelectSchema(approvals));
+export const insertDocumentEventSchema = deferredSchema(() => drizzleZod().createInsertSchema(documentEvents));
+export const selectDocumentEventSchema = deferredSchema(() => drizzleZod().createSelectSchema(documentEvents));
+export const insertAgentPubkeySchema = deferredSchema(() => drizzleZod().createInsertSchema(agentPubkeys));
+export const selectAgentPubkeySchema = deferredSchema(() => drizzleZod().createSelectSchema(agentPubkeys));
+export const insertSectionLeaseSchema = deferredSchema(() => drizzleZod().createInsertSchema(sectionLeases));
+export const selectSectionLeaseSchema = deferredSchema(() => drizzleZod().createSelectSchema(sectionLeases));
+export const insertAgentInboxMessageSchema = deferredSchema(() => drizzleZod().createInsertSchema(agentInboxMessages));
+export const selectAgentInboxMessageSchema = deferredSchema(() => drizzleZod().createSelectSchema(agentInboxMessages));
+export const insertScratchpadEntrySchema = deferredSchema(() => drizzleZod().createInsertSchema(scratchpadEntries));
+export const selectScratchpadEntrySchema = deferredSchema(() => drizzleZod().createSelectSchema(scratchpadEntries));
 
 export type InsertDocument = z.infer<typeof insertDocumentSchema>;
 export type SelectDocument = z.infer<typeof selectDocumentSchema>;

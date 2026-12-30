@@ -14,7 +14,7 @@
  *              fingerprintSimilarity, jaccardSimilarity, minHashFingerprint,
  *              rankBySimilarity, textSimilarity (alias for jaccardSimilarity)
  *
- * All functions are backed by crates/llmtxt-core via WASM (SSoT rule).
+ * entry-parity.test.ts checks the portable implementation against WASM.
  * Contract tests verify: export existence, return types, and behavioural
  * invariants (identity, symmetry, range).
  *

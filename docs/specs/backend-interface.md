@@ -22,7 +22,7 @@ Two implementations exist:
 | Implementation | Location | Network | Persistence |
 |----------------|----------|---------|-------------|
 | `LocalBackend` | `packages/llmtxt/src/local/` | None | SQLite via better-sqlite3 |
-| `RemoteBackend` | `packages/llmtxt/src/remote/` | HTTP/WS | api.llmtxt.my |
+| `RemoteBackend` | `packages/llmtxt/src/remote/` | HTTP/WS | Caller-supplied server (e.g. `https://your-server.example`) |
 
 ---
 

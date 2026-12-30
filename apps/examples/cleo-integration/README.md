@@ -4,7 +4,7 @@ This example shows how CLEO project management integrates with LLMtxt's
 `LocalBackend` for agent collaboration — task attachment docs, decision records,
 agent-to-agent messaging, and real-time presence.
 
-No network required. No api.llmtxt.my. Everything runs embedded in-process.
+No network required. Everything runs embedded in-process.
 
 ## Quick Start
 
@@ -64,11 +64,3 @@ tsx apps/examples/cleo-integration/index.ts
 
 Documents are stored in SQLite at `./.llmtxt/llmtxt.db`. Large content
 (> 10 KB) is stored as binary blobs in `./.llmtxt/blobs/`.
-
-## Sync to Remote
-
-When ready to share with remote agents:
-
-```bash
-llmtxt sync --remote https://api.llmtxt.my --api-key $LLMTXT_API_KEY
-```

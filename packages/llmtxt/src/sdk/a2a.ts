@@ -249,7 +249,7 @@ export async function buildA2AMessage(opts: BuildA2AOptions): Promise<A2AMessage
 /**
  * Send an A2A message to an agent's HTTP inbox.
  *
- * @param baseUrl   - API base URL (e.g. "https://api.llmtxt.my/api/v1")
+ * @param baseUrl   - API base URL (e.g. "https://api.example.test/api/v1")
  * @param toAgentId - Recipient agent identifier
  * @param msg       - Signed A2A message
  * @param headers   - Optional extra headers (e.g. Authorization)

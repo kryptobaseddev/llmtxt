@@ -156,7 +156,6 @@ pub struct AuditEntry<'a> {
 /// Canonical serialization: `"{id}|{event_type}|{actor_id}|{resource_id}|{timestamp_ms}"`.
 /// NULL fields MUST be passed as the empty string `""`.
 ///
-/// This matches the TypeScript `canonicalEventStr` in `apps/backend/src/middleware/audit.ts`.
 /// Returns the 32-byte raw SHA-256 digest.
 ///
 /// # Example

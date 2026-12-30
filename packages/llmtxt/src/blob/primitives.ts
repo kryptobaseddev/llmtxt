@@ -8,7 +8,7 @@
  * @module
  */
 
-import * as wasmModule from "../../wasm/llmtxt_core.js";
+import { core } from '../runtime.js';
 import { BlobNameInvalidError } from "../core/errors.js";
 
 /**
@@ -28,7 +28,7 @@ import { BlobNameInvalidError } from "../core/errors.js";
  */
 export function validateBlobName(name: string): void {
 	try {
-		wasmModule.blobNameValidate(name);
+		core().blobNameValidate(name);
 	} catch (err: unknown) {
 		const reason = err instanceof Error ? err.message : String(err);
 		throw new BlobNameInvalidError(name, reason);

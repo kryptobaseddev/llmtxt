@@ -1,9 +1,7 @@
 /**
  * RemoteBackend — thin HTTP/WS client implementing the Backend interface.
  *
- * Delegates all operations to a running LLMtxt API instance (api.llmtxt.my
- * or any compatible self-hosted server). No business logic lives here — this
- * is pure transport.
+ * Delegates operations to a caller-supplied LLMtxt API server.
  *
  * Transport strategy:
  *  - REST (fetch): all CRUD operations
@@ -15,7 +13,7 @@
  * import { RemoteBackend } from 'llmtxt/remote';
  *
  * const backend = new RemoteBackend({
- *   baseUrl: 'https://api.llmtxt.my',
+ *   baseUrl: 'https://api.example.test',
  *   apiKey: process.env.LLMTXT_API_KEY,
  * });
  * await backend.open();
@@ -119,7 +117,7 @@ export class RemoteBackend implements Backend {
   private opened = false;
 
   constructor(config: BackendConfig) {
-    if (!config.baseUrl) {
+    if (!config?.baseUrl?.trim()) {
       throw new Error('RemoteBackend: config.baseUrl is required');
     }
     // Strip trailing slash
@@ -682,7 +680,7 @@ export class RemoteBackend implements Backend {
   }
 
   // ── New interface stubs (T353) ────────────────────────────────────
-  // RemoteBackend delegates to api.llmtxt.my. These stubs will be replaced
+  // RemoteBackend delegates to the configured server. These stubs will be replaced
   // with actual HTTP calls during Wave D.
 
   async listAgentPubkeys(_userId?: string): Promise<import('../core/backend.js').AgentPubkeyRecord[]> {
@@ -1093,7 +1091,7 @@ export class RemoteBackend implements Backend {
 
   /**
    * Not supported by RemoteBackend — cr-sqlite sync is a LocalBackend feature.
-   * The remote api.llmtxt.my endpoint for changeset exchange is planned in P3.
+   * The remote endpoint for changeset exchange is planned in P3.
    */
   async getChangesSince(_dbVersion: bigint): Promise<Uint8Array> {
     throw new Error('RemoteBackend: getChangesSince not implemented — cr-sqlite sync is LocalBackend-only (P2.6)');

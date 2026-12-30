@@ -12,20 +12,13 @@
  * Task: T414
  */
 
-import * as ed from '@noble/ed25519';
-import { sha512 } from '@noble/hashes/sha2.js';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-
-// Noble ed25519 v3 requires setting the hash function.
-ed.hashes.sha512 = sha512;
+import * as ed from '@noble/ed25519';
 
 // ── Constants ──────────────────────────────────────────────────────
-
-/** Default mesh directory: ~/.llmtxt/mesh/ */
-const DEFAULT_MESH_DIR = path.join(os.homedir(), '.llmtxt', 'mesh');
 
 /**
  * Peer TTL in milliseconds. Peer files older than this and whose host is
@@ -212,7 +205,7 @@ export class PeerRegistry {
   }) {
     this.agentId = opts.agentId;
     this.pubkeyB64 = opts.pubkeyB64;
-    this.meshDir = opts.meshDir ?? process.env['LLMTXT_MESH_DIR'] ?? DEFAULT_MESH_DIR;
+    this.meshDir = opts.meshDir ?? process.env['LLMTXT_MESH_DIR'] ?? path.join(os.homedir(), '.llmtxt', 'mesh');
   }
 
   /**

@@ -4,9 +4,7 @@
 //! embedding pipeline to ensure unit-length vectors before cosine similarity
 //! comparisons.
 //!
-//! This is the single source of truth for L2 normalization — the TypeScript
-//! `l2Normalize` in `apps/backend/src/utils/embeddings.ts` delegates here
-//! via the WASM binding.
+//! The TypeScript SDK delegates L2 normalization here via WASM.
 
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;

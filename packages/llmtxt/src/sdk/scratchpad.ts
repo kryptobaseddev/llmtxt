@@ -83,7 +83,7 @@ function buildScratchpadCanonical(
  * If `identity` and `agentId` are provided, the message will be signed
  * with Ed25519 using the canonical format.
  *
- * @param baseUrl  - API base URL (e.g. "https://api.llmtxt.my/api/v1")
+ * @param baseUrl  - API base URL (e.g. "https://api.example.test/api/v1")
  * @param slug     - Document slug
  * @param opts     - Message options
  * @param headers  - Optional extra headers (e.g. Authorization)

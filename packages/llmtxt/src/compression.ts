@@ -1,8 +1,7 @@
 /**
  * Compression, encoding, hashing, and token estimation.
  *
- * All portable primitives delegate to the Rust WASM module — single
- * source of truth, zero drift between TypeScript and Rust consumers.
+ * Hashing uses portable SHA-256. Other operations load the Rust core on demand.
  *
  * ### Compression codec (T708 — zstd migration)
  *
@@ -18,8 +17,10 @@ export {
   decodeBase62,
   compress,
   decompress,
+  decompressBounded,
   zstdCompressBytes,
   zstdDecompressBytes,
+  zstdDecompressBytesBounded,
   generateId,
   hashContent,
   hashBlob,

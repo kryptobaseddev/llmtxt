@@ -21,6 +21,16 @@ wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 # Off by default — wasm-pack consumers activate via --features crdt.
 # Loro replaces Yrs (T388): their binary encodings are incompatible — clean break only.
 crdt = ["dep:loro", "dep:similar", "dep:unicode-segmentation"]
+# LTXP v2 pack engine (T853): pure bytes-in/bytes-out, WASM-compatible with zstd/1.
+pack = ["dep:base64", "dep:blake2", "dep:memchr"]
+# Optional native xz/1 block codec for LTXP v2.
+pack-xz = ["pack", "dep:xz2"]
+# Optional stock zlib backend for deflate/1 exact stream re-synthesis (native).
+pack-zlib = ["pack", "flate2/zlib"]
+# Optional pure-Rust preflate-rs backend for arbitrary DEFLATE stream re-synthesis.
+pack-preflate = ["pack", "dep:preflate-rs"]
+# Convenience bundle enabling all LTXP v2 native codecs and stages.
+pack-full = ["pack", "pack-xz", "pack-zlib", "pack-preflate"]
 
 [dependencies]
 flate2 = "1"
@@ -29,8 +39,12 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "js"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+# LMD uses CommonMark source offsets and Unicode General_Category for CLEO ids.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+pulldown-cmark-escape = "0.11"
+icu_properties = "2"
 # Ed25519 identity primitives (T217)
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -55,11 +69,33 @@ loro = { version = "1.0", optional = true }
 similar = { version = "2.7", default-features = false, optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 
+# LTXP v2 pack engine optional dependencies (T853)
+base64 = { version = "0.22", optional = true }
+blake2 = { version = "0.10", optional = true }
+memchr = { version = "2", optional = true }
+xz2 = { version = "0.1.7", optional = true }
+preflate-rs = { version = "0.7.6", optional = true }
+
+# libtest cannot mark a test as skipped at runtime.
+[[test]]
+name = "akb_pullins"
+harness = false
+
 [[bench]]
 name = "compression"
 harness = false
 # Bench only targets native — not compiled for wasm32.
 required-features = []
+
+[[example]]
+name = "ltxp"
+path = "examples/ltxp.rs"
+required-features = ["pack"]
+
+[[example]]
+name = "pack_bench"
+path = "examples/pack_bench.rs"
+required-features = ["pack"]
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
@@ -70,6 +106,7 @@ ferrous-forge = { version = "1.9", default-features = false }
 # so wasm-pack builds don't try to compile it.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [lints.rustdoc]
 broken_intra_doc_links = "warn"
@@ -79,3 +116,7 @@ missing_crate_level_docs = "warn"
 [profile.release]
 opt-level = "s"
 lto = true
+
+[package.metadata.wasm-pack.profile.release]
+# wasm-bindgen can include an optional Git revision in the producers section.
+wasm-opt = ["-O", "--strip-producers"]

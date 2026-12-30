@@ -33,6 +33,8 @@ import { Loro } from "loro-crdt";
 import type { SectionDelta } from "../crdt.js";
 import { getSectionText, subscribeSection } from "../crdt.js";
 
+const baseUrl = "https://api.example.test";
+
 // ── Loro helper: build a state snapshot from content string ──────────────────
 
 function makeLoroSnapshot(content: string): Uint8Array {
@@ -143,7 +145,7 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 			json: async () => ({}),
 		})) as unknown as typeof fetch;
 
-		const result = await getSectionText("my-doc", "intro");
+		const result = await getSectionText("my-doc", "intro", { baseUrl });
 		assert.equal(result, null);
 	});
 
@@ -154,7 +156,7 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 			json: async () => ({}),
 		})) as unknown as typeof fetch;
 
-		await assert.rejects(() => getSectionText("my-doc", "intro"), /HTTP 500/);
+		await assert.rejects(() => getSectionText("my-doc", "intro", { baseUrl }), /HTTP 500/);
 	});
 
 	it("decodes Loro snapshot and returns plain text", async () => {
@@ -167,7 +169,7 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 			json: async () => ({ stateBase64 }),
 		})) as unknown as typeof fetch;
 
-		const text = await getSectionText("my-doc", "intro");
+		const text = await getSectionText("my-doc", "intro", { baseUrl });
 		assert.equal(text, "hello from loro");
 	});
 
@@ -181,7 +183,7 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 			json: async () => ({ stateBase64 }),
 		})) as unknown as typeof fetch;
 
-		const text = await getSectionText("my-doc", "intro");
+		const text = await getSectionText("my-doc", "intro", { baseUrl });
 		assert.equal(text, "");
 	});
 
@@ -199,7 +201,7 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 			};
 		}) as unknown as typeof fetch;
 
-		await getSectionText("my-doc", "intro", { token: "llmtxt_abc123" });
+		await getSectionText("my-doc", "intro", { baseUrl, token: "llmtxt_abc123" });
 		assert.ok(capturedHeaders !== null, "fetch should have been called");
 		assert.equal(
 			(capturedHeaders as Record<string, string>).Authorization,
@@ -222,8 +224,9 @@ describe("getSectionText (Loro HTTP fallback)", () => {
 		}) as unknown as typeof fetch;
 
 		await getSectionText("my doc/slug", "section id", {
-			baseUrl: "https://api.llmtxt.my",
+			baseUrl,
 		});
+		assert.ok(capturedUrl.startsWith(baseUrl + "/"));
 		assert.ok(capturedUrl.includes("my%20doc%2Fslug"), "slug must be encoded");
 		assert.ok(
 			capturedUrl.includes("section%20id"),
@@ -270,7 +273,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	}
 
 	it("uses loro-sync-v1 subprotocol (not yjs-sync-v1)", () => {
-		subscribeSection("doc", "sec", () => {});
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		getMockWs().simulateOpen();
 		assert.ok(
 			getMockWs().protocols.includes("loro-sync-v1"),
@@ -283,7 +286,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	});
 
 	it("sends SyncStep1 (0x01) on open — not legacy 0x00", () => {
-		subscribeSection("doc", "sec", () => {});
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		getMockWs().simulateOpen();
 
 		assert.equal(
@@ -302,7 +305,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	});
 
 	it("answers the server vector with only the missing operations", () => {
-		subscribeSection("doc", "sec", () => {});
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		const ws = getMockWs();
 		ws.simulateOpen();
 		const server = new Loro();
@@ -323,7 +326,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	});
 
 	it("SyncStep1 payload is non-empty Loro VersionVector bytes", () => {
-		subscribeSection("doc", "sec", () => {});
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		getMockWs().simulateOpen();
 
 		const frame = getMockWs().sentFrames[0];
@@ -344,7 +347,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("callback fires when SyncStep2 (0x02) is received with Loro update", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		// Server sends SyncStep2 with a Loro snapshot
@@ -365,7 +368,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("callback fires when Update (0x03) is received with incremental Loro update", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		// First: bootstrap with a snapshot via SyncStep2
@@ -387,7 +390,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("stray 0x00 frames (legacy Yjs SyncStep1) are silently dropped", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		// Inject a stray 0x00 frame
@@ -404,7 +407,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("JSON control messages (0x7b) are silently dropped", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		const jsonMsg = new TextEncoder().encode(
@@ -423,6 +426,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	it("AwarenessRelay (0x04) forwarded to onAwareness callback", async () => {
 		const awarenessPayloads: Uint8Array[] = [];
 		subscribeSection("doc", "sec", () => {}, {
+			baseUrl,
 			onAwareness: (p) => awarenessPayloads.push(p),
 		});
 		getMockWs().simulateOpen();
@@ -446,7 +450,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("AwarenessRelay (0x04) does not trigger SectionDelta callback", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		const awarenessData = new Uint8Array([0x01, 0x02]);
@@ -463,7 +467,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	});
 
 	it("unsubscribe closes the WebSocket with code 1000", () => {
-		const unsub = subscribeSection("doc", "sec", () => {});
+		const unsub = subscribeSection("doc", "sec", () => {}, { baseUrl });
 		getMockWs().simulateOpen();
 
 		unsub();
@@ -474,7 +478,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("WS URL includes token as query param when provided", () => {
 		subscribeSection("doc", "sec", () => {}, {
-			baseUrl: "https://api.llmtxt.my",
+			baseUrl,
 			token: "llmtxt_tok123",
 		});
 
@@ -486,17 +490,17 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("WS URL uses wss:// scheme", () => {
 		subscribeSection("doc", "sec", () => {}, {
-			baseUrl: "https://api.llmtxt.my",
+			baseUrl,
 		});
 
 		assert.ok(
-			getMockWs().url.startsWith("wss://"),
+			getMockWs().url.startsWith("wss://api.example.test/"),
 			`URL must use wss:// scheme; got: ${getMockWs().url}`,
 		);
 	});
 
 	it("WS URL encodes slug and sectionId", () => {
-		subscribeSection("my doc/slug", "section id", () => {});
+		subscribeSection("my doc/slug", "section id", () => {}, { baseUrl });
 
 		assert.ok(
 			getMockWs().url.includes("my%20doc%2Fslug"),
@@ -510,7 +514,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("empty frame is dropped without error", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		getMockWs().simulateMessage(new ArrayBuffer(0));
@@ -521,7 +525,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("malformed Loro bytes are dropped without throwing", async () => {
 		const deltas: SectionDelta[] = [];
-		subscribeSection("doc", "sec", (d) => deltas.push(d));
+		subscribeSection("doc", "sec", (d) => deltas.push(d), { baseUrl });
 		getMockWs().simulateOpen();
 
 		// Valid 0x02 prefix but garbage payload
@@ -538,7 +542,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 
 	it("two consecutive updates both trigger callback with accumulated text", async () => {
 		const texts: string[] = [];
-		subscribeSection("doc", "sec", (d) => texts.push(d.text));
+		subscribeSection("doc", "sec", (d) => texts.push(d.text), { baseUrl });
 		getMockWs().simulateOpen();
 
 		const snap1 = makeLoroSnapshot("first");

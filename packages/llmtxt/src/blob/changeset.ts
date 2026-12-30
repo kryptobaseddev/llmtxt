@@ -24,12 +24,11 @@
  * @module
  */
 
-import { and, eq, isNull } from "drizzle-orm";
+import { blobTable } from "../runtime.js";
 import type { NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { nanoid } from "nanoid";
 
 import type { BlobRef } from "../core/backend.js";
-import { blobAttachments } from "../local/schema-local.js";
 import type { BlobFsAdapter } from "./fs-adapter.js";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -82,6 +81,7 @@ export function buildBlobChangeset(
 	docSlug?: string,
 	sinceMs = 0,
 ): BlobChangeset {
+	const { and, eq, isNull, blobAttachments } = blobTable();
 	// Query active (non-deleted) blob attachment records
 	// Filter by uploadedAt > sinceMs to capture the transaction window.
 	const rows = db
@@ -160,6 +160,7 @@ export function applyBlobChangeset(
 	pendingFetches: Set<string>,
 	scheduleFetch?: (docSlug: string, hash: string) => void,
 ): ApplyBlobChangesetResult {
+	const { and, eq, isNull, blobAttachments } = blobTable();
 	let applied = 0;
 	let discarded = 0;
 	const newPendingFetches: string[] = [];

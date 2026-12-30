@@ -1,23 +1,26 @@
 # Changelog
 
-All notable changes to the LLMtxt ecosystem (npm `llmtxt`, Rust crate `llmtxt-core`, apps/backend, apps/frontend, apps/docs).
+Changes to the `llmtxt` npm package and `llmtxt-core` crate.
 
-## [Unreleased] — T708 zlib to zstd compression migration
+## [Unreleased]
+
+The retired hosted service is preserved on [`archive/hosted-site-2026-12`](https://github.com/kryptobaseddev/llmtxt/tree/archive/hosted-site-2026-12).
 
 ### Added
 
 - **zstd compression** (`crates/llmtxt-core`): `zstd_compress`, `zstd_decompress`, `zstd_compress_bytes`, `zstd_decompress_bytes`, `zlib_compress`, `decompress_bytes` primitives (T752).
 - **Magic-byte codec detection** in `decompress()`: existing zlib rows decode transparently without a schema change (T754).
-- **Accept-Encoding: zstd negotiation** in `apps/backend`: zstd is now the highest-priority response encoding via `@fastify/compress`; falls back to `br`, `gzip`, `deflate`, `identity` (T753).
+- **Accept-Encoding: zstd negotiation** in archived backend: zstd is now the highest-priority response encoding via `@fastify/compress`; falls back to `br`, `gzip`, `deflate`, `identity` (T753).
 - **`zstdCompressBytes` / `zstdDecompressBytes`** in `llmtxt` npm package: raw-binary zstd API for blobs and CRDT snapshots (T752).
 - **Benchmark harness** at `crates/llmtxt-core/benches/compression.rs`: Criterion bench comparing zlib vs zstd on README, synthetic markdown, and repetitive prose corpus (T755).
 - **`docs/api/compression.md`**: complete reference for codec selection, backward compatibility, HTTP negotiation, and benchmark instructions (T756).
 
 ### Changed
 
+- `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
 - `compress()` in `crates/llmtxt-core` and `llmtxt` npm: **now writes zstd** (level 3) instead of zlib. New-to-old compatibility is preserved via magic-byte detection in `decompress()`.
-- `apps/backend/src/lib/compression.ts` (new file): centralises `compressOptions` so `index.ts` and `app.ts` share identical `@fastify/compress` configuration.
-- `apps/backend` HTTP response encoding: zstd is preferred for all responses ≥ 1 KB when the client advertises it.
+- archived backend `compression.ts` (new file): centralises `compressOptions` so `index.ts` and `app.ts` share identical `@fastify/compress` configuration.
+- archived backend HTTP response encoding: zstd is preferred for all responses ≥ 1 KB when the client advertises it.
 
 ### Backward Compatibility
 
@@ -31,13 +34,13 @@ required. The `decompress()` function inspects the first 4 bytes:
 ## [2026.4.14] — 2026-04-21 — T850 frontend hotfix (CSRF + Google Fonts CSP + CORS allowlist)
 
 ### Packages changed
-- `apps/frontend` — version bump `0.0.1` → `2026.4.14` (Railway deploy only; not published to npm)
-- `apps/backend` — CORS allowlist change (no version bump; Railway deploy only)
+- archived frontend — version bump `0.0.1` → `2026.4.14` (Railway deploy only; not published to npm)
+- archived backend — CORS allowlist change (no version bump; Railway deploy only)
 - `crates/llmtxt-core` — unchanged (remains at 2026.4.13 on crates.io)
 - `packages/llmtxt` — unchanged (remains at 2026.4.13 on npm)
 
 ### Fixed
-- **CSRF on every state-changing request** (`apps/frontend/src/lib/api/client.ts`): the
+- **CSRF on every state-changing request** (archived frontend `client.ts`): the
   client now lazily fetches `GET /api/csrf-token` on the first POST/PUT/PATCH/DELETE,
   caches the token across the session under a single-flight promise, attaches it as
   `x-csrf-token` on every subsequent state-changing call, and retries once with a fresh
@@ -45,52 +48,52 @@ required. The `decompress()` function inspects the first 4 bytes:
   this fix, anonymous users hit `403 FST_CSRF_MISSING_SECRET` on document save because
   the `better-auth.session_token` cookie tripped the backend CSRF guard but no token was
   ever being sent. (T850)
-- **CORS preflight blocked `X-CSRF-Token`** (`apps/backend/src/index.ts`):
+- **CORS preflight blocked `X-CSRF-Token`** (archived backend `index.ts`):
   `@fastify/cors` `allowedHeaders` didn't include `X-CSRF-Token`, so the browser's
-  preflight for every cross-origin POST from `www.llmtxt.my` to `api.llmtxt.my`
+  preflight for every cross-origin POST from the hosted frontend to the hosted API
   failed with _"Request header field x-csrf-token is not allowed by
   Access-Control-Allow-Headers in preflight response"_. Added `X-CSRF-Token` to
   `allowedHeaders` and added `PATCH` to `methods` for future-proofing. (T850)
-- **Google Fonts blocked by CSP** (`apps/frontend/src/hooks.server.ts`): `style-src`
+- **Google Fonts blocked by CSP** (archived frontend `hooks.server.ts`): `style-src`
   now allows `https://fonts.googleapis.com` and `font-src` now allows
   `https://fonts.gstatic.com`. The `app.html` `<link>` to Inter / JetBrains Mono was
   previously blocked, downgrading the UI to system fonts. (T850)
 
 ### Changed
-- Removed the duplicate Google Fonts preload from `apps/frontend/src/routes/+layout.svelte`.
+- Removed the duplicate Google Fonts preload from archived frontend `+layout.svelte`.
   `app.html` is now the single source of truth for font links — the duplicate requested
   a strict subset of weights, so removing it is safe.
-- `apps/frontend/src/lib/api/client.ts` `API_BASE` resolution is now Node-safe
+- archived frontend `client.ts` `API_BASE` resolution is now Node-safe
   (`import.meta.env` → `process.env` → production default), allowing the client module
   to be imported under `node:test` for unit testing without a Vite environment.
 
 ### Tests
-- `apps/frontend/src/__tests__/csrf-client.test.ts` — 13 tests covering token attach
+- archived frontend `csrf-client.test.ts` — 13 tests covering token attach
   on state-changing methods, single-flight cache, retry on stale token, non-CSRF 403
   passthrough, network failure resilience, and `/auth/*` exemption.
-- `apps/frontend/src/__tests__/csp-headers.test.ts` — 10 tests covering Google Fonts
+- archived frontend `csp-headers.test.ts` — 10 tests covering Google Fonts
   allowance, per-request nonce uniqueness, and defense-in-depth header preservation
   (frame-ancestors, COEP, COOP, CORP, X-Content-Type-Options, etc.).
-- `apps/backend/src/__tests__/cors-preflight.test.ts` — 4 tests asserting CORS
-  preflight with `x-csrf-token` is permitted from `www.llmtxt.my`, PATCH is allowed,
+- archived backend `cors-preflight.test.ts` — 4 tests asserting CORS
+  preflight with `x-csrf-token` is permitted from the hosted frontend, PATCH is allowed,
   unknown origins are rejected, and every custom header the frontend sends is
   present in the backend `allowedHeaders` invariant.
 - Combined frontend suite: 56/56 tests pass (was 33/33 prior to this hot fix).
 - Backend adds 4 new tests (703 total passing).
 
 ### Documentation
-- `docs/security/headers.md` updated to reflect the new `style-src` / `font-src`
+- Updated the archived security headers guide to reflect the new `style-src` / `font-src`
   policies, list the new test files, and document the CSRF client architecture
   (token cache, single-flight, retry semantics).
 
 ### Verification
-- `pnpm test` (apps/frontend) — 56/56 pass
+- `pnpm test` (archived frontend) — 56/56 pass
 - `pnpm exec svelte-check` — 0 errors (12 pre-existing a11y warnings unrelated)
-- `pnpm build` (apps/frontend) — production bundle builds clean
-- `node --test src/__tests__/csrf.test.ts` (apps/backend) — 6/6 pass; "POST with
+- `pnpm build` (archived frontend) — production bundle builds clean
+- `node --test src/__tests__/csrf.test.ts` (archived backend) — 6/6 pass; "POST with
   session cookie and no CSRF token receives 403" reproduces the exact original
   symptom and confirms the fix path.
-- Live verification: Railway llmtxt-frontend deploy to https://www.llmtxt.my,
+- Live verification: Railway llmtxt-frontend deploy to the hosted frontend,
   Chrome DevTools confirms zero CSP / CSRF console errors and a successful
   document save.
 
@@ -176,7 +179,7 @@ pnpm add llmtxt postgres drizzle-orm
 - **T428 — Blob attachments**: `blob_attachments` table (Drizzle migration). `Backend` gains `attachBlob`, `getBlob`, `listBlobs`, `detachBlob`, `fetchBlobByHash`. `PostgresBackend` S3/R2 + PG large-object adapter. HTTP blob routes (`POST /documents/:id/blobs`, `GET /blobs/:hash`) with hash-verify-on-read security. 5-agent hub-spoke blob integration test.
 - **T429 — Hub-spoke topology**: `TopologyConfig` schema + validation + `TopologyError`. Hub-spoke wiring in mesh sync engine. Topology failure-mode tests (partition tolerance, reconnect, spoke isolation).
 - **canonical_frontmatter**, **hash_blob**, **blob_name_validate** primitives added to `crates/llmtxt-core` with WASM bindings (T435, T453).
-- Docs pages for all Storage Evolution epics added to `apps/docs` (T411, T425, T448, T455, T456, T466).
+- Docs pages for all Storage Evolution epics added to archived docs (T411, T425, T448, T455, T456, T466).
 - CRDT docs refreshed for Loro migration; Y.js references removed (T398).
 
 ### Changed
@@ -208,22 +211,22 @@ This release ships the full Round 1+2+3 multi-agent foundation: CRDT/Yrs, signed
 ### Added — Self-Hosted Observability
 
 - Grafana + Loki + Tempo + Prometheus + OTel collector + GlitchTip deployed on Railway (no paid SaaS)
-- Structured JSON logging from `apps/backend` emitted to Loki; distributed traces via Tempo; errors tracked in GlitchTip
+- Structured JSON logging from archived backend emitted to Loki; distributed traces via Tempo; errors tracked in GlitchTip
 
 ### Added — OpenAPI + forge-ts
 
-- `openapi:gen` script in `apps/backend` regenerates `openapi.json` from live routes
+- `openapi:gen` script in archived backend regenerates `openapi.json` from live routes
 - forge-ts `check` integrated into `packages/llmtxt` validate script; CI drift gate fails PRs that skip regen
 
 ### Added — Semantic Embeddings
 
 - Local ONNX-based embedding provider for `packages/llmtxt` (optional peer dep `onnxruntime-node`)
-- pgvector integration in `apps/backend` for similarity search without external embedding API
+- pgvector integration in archived backend for similarity search without external embedding API
 
 ### Added — Reference Agents + /demo
 
 - 4 reference agent implementations demonstrating CRDT collaboration, BFT decision records, A2A coordination, and real-time presence
-- `/demo` page in `apps/frontend` with live multi-agent walkthrough
+- `/demo` page in archived frontend with live multi-agent walkthrough
 
 ### Added — Portable SDK
 
@@ -250,7 +253,7 @@ This release ships the full Round 1+2+3 multi-agent foundation: CRDT/Yrs, signed
 
 ### Changed — SDK-First Refactor (T111)
 
-All 22 violations from `docs/SSOT-AUDIT.md` resolved. `crates/llmtxt-core` is now the canonical Single Source of Truth (SSoT) for all portable primitives. `packages/llmtxt` is a thin WASM wrapper + TypeScript types. `apps/backend` imports only from the SDK — no more direct `node:crypto`, no more pure-TS re-implementations.
+All 22 violations from `docs/SSOT-AUDIT.md` resolved. `crates/llmtxt-core` is now the canonical Single Source of Truth (SSoT) for all portable primitives. `packages/llmtxt` is a thin WASM wrapper + TypeScript types. archived backend imports only from the SDK — no more direct `node:crypto`, no more pure-TS re-implementations.
 
 **Rust primitives added to `crates/llmtxt-core`** (WASM-exported via `packages/llmtxt`):
 - `crypto::sign_webhook_payload` (HMAC-SHA256 for webhook signing) — replaces backend `createHmac`
@@ -271,11 +274,11 @@ All 22 violations from `docs/SSOT-AUDIT.md` resolved. `crates/llmtxt-core` is no
 - `COLLECTION_EXPORT_SEPARATOR`, `API_KEY_PREFIX`, `API_KEY_LENGTH`, `API_KEY_DISPLAY_LENGTH`
 - `STATE_CHANGING_METHODS` (deduplicated from audit + csrf middleware)
 
-**Deleted**: `apps/backend/src/utils/sections.ts` (duplicate markdown parser, now canonical in `crates/llmtxt-core::disclosure::parse_markdown_sections`).
+**Deleted**: archived backend `sections.ts` (duplicate markdown parser, now canonical in `crates/llmtxt-core::disclosure::parse_markdown_sections`).
 
 ### Added — CI regression guard (T142)
 
-New ESLint rule in `apps/backend` bans:
+New ESLint rule in archived backend bans:
 - `createHash`, `createHmac` from `node:crypto` — use `@llmtxt` WASM primitives instead
 - `yjs`, `automerge` imports — CRDT work must use Yrs (Rust) via WASM
 

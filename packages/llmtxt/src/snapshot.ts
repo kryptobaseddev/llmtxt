@@ -6,7 +6,8 @@
  * Phase 3: Session continuity infrastructure.
  */
 
-import { compress, decompress } from './wasm.js';
+import { compress, decompressBounded } from './wasm.js';
+import { DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -79,8 +80,9 @@ export async function compressSnapshot(
 export async function decompressSnapshot(
   data: Buffer,
   expectedHash?: string,
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<string> {
-  const jsonStr = await decompress(data);
+  const jsonStr = await decompressBounded(data, maxLen);
 
   if (expectedHash) {
     const { createHash } = await import('node:crypto');
@@ -131,8 +133,9 @@ export async function compressSessionData(
 export async function decompressSessionData<T = Record<string, unknown>>(
   data: Buffer,
   expectedHash?: string,
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<T> {
-  const jsonStr = await decompressSnapshot(data, expectedHash);
+  const jsonStr = await decompressSnapshot(data, expectedHash, maxLen);
   return JSON.parse(jsonStr) as T;
 }
 

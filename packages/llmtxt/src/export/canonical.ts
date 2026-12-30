@@ -23,7 +23,7 @@
  * @module
  */
 
-import * as wasmModule from '../../wasm/llmtxt_core.js';
+import { core } from '../runtime.js';
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -88,7 +88,7 @@ function escapeYamlString(s: string): string {
  */
 export function canonicalFrontmatter(meta: FrontmatterMeta): string {
   // Delegate to WASM when the binding is available (post wasm-pack rebuild).
-  const mod = wasmModule as Record<string, unknown>;
+  const mod = core() as Record<string, unknown>;
   if (typeof mod['canonicalFrontmatter'] === 'function') {
     return (mod['canonicalFrontmatter'] as (json: string) => string)(
       JSON.stringify(meta),

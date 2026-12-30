@@ -4,14 +4,14 @@
  * All classification logic lives in Rust (SSoT: `crates/llmtxt-core/src/classify/`).
  * This module is a thin adapter responsible for:
  *   1. Input normalization (`string` | `Uint8Array` | `Buffer` → `Uint8Array`)
- *   2. Calling `wasmModule.classify_content_wasm(bytes)`
+ *   2. Calling `core().classify_content_wasm(bytes)`
  *   3. Parsing the JSON result
  *   4. Providing the backward-compat helper `detectFormatFromClassification`
  *
  * @module classify
  */
 
-import * as wasmModule from '../wasm/llmtxt_core.js';
+import { core } from './runtime.js';
 
 /**
  * Result of {@link classifyContent}.
@@ -97,7 +97,7 @@ export function classifyContent(input: string | Uint8Array | Buffer): Classifica
   }
 
   // Call WASM
-  const json = wasmModule.classify_content_wasm(bytes);
+  const json = core().classify_content_wasm(bytes);
 
   // Parse result
   let raw: Record<string, unknown>;
