@@ -23,6 +23,7 @@
  * All six functions are synchronous and pure (no side effects).
  */
 
+import type { Loro, LoroText } from "loro-crdt";
 import { core, loro } from "./runtime.js";
 import { withError } from "./wasm-error.js";
 
@@ -52,17 +53,44 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 	return packed;
 }
 
+// Loro objects stay in WASM memory until free(). A loop never lets the garbage
+// collector's finalizers run, so waiting for those runs out of memory. The text
+// handle keeps its document alive, so both have to go.
+function withText<T>(state: Uint8Array, run: (text: LoroText, doc: Loro) => T): T {
+	const doc = new (loro().Loro)();
+	let text: LoroText | undefined;
+	try {
+		if (state.length > 0) doc.import(state);
+		text = doc.getText("content");
+		return run(text, doc);
+	} finally {
+		text?.free();
+		doc.free();
+	}
+}
+
 // The committed WASM may predate the pending-import check. Never persist a
 // snapshot whose peer counters omit any operation, even if the blob decodes.
 function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
 	if (!bytes.length) throw new Error("Empty Loro merge result");
 	const { decodeImportBlobMeta } = loro();
-	const actual = decodeImportBlobMeta(bytes, true).partialEndVersionVector;
-	for (const input of inputs) {
-		const required = decodeImportBlobMeta(input, true).partialEndVersionVector;
-		if ((actual.compare(required) ?? -1) < 0) {
-			throw new Error("Incomplete Loro merge: missing base or pending updates");
+	const end = (blob: Uint8Array) => {
+		const meta = decodeImportBlobMeta(blob, true);
+		meta.partialStartVersionVector.free();
+		return meta.partialEndVersionVector;
+	};
+	const actual = end(bytes);
+	try {
+		for (const input of inputs) {
+			const required = end(input);
+			const order = actual.compare(required) ?? -1;
+			required.free();
+			if (order < 0) {
+				throw new Error("Incomplete Loro merge: missing base or pending updates");
+			}
 		}
+	} finally {
+		actual.free();
 	}
 	return Buffer.from(bytes);
 }
@@ -213,10 +241,7 @@ export function crdt_get_text(state: Buffer): string {
 	if (state.length === 0) {
 		return "";
 	}
-	const { Loro } = loro();
-	const doc = new Loro();
-	doc.import(new Uint8Array(state));
-	return doc.getText("content").toString();
+	return withText(new Uint8Array(state), (text) => text.toString());
 }
 
 // ── Helpers re-exported for test construction ────────────────────────────────
@@ -229,13 +254,11 @@ export function crdt_get_text(state: Buffer): string {
  * importing `loro-crdt` directly.
  */
 export function crdt_make_state(content: string): Buffer {
-	const { Loro } = loro();
-	const doc = new Loro();
-	const text = doc.getText("content");
-	text.insert(0, content);
-	doc.commit();
-	const snap = doc.export({ mode: "snapshot" });
-	return Buffer.from(snap);
+	return withText(new Uint8Array(), (text, doc) => {
+		text.insert(0, content);
+		doc.commit();
+		return Buffer.from(doc.export({ mode: "snapshot" }));
+	});
 }
 
 /**
@@ -252,20 +275,18 @@ export function crdt_make_incremental_update(
 	state: Buffer,
 	content: string,
 ): Buffer {
-	const { Loro } = loro();
-	const doc = new Loro();
-	if (state.length > 0) {
-		doc.import(new Uint8Array(state));
-	}
-	// Capture current version before change
-	const prevVersion = doc.version();
-	const text = doc.getText("content");
-	const currentLen = text.length;
-	text.insert(currentLen, content);
-	doc.commit();
-	// Export only the new operations since prevVersion
-	const update = doc.export({ mode: "update", from: prevVersion });
-	return Buffer.from(update);
+	return withText(new Uint8Array(state), (text, doc) => {
+		// Capture current version before change
+		const from = doc.version();
+		try {
+			text.insert(text.length, content);
+			doc.commit();
+			// Export only the new operations since then
+			return Buffer.from(doc.export({ mode: "update", from }));
+		} finally {
+			from.free();
+		}
+	});
 }
 
 /**
@@ -282,4 +303,55 @@ export function crdt_apply_to_local_doc(
 	update: Buffer,
 ): Buffer {
 	return crdt_apply_update(docState, update);
+}
+
+/** Scalar values are native Loro offsets. Browser selections count UTF-16 units. */
+export type CrdtIndexUnit = "scalar" | "utf8" | "utf16";
+
+/** Zero-based scalar offset and deletion length in the unchanged base text. */
+export type CrdtTextOp =
+	| { op: "insert"; index: number; text: string }
+	| { op: "delete"; index: number; length: number };
+
+// The WASM string encoder would silently replace isolated surrogates with U+FFFD.
+function validText(text: string): string {
+	if (/[\uD800-\uDFFF]/u.test(text)) throw new RangeError("Unpaired surrogate");
+	return text;
+}
+
+/**
+ * Convert a grapheme boundary between Unicode scalars, UTF-8 bytes and UTF-16 units.
+ * Convert both range endpoints before subtracting. Invalid boundaries throw.
+ */
+export function crdt_convert_text_index(
+	text: string,
+	index: number,
+	from: CrdtIndexUnit,
+	to: CrdtIndexUnit,
+): number {
+	return withError(() => core().crdt_convert_text_index(validText(text), index, from, to));
+}
+
+/**
+ * Compute a shortest insert/delete script over whole graphemes.
+ * Returns "too_large" if either input exceeds 4096 UTF-8 bytes.
+ * Use the exact text of the base snapshot as before, without normalization.
+ */
+export function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "too_large" {
+	if (before.length > 4096 || after.length > 4096) return "too_large";
+	return JSON.parse(withError(() => core().crdt_diff_text(validText(before), validText(after))));
+}
+
+/**
+ * Export one section's edits as an incremental Loro update against the base snapshot.
+ * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
+ * and tied inserts keep input order. Overlaps, partial graphemes and more than
+ * 10,000 operations throw.
+ */
+export function crdt_make_text_update(
+	state: Buffer,
+	operations: readonly CrdtTextOp[],
+): Buffer {
+	const json = JSON.stringify(operations);
+	return Buffer.from(withError(() => core().crdt_make_text_update(state, json)));
 }

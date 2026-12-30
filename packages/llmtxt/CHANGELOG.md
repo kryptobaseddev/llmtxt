@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decompressSnapshot`, `decompressSessionData` and the PostgreSQL export refuse content that expands beyond 128 MiB. The first two take a `maxLen` argument to change that. (T862)
 
 ### Fixed
+- `crdt_get_text`, `crdt_make_state`, `crdt_make_incremental_update` and `getSectionText` release their WebAssembly memory. Before, reading a large section a few hundred times in a loop could crash the process. (T870)
 - `decompress` reports an error for legacy zlib data that was cut off. Before, it returned the readable part as if it were the whole document. (T862)
 - Concurrent edits to one section are no longer dropped when they are merged without their base. `LocalBackend` applies replicated changes in one transaction, and mesh peers advance only after a matching signed receipt. (T856, #17)
 
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llmtxt/lmd/web` (experimental): the same functions for browsers and workers, loaded by an explicit `init`. `llmtxt/fixtures/lmd` holds versioned scan fixtures. (T857)
 - `llmtxt/pack` and `llmtxt/pack/web` (experimental): build, list, read, search and verify lossless packs. (T857)
 - `decompressBounded` and `zstdDecompressBytesBounded`: decompress with a maximum output size, so a small hostile input cannot fill memory. (T862)
+- `crdt_make_text_update`, `crdt_diff_text` and `crdt_convert_text_index` in `llmtxt/crdt-primitives`: insert and delete at a position in a shared section, so two people can edit the same paragraph. (T870)
 - `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
 
 ## [2026.5.15] - 2026-05-29

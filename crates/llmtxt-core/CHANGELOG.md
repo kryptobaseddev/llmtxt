@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Feature `crdt`: `crdt_make_text_update`, `crdt_diff_text` and `crdt_convert_text_index` for edits at a position. (T870)
 - `zstd_decompress_bounded`, `decompress_bytes_bounded` and `decompress_bounded` limit the output size. (T862)
 
 ### Fixed

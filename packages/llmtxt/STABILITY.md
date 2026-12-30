@@ -183,6 +183,34 @@ need direct control over CRDT state buffers.
 | `crdt_make_state` | function |
 | `crdt_make_incremental_update` | function |
 | `crdt_apply_to_local_doc` | function |
+| `CrdtTextOp` | type |
+| `CrdtIndexUnit` | type |
+| `crdt_make_text_update` | function |
+| `crdt_diff_text` | function |
+| `crdt_convert_text_index` | function |
+
+Each section has its own text CRDT. The host (Cleo) manages the document tree,
+including section moves and splits. `crdt_make_text_update(base, ops)` keeps
+the existing history. Each operation refers to the unchanged base text and
+uses zero-based Unicode scalar offsets, the native unit of Rust LoroText.
+Deletes cover `[index, index + length)`. Both endpoints must fall on extended
+grapheme boundaries. For browser selections, convert both endpoints with
+`crdt_convert_text_index(text, offset, "utf16", "scalar")` before subtracting.
+
+Concurrent inserts into an empty section keep both texts in deterministic
+CRDT order. There is no separator. Share an initialized snapshot when both
+editors should start with the same seed text.
+
+When the editor supplies only before and after text, call
+`crdt_diff_text(crdt_get_text(base), after)`. If either input exceeds 4096
+UTF-8 bytes, it returns `"too_large"` before running Myers. Retain the edit
+and supply positional editor operations directly. Otherwise, pass the
+returned array to `crdt_make_text_update(base, ops)`.
+The shortest script counts whole graphemes and preserves unchanged runs.
+One update takes at most 10,000 operations. Split a larger edit into several
+updates, each made against the state after the previous one.
+Apply the resulting update to the same base or a descendant. Missing history
+raises an error, so retain the update until its dependencies are available.
 
 ---
 

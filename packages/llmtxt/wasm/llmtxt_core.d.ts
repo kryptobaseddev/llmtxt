@@ -317,6 +317,10 @@ export function cosine_similarity_wasm(a_json: string, b_json: string): number;
  */
 export function crdt_apply_update(state: Uint8Array, update: Uint8Array): Uint8Array;
 
+export function crdt_convert_text_index(text: string, index: number, from: string, to: string): number;
+
+export function crdt_diff_text(before: string, after: string): string;
+
 /**
  * Compute the diff update between server state and a remote VersionVector.
  *
@@ -349,6 +353,8 @@ export function crdt_diff_update(state: Uint8Array, remote_sv: Uint8Array): Uint
  * A Loro snapshot blob, or empty vec if `state` is non-empty and corrupt.
  */
 export function crdt_encode_state_as_update(state: Uint8Array): Uint8Array;
+
+export function crdt_make_text_update(state: Uint8Array, operations: string): Uint8Array;
 
 /**
  * WASM-exported variant of [`crdt_merge_updates`].

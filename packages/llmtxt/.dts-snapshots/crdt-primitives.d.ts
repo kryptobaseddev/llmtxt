@@ -142,4 +142,34 @@ export declare function crdt_make_incremental_update(state: Buffer, content: str
  * @returns        - new full Loro snapshot bytes after applying the update.
  */
 export declare function crdt_apply_to_local_doc(docState: Buffer, update: Buffer): Buffer;
+/** Scalar values are native Loro offsets. Browser selections count UTF-16 units. */
+export type CrdtIndexUnit = "scalar" | "utf8" | "utf16";
+/** Zero-based scalar offset and deletion length in the unchanged base text. */
+export type CrdtTextOp = {
+    op: "insert";
+    index: number;
+    text: string;
+} | {
+    op: "delete";
+    index: number;
+    length: number;
+};
+/**
+ * Convert a grapheme boundary between Unicode scalars, UTF-8 bytes and UTF-16 units.
+ * Convert both range endpoints before subtracting. Invalid boundaries throw.
+ */
+export declare function crdt_convert_text_index(text: string, index: number, from: CrdtIndexUnit, to: CrdtIndexUnit): number;
+/**
+ * Compute a shortest insert/delete script over whole graphemes.
+ * Returns "too_large" if either input exceeds 4096 UTF-8 bytes.
+ * Use the exact text of the base snapshot as before, without normalization.
+ */
+export declare function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "too_large";
+/**
+ * Export one section's edits as an incremental Loro update against the base snapshot.
+ * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
+ * and tied inserts keep input order. Overlaps, partial graphemes and more than
+ * 10,000 operations throw.
+ */
+export declare function crdt_make_text_update(state: Buffer, operations: readonly CrdtTextOp[]): Buffer;
 //# sourceMappingURL=crdt-primitives.d.ts.map

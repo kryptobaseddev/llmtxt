@@ -832,6 +832,57 @@ function crdt_apply_update(state, update) {
 exports.crdt_apply_update = crdt_apply_update;
 
 /**
+ * @param {string} text
+ * @param {number} index
+ * @param {string} from
+ * @param {string} to
+ * @returns {number}
+ */
+function crdt_convert_text_index(text, index, from, to) {
+    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(from, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(to, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.crdt_convert_text_index(ptr0, len0, index, ptr1, len1, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+exports.crdt_convert_text_index = crdt_convert_text_index;
+
+/**
+ * @param {string} before
+ * @param {string} after
+ * @returns {string}
+ */
+function crdt_diff_text(before, after) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(before, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(after, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.crdt_diff_text(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+exports.crdt_diff_text = crdt_diff_text;
+
+/**
  * Compute the diff update between server state and a remote VersionVector.
  *
  * Sync step 2: given the server's full state and the client's VersionVector
@@ -886,6 +937,26 @@ function crdt_encode_state_as_update(state) {
     return v2;
 }
 exports.crdt_encode_state_as_update = crdt_encode_state_as_update;
+
+/**
+ * @param {Uint8Array} state
+ * @param {string} operations
+ * @returns {Uint8Array}
+ */
+function crdt_make_text_update(state, operations) {
+    const ptr0 = passArray8ToWasm0(state, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(operations, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.crdt_make_text_update(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+exports.crdt_make_text_update = crdt_make_text_update;
 
 /**
  * WASM-exported variant of [`crdt_merge_updates`].
