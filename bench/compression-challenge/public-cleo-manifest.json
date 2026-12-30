@@ -1,0 +1,7 @@
+{
+  "repo": "https://github.com/kryptobaseddev/cleo",
+  "pinned_commit": "91df3cd66bd5866ffc904d6a3838b40c77845f74",
+  "note": "Populated and enforced by .github/workflows/pack-benchmark.yml against freeze_git_history.py on a shallow-free clone pruned strictly to pinned_commit.",
+  "expected_objects": 10457,
+  "expected_raw_bytes": 661646386
+}

@@ -45,6 +45,13 @@ describe("compress / decompress (zstd, T752 + T754)", () => {
     assert.ok(bufStartsWithZstd(out), "output must start with zstd magic bytes");
   });
 
+  it("rejects unknown codec bytes", async () => {
+    await assert.rejects(
+      () => decompress(Buffer.from([0, 1, 2, 3, 4])),
+      /unknown compression codec|decompression failed/i,
+    );
+  });
+
   it("compress + decompress round-trip", async () => {
     const texts = [
       "",

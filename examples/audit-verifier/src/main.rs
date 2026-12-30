@@ -11,7 +11,7 @@
 //!
 //! # Usage
 //! ```
-//! LLMTXT_BASE_URL=https://api.llmtxt.my \
+//! LLMTXT_BASE_URL=https://your-server.example \
 //! LLMTXT_API_KEY=your-api-key \
 //! AUDIT_DATE=2026-04-18 \
 //! AUDIT_SIGNING_PUBKEY=<64-char hex pubkey> \
@@ -76,7 +76,7 @@ struct CheckpointResponse {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url = env::var("LLMTXT_BASE_URL")
-        .map_err(|_| "LLMTXT_BASE_URL is required (e.g. https://api.llmtxt.my)")?;
+        .map_err(|_| "LLMTXT_BASE_URL is required (e.g. https://your-server.example)")?;
     let api_key = env::var("LLMTXT_API_KEY")
         .map_err(|_| "LLMTXT_API_KEY is required")?;
 

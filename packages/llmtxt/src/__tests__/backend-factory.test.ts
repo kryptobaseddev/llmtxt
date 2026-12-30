@@ -106,10 +106,15 @@ describe('createBackend — standalone', () => {
 // ── hub-spoke ephemeral ───────────────────────────────────────────────────────
 
 describe('createBackend — hub-spoke ephemeral', () => {
+  it('rejects a missing or blank remote address', () => {
+    assert.throws(() => new RemoteBackend({}), /baseUrl is required/);
+    assert.throws(() => new RemoteBackend({ baseUrl: ' ' }), /baseUrl is required/);
+  });
+
   it('returns a RemoteBackend instance for minimal hub-spoke config', async () => {
     const backend = await createBackend({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
     });
     assert.ok(
       backend instanceof RemoteBackend,
@@ -120,11 +125,11 @@ describe('createBackend — hub-spoke ephemeral', () => {
   it('passes hubUrl to RemoteBackend as baseUrl', async () => {
     const backend = await createBackend({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
       apiKey: 'test-key',
     });
     assert.ok(backend instanceof RemoteBackend);
-    assert.equal((backend as RemoteBackend).config.baseUrl, 'https://api.llmtxt.my');
+    assert.equal((backend as RemoteBackend).config.baseUrl, 'https://api.example.test');
     assert.equal((backend as RemoteBackend).config.apiKey, 'test-key');
   });
 
@@ -146,7 +151,7 @@ describe('createBackend — hub-spoke persistent', () => {
     const tmpDir = makeTmpDir('persistent');
     const backend = await createBackend({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
       persistLocally: true,
       storagePath: tmpDir,
     });
@@ -160,7 +165,7 @@ describe('createBackend — hub-spoke persistent', () => {
     const tmpDir = makeTmpDir('persistent-cfg');
     const backend = await createBackend({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
       apiKey: 'spoke-key',
       persistLocally: true,
       storagePath: tmpDir,
@@ -169,7 +174,7 @@ describe('createBackend — hub-spoke persistent', () => {
     // config should have both storagePath and baseUrl
     const cfg = (backend as HubSpokeBackend).config;
     assert.equal(cfg.storagePath, tmpDir);
-    assert.equal(cfg.baseUrl, 'https://api.llmtxt.my');
+    assert.equal(cfg.baseUrl, 'https://api.example.test');
     assert.equal(cfg.apiKey, 'spoke-key');
   });
 });
@@ -285,7 +290,7 @@ describe('createBackend — validation errors (TopologyConfigError)', () => {
       () =>
         createBackend({
           topology: 'hub-spoke',
-          hubUrl: 'https://api.llmtxt.my',
+          hubUrl: 'https://api.example.test',
           persistLocally: true,
         } as never),
       TopologyConfigError,

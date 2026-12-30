@@ -41,7 +41,7 @@
 │  └───────────────────────────────────────────────────────────────┘  │
 │                                                                     │
 │  ┌───────────────────────────────────────────────────────────────┐  │
-│  │  llmtxt.my (web app)                                          │  │
+│  │  Archived web app                                             │  │
 │  │                                                               │  │
 │  │  ┌──────────┐  ┌──────────┐  ┌───────────────┐               │  │
 │  │  │ Fastify  │  │  Static  │  │  SSR Views    │               │  │
@@ -80,17 +80,17 @@
 
 ## API Design
 
-### Content Negotiation (llmtxt.my web app)
+### Content Negotiation (archived web app)
 
 `GET /{slug}` serves different content based on the client:
 - `Accept: text/plain` or agent UA -> raw content with `X-Token-Count` header
 - `Accept: text/html` or browser -> SSR HTML view
 - `/{slug}.json` / `/{slug}.md` / `/{slug}.txt` -> forced format
 
-### Host-Based Routing (llmtxt.my)
+### Host-Based Routing (archived deployment)
 
-- `api.llmtxt.my/*` -> `/api/*` (JSON API)
-- `llmtxt.my/*` -> static files + slug-based SSR
+- API host (for example, `https://your-server.example/*`) -> `/api/*` (JSON API)
+- Web host -> static files + slug-based SSR
 
 ### SignalDock API (canonical production API)
 
@@ -267,4 +267,4 @@ Both share:
 - **Platform**: Railway (auto-deploy on push to main)
 - **CI**: GitHub Actions (cargo test + clippy + fmt + tsc + versionguard)
 - **Registries**: npm (`llmtxt`), crates.io (`llmtxt-core`)
-- **Domains**: llmtxt.my (web app), api.signaldock.io (canonical API), api.clawmsgr.com (legacy)
+- **API domains**: api.signaldock.io (canonical API), api.clawmsgr.com (legacy)

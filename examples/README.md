@@ -32,7 +32,8 @@ No other packages are required.
 ## Quick start
 
 ```bash
-# 1. Set your API key
+# 1. Supply your compatible server and API key
+export LLMTXT_API_BASE=https://api.example.test
 export LLMTXT_API_KEY=sk-your-key-here
 
 # 2. Run the writer to create a document
@@ -68,8 +69,8 @@ All examples share the same env vars:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `LLMTXT_API_KEY` | Yes | — | Bearer token from https://llmtxt.my/settings |
-| `LLMTXT_API_BASE` | No | `https://api.llmtxt.my` | Override for local dev |
+| `LLMTXT_API_KEY` | Yes | — | Bearer token from your compatible server |
+| `LLMTXT_API_BASE` | Yes | — | URL of a compatible server |
 
 Copy `.env.example` to `.env` in each agent directory and fill in your key.
 

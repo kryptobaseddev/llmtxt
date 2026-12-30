@@ -16,14 +16,13 @@
  *
  * Usage (Node):
  *   import { watchDocument } from 'llmtxt';
- *   for await (const evt of watchDocument('https://api.llmtxt.my', 'abc123')) {
+ *   for await (const evt of watchDocument('https://api.example.test', 'abc123')) {
  *     console.log(evt.event_type, evt.payload);
  *   }
  *
  * Usage (Browser):
  *   Same API — `fetch` is available globally.
  *
- * SSOT note: event type names are owned by apps/backend/src/lib/document-events.ts.
  * This module is a pure consumer; it forwards whatever event_type the server sends.
  */
 
@@ -131,7 +130,7 @@ async function* parseSse(
 /**
  * Watch a document's event stream.
  *
- * @param baseUrl  Base URL of the llmtxt API, e.g. `https://api.llmtxt.my`.
+ * @param baseUrl  Base URL of the llmtxt API, e.g. `https://api.example.test`.
  * @param slug     Document slug.
  * @param options  Optional configuration (fromSeq, apiKey, maxReconnects, signal).
  */

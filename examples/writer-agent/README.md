@@ -16,13 +16,13 @@ keypair so the backend can verify authorship.
 ## Prerequisites
 
 - Node.js >= 22
-- An LLMtxt API key from https://llmtxt.my/settings
+- An LLMtxt API key from your compatible server
 
 ## Setup
 
 ```bash
-cp .env.example .env
-# Edit .env and set LLMTXT_API_KEY
+export LLMTXT_API_BASE=https://api.example.test
+export LLMTXT_API_KEY=your-api-key
 
 npm install
 ```
@@ -57,7 +57,7 @@ node index.js --slug my-existing-doc --section-id summary --content "Summary tex
 [writer-agent] Document is now in REVIEW state.
 
 [writer-agent] === Summary ===
-  Document  : https://api.llmtxt.my/api/v1/documents/aBcDeFg1
+  Document  : https://api.example.test/api/v1/documents/aBcDeFg1
   Section   : introduction
   Agent ID  : writer-agent-a1b2c3d4
   Pubkey    : a1b2c3d4e5f60718...

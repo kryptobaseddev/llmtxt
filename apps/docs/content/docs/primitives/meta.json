@@ -1,4 +1,0 @@
-{
-  "title": "Primitives",
-  "pages": ["index", "sdk", "identity", "blob", "events", "crdt", "transport", "similarity"]
-}

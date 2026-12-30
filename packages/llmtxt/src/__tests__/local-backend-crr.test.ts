@@ -27,8 +27,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
+import { crdt_get_text, crdt_make_incremental_update, crdt_make_state } from '../crdt-primitives.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -140,42 +143,12 @@ describe('LocalBackend.hasCRR — invalid crsqliteExtPath', () => {
 // ---------------------------------------------------------------------------
 
 describe('LocalBackend.hasCRR — package present (conditional)', () => {
-  it('hasCRR is true when @vlcn.io/crsqlite is installed and ext loads', async () => {
-    // Two-stage availability check:
-    // 1. Can the JS package be imported? (package installed)
-    // 2. Can the native .so extension actually load? (binary present for this platform)
-    // Both must be true to run the positive assertion. Either failure = graceful skip.
-
-    let packageAvailable = false;
-    try {
-      await import('@vlcn.io/crsqlite');
-      packageAvailable = true;
-    } catch {
-      // package not installed — skip
-    }
-
-    if (!packageAvailable) {
-      console.log(
-        '[SKIP] @vlcn.io/crsqlite not installed — skipping hasCRR=true assertion'
-      );
-      return;
-    }
-
+  it('hasCRR is true on the native CRR fixture', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
     const dir = tmpDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     try {
       await backend.open();
-
-      // The package JS is present but the native .so may be absent in this env
-      // (e.g. CI without the platform binary). hasCRR reflects actual load success.
-      if (!backend.hasCRR) {
-        console.log(
-          '[SKIP] @vlcn.io/crsqlite JS package present but native extension failed ' +
-          'to load (missing .so for this platform) — skipping hasCRR=true assertion'
-        );
-        return;
-      }
-
       assert.strictEqual(backend.hasCRR, true, 'hasCRR should be true when extension loads');
 
       // Verify basic operation still works with CRR enabled
@@ -206,22 +179,38 @@ describe('LocalBackend — DR-P2-04 crdt_state merge guard', () => {
     await cleanupBackend(backend, dir);
   });
 
-  it('applyCrdtUpdate persists state without throwing', async () => {
-    // Verify the CRDT update path functions correctly (basic smoke test).
-    // DR-P2-04 full proof (LWW disabled for crdt_state) is in P2.11.
+  it('commits concurrent edits and rejects malformed or pending updates without writing them', async () => {
     const doc = await backend.createDocument({ title: 'CRDT doc', createdBy: 'agent-a' });
-
-    const updateBytes = Buffer.from([1, 2, 3, 4]); // minimal fake update blob
-    const state = await backend.applyCrdtUpdate({
+    const apply = (blob: Buffer) => backend.applyCrdtUpdate({
       documentId: doc.id,
       sectionKey: 'intro',
-      updateBase64: updateBytes.toString('base64'),
+      updateBase64: blob.toString('base64'),
       agentId: 'agent-a',
     });
+    const base = crdt_make_state('base');
+    await apply(base);
+    await Promise.all([
+      apply(crdt_make_incremental_update(base, ' edit-A')),
+      apply(crdt_make_incremental_update(base, ' edit-B')),
+    ]);
+    const state = await backend.getCrdtState(doc.id, 'intro');
+    assert.ok(state);
+    const text = crdt_get_text(Buffer.from(state.snapshotBase64, 'base64'));
+    assert.match(text, /base/);
+    assert.match(text, /edit-A/);
+    assert.match(text, /edit-B/);
 
-    assert.strictEqual(state.documentId, doc.id);
-    assert.strictEqual(state.sectionKey, 'intro');
-    assert.ok(state.snapshotBase64.length > 0);
+    await assert.rejects(apply(Buffer.from([1, 2, 3, 4])));
+    await assert.rejects(apply(crdt_make_incremental_update(crdt_make_state('missing'), 'orphan')));
+    assert.equal((await backend.getCrdtState(doc.id, 'intro'))?.snapshotBase64, state.snapshotBase64);
+
+    const db = new DatabaseSync(path.join(dir, 'llmtxt.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS n FROM section_crdt_updates WHERE document_id = ?').get(doc.id);
+      assert.equal(row?.n, 3);
+    } finally {
+      db.close();
+    }
   });
 
   it('getCrdtState returns null for unknown section', async () => {

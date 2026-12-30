@@ -7,18 +7,16 @@
  * Test structure:
  *   1. Smoke: if cr-sqlite is absent, skip CRR-dependent sub-tests cleanly.
  *   2. Write phase: each of 5 peers writes 20 documents independently (100 total).
- *   3. Sync phase: 3 sync rounds (200 ms interval) via full SyncEngine + UnixSocket mesh.
+ *   3. Sync phase: 3 explicit sync rounds via full SyncEngine + UnixSocket mesh.
  *   4. Convergence: all 5 databases produce identical SHA-256 of sorted id::title rows.
  *   5. Reachability: every document written by any peer is reachable on all 5 peers.
  *   6. Stats: bytes-exchanged and sync-round counts are collected and printed.
  *   7. Chaos: peer 3 is stopped after writes, survivors sync, peer 3 restarts and re-syncs.
  *
  * Design notes:
- *   - Sync interval is 200 ms (not 5 s) so the test finishes well under 30 s.
- *   - Fake time is NOT used — the sync interval is just short.
+ *   - Trigger each round explicitly and wait for every receiver to finish applying it.
  *   - UnixSocket transport provides the actual socket layer (no HTTP server needed).
  *   - PeerRegistry is an in-memory stub (avoids file-based TTL and disk I/O race).
- *   - getChangesSince(0n) is used for all sync rounds (stateless convergence).
  *
  * Acceptance criteria (T421):
  *   [A1] 5 SyncEngine instances each backed by a separate LocalBackend write
@@ -39,6 +37,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 import { AgentIdentity } from '../identity.js';
 import { SyncEngine, type PeerInfo, type PeerRegistry } from '../mesh/sync-engine.js';
@@ -52,9 +51,7 @@ ed.hashes.sha512 = sha512;
 
 const PEER_COUNT = 5;
 const DOCS_PER_PEER = 20;
-const SYNC_INTERVAL_MS = 200;
 const SYNC_ROUNDS = 3;
-const ROUND_WAIT_MS = SYNC_INTERVAL_MS * 3; // wait enough for one full round
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -74,20 +71,6 @@ function sockPath(dir: string, idx: number): string {
   return path.join(dir, `peer-${idx}.sock`);
 }
 
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = tmpDir('probe');
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await b.open();
-    return b.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    try { await b.close(); } catch { /* ignore */ }
-    rmDir(dir);
-  }
-}
-
 /**
  * Compute SHA-256 fingerprint of all documents in a backend.
  * Sorted by id to produce a stable, order-independent hash.
@@ -101,9 +84,26 @@ async function fingerprint(backend: LocalBackend): Promise<string> {
   return crypto.createHash('sha256').update(sorted).digest('hex');
 }
 
-/** Wait for ms milliseconds. */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function syncRounds(nodes: PeerNode[], rounds: number): Promise<void> {
+  for (let round = 0; round < rounds; round++) {
+    // A successful socket send can precede verification and application by many ticks.
+    const received = nodes.map(node => new Promise<void>((resolve, reject) => {
+      const pending = new Set(nodes.filter(other => other !== node).map(other => other.agentId));
+      const timer = setTimeout(() => {
+        node.engine.off('applied', onApplied);
+        reject(new Error(`Peer ${node.idx} missing ${pending.size} deliveries in round ${round + 1}`));
+      }, 30_000);
+      function onApplied({ peerId }: { peerId: string }): void {
+        pending.delete(peerId);
+        if (pending.size) return;
+        clearTimeout(timer);
+        node.engine.off('applied', onApplied);
+        resolve();
+      }
+      node.engine.on('applied', onApplied);
+    }));
+    await Promise.all([...received, ...nodes.map(node => node.engine.syncNow())]);
+  }
 }
 
 /**
@@ -203,7 +203,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
     // Phase 2: create nodes (backend + transport + registry).
     for (let i = 0; i < PEER_COUNT; i++) {
       const dir = tmpDir(`peer${i}`);
-      const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+      const backend = crrBackend(dir);
       await backend.open();
 
       const sp = sockPath(sockDir, i);
@@ -249,7 +249,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
         transport: node.transport,
         discovery: node.registry,
         identity: identities[i]!,
-        syncIntervalMs: SYNC_INTERVAL_MS,
+        syncIntervalMs: 600_000, // Keep periodic sends outside these explicit rounds.
         maxPeerFailures: 10, // be tolerant during chaos test
       });
 
@@ -280,8 +280,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A1] Write phase ────────────────────────────────────────────────────────
 
-  it('[A1] each of 5 peers writes 20 documents independently (100 total before sync)', async () => {
-    if (!crSqliteAvail) return;
+  it('[A1] each of 5 peers writes 20 documents independently (100 total before sync)', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     for (let i = 0; i < PEER_COUNT; i++) {
       const node = peers[i]!;
@@ -306,14 +306,10 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A2] Sync convergence ───────────────────────────────────────────────────
 
-  it('[A2] after 3 sync rounds all 5 peers converge to 100 documents', async () => {
-    if (!crSqliteAvail) return;
+  it('[A2] after 3 sync rounds all 5 peers converge to 100 documents', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
-    // Allow SYNC_ROUNDS full sync cycles at SYNC_INTERVAL_MS each.
-    // Each cycle: all peers broadcast to all others; total mesh coverage
-    // requires O(diameter) rounds, which is 1 for a full mesh.
-    // We use 3 rounds for safety.
-    await sleep(ROUND_WAIT_MS * SYNC_ROUNDS);
+    await syncRounds(peers, SYNC_ROUNDS);
 
     const expectedDocs = PEER_COUNT * DOCS_PER_PEER;
 
@@ -329,8 +325,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A3] Hash convergence ───────────────────────────────────────────────────
 
-  it('[A3] all 5 databases produce identical SHA-256 of sorted id::title', async () => {
-    if (!crSqliteAvail) return;
+  it('[A3] all 5 databases produce identical SHA-256 of sorted id::title', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const fingerprints: string[] = [];
     for (let i = 0; i < PEER_COUNT; i++) {
@@ -349,8 +345,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A4] Reachability: every write is visible on every peer ────────────────
 
-  it('[A4] every document written by any peer is reachable on all 5 peers', async () => {
-    if (!crSqliteAvail) return;
+  it('[A4] every document written by any peer is reachable on all 5 peers', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Collect all expected titles.
     const expectedTitles = new Set<string>();
@@ -375,8 +371,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A5] Bytes-exchanged stats ─────────────────────────────────────────────
 
-  it('[A5] bytes-exchanged and sync-round stats are collected and non-zero', async () => {
-    if (!crSqliteAvail) return;
+  it('[A5] bytes-exchanged and sync-round stats are collected and non-zero', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     let totalSent = 0;
     let totalReceived = 0;
@@ -394,7 +390,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
     console.log(
       `  Total: sent=${totalSent} B, received=${totalReceived} B, ` +
-        `sync-interval=${SYNC_INTERVAL_MS} ms, rounds=${SYNC_ROUNDS}`
+        `rounds=${SYNC_ROUNDS}`
     );
 
     // At least some bytes must have been exchanged (each peer had local changes).
@@ -404,8 +400,8 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
   // ── [A6] Chaos: kill peer 3, survivors converge, peer 3 restarts ───────────
 
-  it('[A6] killing peer 3 does not corrupt peers 1,2,4,5; after restart peer 3 converges', async () => {
-    if (!crSqliteAvail) return;
+  it('[A6] killing peer 3 does not corrupt peers 1,2,4,5; after restart peer 3 converges', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     const victim = peers[3]!;
     const survivors = peers.filter((_, i) => i !== 3);
@@ -415,7 +411,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
     // Remove peer 3 from all survivor registries so they stop trying to sync to it.
     for (const s of survivors) {
-      s.registry.remove(victim.agentId);
+      s.registry.markInactive(victim.agentId);
     }
 
     // ── Chaos step 2: write 5 more docs from each survivor while peer 3 is down ─
@@ -432,7 +428,7 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
     }
 
     // ── Chaos step 3: allow survivors to sync among themselves ────────────
-    await sleep(ROUND_WAIT_MS * 2);
+    await syncRounds(survivors, 2);
 
     // Verify survivors converged (but peer 3 is still behind).
     const survivorDocs = PEER_COUNT * DOCS_PER_PEER + survivors.length * 5;
@@ -458,44 +454,10 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
 
     // ── Chaos step 4: restart peer 3 and re-add to mesh ──────────────────
 
-    // Create a fresh transport for peer 3 (old socket may be stale).
-    // We already have the fields needed for TransportIdentity — pass directly
-    // without wrapping in toTransportIdentity() which expects AgentIdentity.
-    const newTransport = new UnixSocketTransport({
-      identity: {
-        // Reconstruct identity from stored pk/sk on the existing node.
-        // We only have AgentIdentity — rebuild from the backend's peer node.
-        // The seed is stored in `victim.engine` indirectly via closure;
-        // instead we generate a fresh identity for the restart scenario,
-        // which simulates crash-recovery with a new transport instance.
-        // NOTE: In production the identity key is persisted to disk; here
-        // we reuse the identity from the node's engine by creating a proxy.
-        agentId: victim.agentId,
-        publicKey: new Uint8Array(Buffer.from(victim.agentId, 'hex').slice(0, 32)), // not used for auth in this restart
-        privateKey: new Uint8Array(32), // placeholder
-      } as TransportIdentity,
-      socketPath: victim.socketPath,
-    });
-
-    // Simpler: use a new AgentIdentity seed that matches the original agentId for
-    // convergence testing purposes. For the chaos test we only need that peer 3's
-    // *backend* syncs the chaos documents — identity continuity isn't required
-    // because we're testing cr-sqlite CRDT convergence, not auth.
-    //
-    // Approach: directly exchange changesets between peer 3's backend and a survivor
-    // using getChangesSince/applyChanges (bypassing transport/auth for the restart).
-    // This correctly tests DR-P3 §5.3 (CRDT convergence guarantee after partition heal).
-
-    // Get full changeset from survivor peer 0 (which has all docs).
-    const survivorBackend = survivors[0]!.backend;
-    const fullChangeset = await survivorBackend.getChangesSince(0n);
-
-    if (fullChangeset.length > 0) {
-      await victim.backend.applyChanges(fullChangeset);
-    }
-
-    // Wait for potential Loro merge async operations.
-    await sleep(100);
+    assert.equal((await victim.backend.listDocuments({ limit: 2000 })).items.length, PEER_COUNT * DOCS_PER_PEER);
+    await victim.engine.start();
+    for (const s of survivors) s.registry.setActive(victim.agentId);
+    await syncRounds(peers, 2);
 
     const victimList = await victim.backend.listDocuments({ limit: 2000 });
     assert.equal(
@@ -521,10 +483,6 @@ describe('T421: 5-peer mesh integration — convergence verified', () => {
   // ── Smoke (no cr-sqlite) ────────────────────────────────────────────────────
 
   it('no-CRR smoke: LocalBackend opens cleanly when cr-sqlite absent', async () => {
-    if (crSqliteAvail) {
-      // cr-sqlite IS available — skip this smoke path.
-      return;
-    }
     const dir = tmpDir('nocrr');
     const b = new LocalBackend({
       storagePath: dir,

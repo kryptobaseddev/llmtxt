@@ -1,27 +1,11 @@
 /**
  * PostgresBackend — Backend implementation backed by drizzle-orm/postgres-js.
  *
- * This is the server-side implementation used by apps/backend. It implements
- * the same Backend interface as LocalBackend (SQLite) so that the HTTP layer
- * in apps/backend becomes a thin adapter calling PostgresBackend methods.
- *
- * Architecture:
- *  - Uses drizzle-orm/postgres-js for all persistence.
- *  - Schema is imported dynamically at open() time from apps/backend/src/db/schema-pg.ts.
- *    (Cross-package static imports are prohibited — schema stays in apps/backend during migration.)
- *  - Async everywhere (postgres-js is fully async; no synchronous methods).
- *  - Transactions via db.transaction(async (tx) => { ... }).
- *
- * Implementation status:
- *  - T353.3: Scaffold only — open() and close() implemented; all domain
- *    methods are stubs that throw NotImplemented.
- *  - T353.4 (Wave A): Documents + Versions + Lifecycle implemented.
- *  - T353.5 (Wave B): Events + CRDT will be implemented.
- *  - T353.6 (Wave C): Leases + Presence + Scratchpad + A2A + BFT.
- *  - T353.7 (Wave D): Search + Collections + Cross-doc + Auth + Identity.
+ * The host supplies Drizzle tables via setSchema() and injects event,
+ * collaboration and blob adapters as needed. Install the optional
+ * postgres and drizzle-orm peers to use this backend.
  *
  * @see packages/llmtxt/src/core/backend.ts for the full interface definition.
- * @see docs/specs/T353-backend-coverage-map.md for the route→method mapping.
  *
  * @module
  */
@@ -125,19 +109,12 @@ async function getSdkHelpers() {
 
 // ── Wave A schema cache ───────────────────────────────────────────────────────
 //
-// The Postgres schema lives in apps/backend/src/db/schema-pg.ts. This package
-// cannot statically import it (monorepo boundary). We load it once at open()
-// and cache the table references here for all subsequent method calls.
-//
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SchemaCache = Record<string, any>;
 
 // ── Wave B injectable dependency types ───────────────────────────────────────
 //
-// apps/backend helpers that cannot be statically imported (monorepo boundary).
-// They are injected once at startup by postgres-backend-plugin.ts.
-
-/** Signature of apps/backend/src/lib/document-events.ts appendDocumentEvent. */
+/** Signature of appendDocumentEvent. */
 type AppendDocumentEventFn = (
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tx: any,
@@ -163,7 +140,7 @@ type AppendDocumentEventFn = (
   duplicated: boolean;
 }>;
 
-/** Signature of apps/backend/src/crdt/persistence.ts persistCrdtUpdate. */
+/** Signature of persistCrdtUpdate. */
 type PersistCrdtUpdateFn = (
   documentId: string,
   sectionId: string,
@@ -171,13 +148,13 @@ type PersistCrdtUpdateFn = (
   clientId: string
 ) => Promise<{ seq: bigint; newState: Buffer }>;
 
-/** Signature of apps/backend/src/crdt/persistence.ts loadSectionState. */
+/** Signature of loadSectionState. */
 type LoadSectionStateFn = (
   documentId: string,
   sectionId: string
 ) => Promise<{ crdtState: Buffer; clock: number; updatedAt: Date | null } | null>;
 
-/** Signature of apps/backend/src/realtime/redis-pubsub.ts subscribeCrdtUpdates. */
+/** Signature of subscribeCrdtUpdates. */
 type SubscribeCrdtUpdatesFn = (
   documentId: string,
   sectionId: string,
@@ -205,9 +182,8 @@ type CrdtStateVectorFn = (state: Buffer) => Buffer;
 
 // ── Wave C injectable dependency types ───────────────────────────────────────
 //
-// In-memory presence and scratchpad helpers — injected by postgres-backend-plugin.ts.
 
-/** Minimal PresenceRegistry interface matching apps/backend/src/presence/registry.ts. */
+/** Minimal PresenceRegistry interface. */
 interface PresenceRegistryLike {
   upsert(agentId: string, docId: string, section: string, cursorOffset?: number): void;
   expire(now?: number): void;
@@ -220,7 +196,7 @@ interface PresenceRegistryLike {
   remove?(agentId: string, docId: string): void;
 }
 
-/** Scratchpad publish function (apps/backend/src/lib/scratchpad.ts). */
+/** Scratchpad publish function. */
 type ScratchpadPublishFn = (
   slug: string,
   opts: {
@@ -296,9 +272,6 @@ export interface PostgresBackendConfig extends BackendConfig {
 /**
  * PostgresBackend — Backend implementation using drizzle-orm/postgres-js.
  *
- * Registers as `fastify.backendCore` via apps/backend/src/plugins/postgres-backend-plugin.ts.
- * All route handlers call `fastify.backendCore.*` instead of querying Drizzle directly.
- *
  * @example
  * ```ts
  * import { PostgresBackend } from 'llmtxt/pg';
@@ -307,6 +280,7 @@ export interface PostgresBackendConfig extends BackendConfig {
  *   connectionString: process.env.DATABASE_URL,
  * });
  * await backend.open();
+ * backend.setSchema(schema);
  * const doc = await backend.createDocument({ title: 'My Doc', createdBy: 'agent-1' });
  * await backend.close();
  * ```
@@ -329,7 +303,6 @@ export class PostgresBackend implements Backend {
   private _orm: Record<string, any> = {};
 
   // ── Wave B injectable dependencies ─────────────────────────────────────────
-  // These are injected by postgres-backend-plugin.ts after open().
   // All default to null; methods will throw NotImplemented until injected.
   private _appendDocumentEvent: AppendDocumentEventFn | null = null;
   private _persistCrdtUpdate: PersistCrdtUpdateFn | null = null;
@@ -350,8 +323,6 @@ export class PostgresBackend implements Backend {
   private _scratchpadSubscribe: ScratchpadSubscribeFn | null = null;
 
   // ── Blob injectable dependency ──────────────────────────────────────────────
-  // BlobPgAdapter lives in apps/backend (monorepo boundary: cannot static import).
-  // Injected by postgres-backend-plugin.ts after open() via setBlobAdapter().
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private _blobAdapter: any | null = null;
 
@@ -377,7 +348,7 @@ export class PostgresBackend implements Backend {
     const maxConnections = this.config.maxConnections ?? 10;
 
     // Dynamically import to avoid loading postgres-js in SQLite-only environments.
-    // `postgres` is a peer/optional dependency — installed by apps/backend, not by this package.
+    // `postgres` is a peer/optional dependency — installed by the host application.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const postgres = ((await import('postgres' as any)) as any).default;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -390,10 +361,6 @@ export class PostgresBackend implements Backend {
 
     this._db = drizzle({ client: this._sql });
 
-    // Load schema tables dynamically (monorepo boundary — schema lives in apps/backend).
-    // The schema path is resolved relative to this file at runtime; in the compiled
-    // output this resolves to apps/backend/src/db/schema-pg.js via NODE_PATH or symlink.
-    // During Wave A the schema is injected by the Fastify plugin via setSchema().
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const ormModule = (await import('drizzle-orm' as any)) as any;
     this._orm = {
@@ -416,9 +383,7 @@ export class PostgresBackend implements Backend {
   }
 
   /**
-   * Inject schema table references from the apps/backend side.
-   * Called by postgres-backend-plugin.ts after loading schema-pg.ts.
-   * This avoids cross-package static imports while keeping types intact.
+   * Inject the host application’s Drizzle tables before using document operations.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   setSchema(schema: SchemaCache): void {
@@ -427,11 +392,6 @@ export class PostgresBackend implements Backend {
 
   /**
    * Inject Wave B event-log and CRDT dependencies.
-   * Called by postgres-backend-plugin.ts after open().
-   *
-   * These dependencies live in apps/backend and cannot be statically imported
-   * from this package (monorepo boundary). Injecting them at plugin registration
-   * time keeps this class free of cross-package imports.
    */
   setWaveBDeps(deps: {
     appendDocumentEvent: AppendDocumentEventFn;
@@ -450,12 +410,7 @@ export class PostgresBackend implements Backend {
   }
 
   /**
-   * Inject the BlobPgAdapter from apps/backend (monorepo boundary).
-   * Called by postgres-backend-plugin.ts after open().
-   *
-   * The BlobPgAdapter cannot be statically imported from this package because it
-   * lives in apps/backend/src/storage/. Injecting it at plugin registration time
-   * keeps this class free of cross-package imports.
+   * Inject the host application’s blob storage adapter.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   setBlobAdapter(adapter: any): void {
@@ -464,7 +419,6 @@ export class PostgresBackend implements Backend {
 
   /**
    * Inject Wave C presence + scratchpad dependencies.
-   * Called by postgres-backend-plugin.ts after open().
    *
    * Presence is in-memory only (no PG persistence) — we delegate to the
    * shared presenceRegistry singleton. Scratchpad uses Redis Streams with
@@ -2062,16 +2016,12 @@ export class PostgresBackend implements Backend {
   // ── Search operations ─────────────────────────────────────────────────────
   // Wave D (T353.7) — implemented.
   //
-  // indexDocument: no-op stub. Embedding indexing is handled by apps/backend/src/jobs/embeddings.ts
-  // which runs as a background job outside the Backend interface. The interface method exists for
-  // LocalBackend parity; PostgresBackend does not duplicate the embedding pipeline here.
-  //
   // search: delegates to pgvector nearest-neighbour query (section_embeddings table).
   // Falls back gracefully when pgvector is not available.
 
   async indexDocument(_documentId: string, _content: string): Promise<void> {
     this._assertOpen();
-    // No-op: pgvector indexing is handled by apps/backend/src/jobs/embeddings.ts.
+    // No-op: the host application handles pgvector indexing.
     // PostgresBackend does not duplicate the ONNX embedding pipeline.
   }
 

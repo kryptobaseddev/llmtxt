@@ -1,0 +1,1058 @@
+//! Safe, verified, streaming/paged LTXP v2 [`PackReader`].
+//!
+//! Opens from a flat-file byte slice, owned flat buffer, random-access [`PackByteSource`],
+//! or SQL-backed [`PackTables`].
+//! - Streams block payloads on demand for flat packs (never copies all blocks into RAM at open).
+//! - Pages the object table and per-object slices on demand (never eagerly materializes all
+//!   `ObjectRow`s / slice vectors at open).
+//! - Validates every stage id and codec id against its registries (never guesses on unknown ids).
+//! - Verifies block SHA-256 on every block decompression and object SHA-256 on EVERY restored object.
+//! - Bounds working memory, decode caches (`max_cache_bytes`), and per-read block count (`max_blocks_per_read`).
+
+use crate::pack::chunk::ChunkRef;
+use crate::pack::codec::{CODEC_ZSTD_1, CodecRegistry};
+use crate::pack::error::{AllocBudget, Limits, PackError, sha256_bytes};
+use crate::pack::ids::{IdentDict, IdentifierRow, unescape_high_bytes};
+use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
+use crate::pack::search::VocabFreeHybridIndex;
+use crate::pack::stage::{STAGE_DERIVE_1, Source, StageRegistry};
+use crate::pack::tables::{
+    BlockMeta, BlockRow, ChunkLoc, OBJECT_PAGE_SIZE, ObjectRow, PackByteSource, PackTables,
+    PagedObjectTable, ReferenceRow, parse_flat_source,
+};
+use crate::pack::wrt::WrtDict;
+use memchr::memmem::Finder;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// A SHA-256-verified `(digest, raw_bytes)` object entry returned by batch reads.
+pub type VerifiedObject = ([u8; 32], Vec<u8>);
+
+pub(crate) enum BlockBackend {
+    InMemory(Vec<BlockRow>),
+    Flat {
+        source: Arc<dyn PackByteSource>,
+        metas: Vec<BlockMeta>,
+    },
+}
+
+impl BlockBackend {
+    pub fn len(&self) -> usize {
+        match self {
+            BlockBackend::InMemory(v) => v.len(),
+            BlockBackend::Flat { metas, .. } => metas.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn decompress_block(
+        &self,
+        block_id: u32,
+        codecs: &CodecRegistry,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<u8>, PackError> {
+        match self {
+            BlockBackend::InMemory(v) => {
+                let row = v
+                    .get(block_id as usize)
+                    .ok_or(PackError::OutOfRangeOrdinal("block_id"))?;
+                budget.charge(row.raw_len as usize, "max_decode_bytes")?;
+                let codec = codecs.get(&row.method)?;
+                let dec = codec.decompress(&row.data, row.raw_len as usize, limits)?;
+                if sha256_bytes(&dec) != row.sha256 {
+                    return Err(PackError::BlockDigestMismatch { block_id });
+                }
+                Ok(dec)
+            }
+            BlockBackend::Flat { source, metas } => {
+                let meta = metas
+                    .get(block_id as usize)
+                    .ok_or(PackError::OutOfRangeOrdinal("block_id"))?;
+                let clen = usize::try_from(meta.comp_len)
+                    .map_err(|_| PackError::AllocationLimitExceeded("block len"))?;
+                if clen > limits.max_block_raw_len.saturating_add(1 << 20)
+                    || (meta.raw_len as usize) > limits.max_block_raw_len
+                {
+                    return Err(PackError::AllocationLimitExceeded("block len"));
+                }
+                budget.charge(meta.raw_len as usize, "max_decode_bytes")?;
+                let mut comp = vec![0u8; clen];
+                source.read_exact_at(meta.offset, &mut comp)?;
+                let codec = codecs.get(&meta.method)?;
+                let dec = codec.decompress(&comp, meta.raw_len as usize, limits)?;
+                if sha256_bytes(&dec) != meta.sha256 {
+                    return Err(PackError::BlockDigestMismatch { block_id });
+                }
+                Ok(dec)
+            }
+        }
+    }
+}
+
+pub(crate) enum ObjectTableBackend {
+    InMemory(Vec<ObjectRow>),
+    Paged(PagedObjectTable),
+}
+
+impl ObjectTableBackend {
+    pub fn len(&self) -> usize {
+        match self {
+            ObjectTableBackend::InMemory(v) => v.len(),
+            ObjectTableBackend::Paged(p) => p.len(),
+        }
+    }
+
+    pub fn sha_at(&self, idx: usize) -> Option<[u8; 32]> {
+        match self {
+            ObjectTableBackend::InMemory(v) => v.get(idx).map(|o| o.sha256),
+            ObjectTableBackend::Paged(p) => p.sha_at(idx),
+        }
+    }
+
+    pub fn list_shas(&self) -> Vec<[u8; 32]> {
+        match self {
+            ObjectTableBackend::InMemory(v) => v.iter().map(|o| o.sha256).collect(),
+            ObjectTableBackend::Paged(p) => (0..p.len()).filter_map(|i| p.sha_at(i)).collect(),
+        }
+    }
+}
+
+/// Verified streaming/paged reader for LTXP v2 packs (pure bytes-in, bytes-out; zero I/O).
+pub struct PackReader {
+    pub(crate) pack_digest: [u8; 32],
+    pub(crate) blocks: BlockBackend,
+    pub(crate) chunks: Vec<ChunkLoc>,
+    pub(crate) objects: ObjectTableBackend,
+    pub(crate) manifest: Vec<ManifestRow>,
+    pub(crate) ref_graph: Vec<RefEdgeRow>,
+    pub(crate) references: Vec<ReferenceRow>,
+    pub(crate) meta: Vec<(String, Vec<u8>)>,
+    pub(crate) codecs: CodecRegistry,
+    pub(crate) stages: StageRegistry,
+    pub(crate) limits: Limits,
+    pub(crate) sha_to_obj: HashMap<[u8; 32], usize>,
+    pub(crate) obj_to_ref: HashMap<u32, usize>,
+    pub(crate) ext_groups: Vec<Vec<usize>>,
+    pub(crate) ident_dict: Option<IdentDict>,
+    pub(crate) wrt_dict: Option<WrtDict>,
+    pub(crate) has_ident_encoding: bool,
+    pub(crate) has_wrt_encoding: bool,
+    pub(crate) pack_search: Option<VocabFreeHybridIndex>,
+    pub(crate) ext_search: Option<VocabFreeHybridIndex>,
+    pub(crate) block_cache: HashMap<u32, Arc<[u8]>>,
+    pub(crate) block_cache_order: VecDeque<u32>,
+    pub(crate) block_cache_bytes: usize,
+    pub(crate) chunk_cache: HashMap<u32, Arc<[u8]>>,
+    pub(crate) chunk_cache_order: VecDeque<u32>,
+    pub(crate) chunk_cache_bytes: usize,
+    pub(crate) object_page_cache: HashMap<usize, (Arc<[ObjectRow]>, usize)>,
+    pub(crate) object_page_order: VecDeque<usize>,
+    pub(crate) object_page_bytes: usize,
+    pub(crate) ext_cache: HashMap<usize, Vec<u8>>,
+    pub(crate) blocks_decoded: usize,
+}
+
+impl PackReader {
+    /// Open and validate a flat-file LTXP v2 byte slice with default registries and limits.
+    pub fn from_flat(bytes: &[u8]) -> Result<Self, PackError> {
+        Self::from_flat_with(
+            bytes,
+            CodecRegistry::default(),
+            StageRegistry::default(),
+            Limits::default(),
+        )
+    }
+
+    /// Open and validate a flat-file LTXP v2 byte slice with custom registries and [`Limits`].
+    pub fn from_flat_with(
+        bytes: &[u8],
+        codecs: CodecRegistry,
+        stages: StageRegistry,
+        limits: Limits,
+    ) -> Result<Self, PackError> {
+        let source: Arc<dyn PackByteSource> = Arc::new(Arc::<[u8]>::from(bytes));
+        Self::from_flat_source_with(source, codecs, stages, limits)
+    }
+
+    /// Open and validate an owned flat-file `Vec<u8>` with zero extra copy of block payloads.
+    pub fn from_flat_owned(bytes: Vec<u8>) -> Result<Self, PackError> {
+        Self::from_flat_owned_with(
+            bytes,
+            CodecRegistry::default(),
+            StageRegistry::default(),
+            Limits::default(),
+        )
+    }
+
+    /// Open and validate an owned flat-file `Vec<u8>` with custom registries and [`Limits`].
+    pub fn from_flat_owned_with(
+        bytes: Vec<u8>,
+        codecs: CodecRegistry,
+        stages: StageRegistry,
+        limits: Limits,
+    ) -> Result<Self, PackError> {
+        let source: Arc<dyn PackByteSource> = Arc::new(bytes);
+        Self::from_flat_source_with(source, codecs, stages, limits)
+    }
+
+    /// Open and validate a flat-file LTXP v2 [`PackByteSource`] with default registries and limits.
+    pub fn from_flat_source(source: Arc<dyn PackByteSource>) -> Result<Self, PackError> {
+        Self::from_flat_source_with(
+            source,
+            CodecRegistry::default(),
+            StageRegistry::default(),
+            Limits::default(),
+        )
+    }
+
+    /// Open and validate a flat-file LTXP v2 [`PackByteSource`] with streaming block reads
+    /// and on-demand paged object/slice decoding.
+    pub fn from_flat_source_with(
+        source: Arc<dyn PackByteSource>,
+        codecs: CodecRegistry,
+        stages: StageRegistry,
+        limits: Limits,
+    ) -> Result<Self, PackError> {
+        let parsed = parse_flat_source(source.as_ref(), &codecs, &limits)?;
+        let blocks = BlockBackend::Flat {
+            source,
+            metas: parsed.blocks,
+        };
+        let objects = ObjectTableBackend::Paged(parsed.objects);
+        Self::assemble(
+            parsed.pack_digest,
+            blocks,
+            parsed.chunks,
+            objects,
+            parsed.sha_to_obj,
+            parsed.manifest,
+            parsed.identifiers,
+            parsed.ref_graph,
+            parsed.search_index,
+            parsed.references,
+            parsed.meta,
+            codecs,
+            stages,
+            limits,
+        )
+    }
+
+    /// Open and validate from SQL-loaded [`PackTables`] with default registries and limits.
+    pub fn from_tables(tables: PackTables) -> Result<Self, PackError> {
+        Self::from_tables_with(
+            tables,
+            CodecRegistry::default(),
+            StageRegistry::default(),
+            Limits::default(),
+        )
+    }
+
+    /// Open and validate from SQL-loaded [`PackTables`] with custom registries and [`Limits`].
+    pub fn from_tables_with(
+        tables: PackTables,
+        codecs: CodecRegistry,
+        stages: StageRegistry,
+        limits: Limits,
+    ) -> Result<Self, PackError> {
+        if tables.objects.len() > limits.max_objects {
+            return Err(PackError::AllocationLimitExceeded("objects"));
+        }
+        if tables.blocks.len() > limits.max_blocks {
+            return Err(PackError::AllocationLimitExceeded("blocks"));
+        }
+        if tables.chunks.len() > limits.max_chunks {
+            return Err(PackError::AllocationLimitExceeded("chunks"));
+        }
+
+        // Verify chunk bounds
+        for c in &tables.chunks {
+            let blk = tables
+                .blocks
+                .get(c.block_id as usize)
+                .ok_or(PackError::OutOfRangeOrdinal("chunk block_id"))?;
+            let end = c
+                .offset
+                .checked_add(c.len)
+                .ok_or(PackError::OutOfRangeOrdinal("chunk offset+len"))?;
+            if end > blk.raw_len {
+                return Err(PackError::OutOfRangeOrdinal("chunk exceeds block"));
+            }
+        }
+
+        let num_blocks = tables.blocks.len().max(1);
+        let mut sha_to_obj = HashMap::with_capacity(tables.objects.len());
+        for (i, o) in tables.objects.iter().enumerate() {
+            if o.slice_chunks.len() > limits.max_slices_per_object {
+                return Err(PackError::AllocationLimitExceeded("slices per object"));
+            }
+            sha_to_obj.insert(o.sha256, i);
+            if !o.stages.iter().any(|s| s == STAGE_DERIVE_1) && (o.block as usize) >= num_blocks {
+                return Err(PackError::OutOfRangeOrdinal("object primary block"));
+            }
+            for sl in &o.slice_chunks {
+                for cr in sl {
+                    match *cr {
+                        ChunkRef::Local(cid) => {
+                            if (cid as usize) >= tables.chunks.len() {
+                                return Err(PackError::OutOfRangeOrdinal("object chunk_id"));
+                            }
+                        }
+                        ChunkRef::BorrowedExternal { ext_obj_idx, .. } => {
+                            if (ext_obj_idx as usize) >= tables.references.len() {
+                                return Err(PackError::OutOfRangeOrdinal(
+                                    "object borrowed external ordinal",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let pack_digest = crate::pack::index_web::pack_digest(&tables);
+        Self::assemble(
+            pack_digest,
+            BlockBackend::InMemory(tables.blocks),
+            tables.chunks,
+            ObjectTableBackend::InMemory(tables.objects),
+            sha_to_obj,
+            tables.manifest,
+            tables.identifiers,
+            tables.ref_graph,
+            tables.search_index,
+            tables.references,
+            tables.meta,
+            codecs,
+            stages,
+            limits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        pack_digest: [u8; 32],
+        blocks: BlockBackend,
+        chunks: Vec<ChunkLoc>,
+        objects: ObjectTableBackend,
+        sha_to_obj: HashMap<[u8; 32], usize>,
+        manifest: Vec<ManifestRow>,
+        identifiers: Vec<IdentifierRow>,
+        ref_graph: Vec<RefEdgeRow>,
+        search_index: Vec<SearchIndexRow>,
+        references: Vec<ReferenceRow>,
+        meta: Vec<(String, Vec<u8>)>,
+        codecs: CodecRegistry,
+        stages: StageRegistry,
+        limits: Limits,
+    ) -> Result<Self, PackError> {
+        let n_objs = objects.len();
+        let mut obj_to_ref = HashMap::with_capacity(references.len());
+        let mut max_eg = 0usize;
+        for (ri, rf) in references.iter().enumerate() {
+            if (rf.obj_id as usize) >= n_objs {
+                return Err(PackError::OutOfRangeOrdinal("reference obj_id"));
+            }
+            obj_to_ref.insert(rf.obj_id, ri);
+            if rf.group_id as usize > max_eg {
+                max_eg = rf.group_id as usize;
+            }
+        }
+        let mut ext_groups: Vec<Vec<usize>> = if references.is_empty() {
+            Vec::new()
+        } else {
+            vec![Vec::new(); max_eg + 1]
+        };
+        for (ri, rf) in references.iter().enumerate() {
+            ext_groups[rf.group_id as usize].push(ri);
+        }
+
+        let meta_lookup = |key: &str| -> Option<&[u8]> {
+            meta.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_slice())
+        };
+
+        let (has_ident_encoding, has_wrt_encoding) = match meta_lookup("chunk_encoding") {
+            Some(b) if b.len() >= 2 => (b[0] != 0, b[1] != 0),
+            _ => (!identifiers.is_empty(), meta_lookup("wrt_dict").is_some()),
+        };
+
+        let ident_dict = if has_ident_encoding || !identifiers.is_empty() {
+            let all_shas = objects.list_shas();
+            Some(IdentDict::from_rows(&identifiers, &all_shas, &limits)?)
+        } else {
+            None
+        };
+
+        let wrt_dict = match meta_lookup("wrt_dict") {
+            Some(raw) => Some(WrtDict::deserialize(raw, &limits)?),
+            None => None,
+        };
+
+        let meta_codec_id = meta_lookup("meta_codec")
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or(CODEC_ZSTD_1);
+
+        let pack_search = match VocabFreeHybridIndex::from_rows(&search_index, "pack", &limits)? {
+            Some(idx) => Some(idx),
+            None => match meta_lookup("pack_search_index") {
+                Some(framed) => {
+                    let mc = codecs.get(meta_codec_id)?;
+                    let raw = decompress_framed_meta(mc, framed, &limits)?;
+                    Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
+                }
+                None => None,
+            },
+        };
+
+        let ext_search = match VocabFreeHybridIndex::from_rows(&search_index, "external", &limits)?
+        {
+            Some(idx) => Some(idx),
+            None => match meta_lookup("ext_search_index") {
+                Some(framed) => {
+                    let mc = codecs.get(meta_codec_id)?;
+                    let raw = decompress_framed_meta(mc, framed, &limits)?;
+                    Some(VocabFreeHybridIndex::deserialize(&raw, &limits)?)
+                }
+                None => None,
+            },
+        };
+
+        Ok(Self {
+            pack_digest,
+            blocks,
+            chunks,
+            objects,
+            manifest,
+            ref_graph,
+            references,
+            meta,
+            codecs,
+            stages,
+            limits,
+            sha_to_obj,
+            obj_to_ref,
+            ext_groups,
+            ident_dict,
+            wrt_dict,
+            has_ident_encoding,
+            has_wrt_encoding,
+            pack_search,
+            ext_search,
+            block_cache: HashMap::new(),
+            block_cache_order: VecDeque::new(),
+            block_cache_bytes: 0,
+            chunk_cache: HashMap::new(),
+            chunk_cache_order: VecDeque::new(),
+            chunk_cache_bytes: 0,
+            object_page_cache: HashMap::new(),
+            object_page_order: VecDeque::new(),
+            object_page_bytes: 0,
+            ext_cache: HashMap::new(),
+            blocks_decoded: 0,
+        })
+    }
+
+    /// Number of objects in this pack.
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Number of solid blocks in this pack.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Return the metadata/recipe [`ObjectRow`] for `sha256` (paged on demand for flat packs).
+    pub fn object_row(&mut self, sha256: &[u8; 32]) -> Result<ObjectRow, PackError> {
+        let idx = *self
+            .sha_to_obj
+            .get(sha256)
+            .ok_or(PackError::ObjectNotFound(*sha256))?;
+        let lim = self.limits;
+        self.load_object_row(idx, &lim, &mut AllocBudget::new(lim.max_decode_bytes))
+    }
+
+    /// Return all object SHA-256 digests in deterministic ordinal order.
+    pub fn list_objects(&self) -> Vec<[u8; 32]> {
+        self.objects.list_shas()
+    }
+
+    /// Total number of block decompressions performed by this reader (excluding cache hits).
+    pub fn blocks_decoded(&self) -> usize {
+        self.blocks_decoded
+    }
+
+    /// Total bytes currently held in the bounded block, chunk, and object-page caches.
+    pub fn cache_bytes(&self) -> usize {
+        self.block_cache_bytes + self.chunk_cache_bytes + self.object_page_bytes
+    }
+
+    /// Reset the block decompression counter and clear decode caches (for measuring cold reads).
+    pub fn reset_decode_cache(&mut self) {
+        self.block_cache.clear();
+        self.block_cache_order.clear();
+        self.block_cache_bytes = 0;
+        self.chunk_cache.clear();
+        self.chunk_cache_order.clear();
+        self.chunk_cache_bytes = 0;
+        self.object_page_cache.clear();
+        self.object_page_order.clear();
+        self.object_page_bytes = 0;
+        self.blocks_decoded = 0;
+    }
+
+    /// Look up a metadata entry by key.
+    pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
+        self.meta
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Canonical 32-byte digest of this pack (over everything indexed by [`crate::pack::IndexWeb`],
+    /// excluding any embedded `meta["index_web/1"]` entry).
+    pub fn pack_digest(&self) -> [u8; 32] {
+        self.pack_digest
+    }
+
+    /// Load and verify an embedded `meta["index_web/1"]` against this pack's canonical digest
+    /// and object table using this reader's [`Limits`].
+    ///
+    /// Returns `Ok(None)` when no embedded index is present, and
+    /// `Err(PackError::IndexDigestMismatch { .. })` when the embedded index does not match this pack.
+    pub fn load_index_web(&self) -> Result<Option<crate::pack::index_web::IndexWeb>, PackError> {
+        self.load_index_web_with_limits(&self.limits)
+    }
+
+    /// Load and verify an embedded `meta["index_web/1"]` against this pack's canonical digest
+    /// and object table under explicit `limits`.
+    pub fn load_index_web_with_limits(
+        &self,
+        limits: &Limits,
+    ) -> Result<Option<crate::pack::index_web::IndexWeb>, PackError> {
+        let Some(blob) = self.meta_get(crate::pack::index_web::INDEX_WEB_META_KEY) else {
+            return Ok(None);
+        };
+        let pack_shas = self.list_objects();
+        crate::pack::index_web::IndexWeb::decode_compact(
+            blob,
+            &self.pack_digest,
+            Some(&pack_shas),
+            limits,
+        )
+        .map(Some)
+    }
+
+    /// Load a single [`ObjectRow`] by ordinal, decoding its page on demand for flat packs.
+    pub(crate) fn load_object_row(
+        &mut self,
+        idx: usize,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<ObjectRow, PackError> {
+        match &self.objects {
+            ObjectTableBackend::InMemory(objs) => objs
+                .get(idx)
+                .cloned()
+                .ok_or(PackError::OutOfRangeOrdinal("object_id")),
+            ObjectTableBackend::Paged(_) => {
+                let page_id = idx / OBJECT_PAGE_SIZE;
+                let local = idx % OBJECT_PAGE_SIZE;
+                let page = self.get_object_page(page_id, limits, budget)?;
+                page.get(local)
+                    .cloned()
+                    .ok_or(PackError::OutOfRangeOrdinal("object_id"))
+            }
+        }
+    }
+
+    fn get_object_page(
+        &mut self,
+        page_id: usize,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Arc<[ObjectRow]>, PackError> {
+        if let Some((rows, _)) = self.object_page_cache.get(&page_id) {
+            return Ok(Arc::clone(rows));
+        }
+        let (rows_vec, est_bytes) = match &self.objects {
+            ObjectTableBackend::Paged(paged) => paged.decode_page(page_id, limits)?,
+            ObjectTableBackend::InMemory(_) => {
+                return Err(PackError::OutOfRangeOrdinal("object page"));
+            }
+        };
+        // A page too large to cache is decoded again for every object in it.
+        budget.charge(est_bytes, "max_decode_bytes")?;
+        let arc: Arc<[ObjectRow]> = Arc::from(rows_vec);
+        if est_bytes <= limits.max_cache_bytes {
+            self.evict_caches_for(est_bytes, limits.max_cache_bytes);
+            self.object_page_bytes += est_bytes;
+            self.object_page_order.push_back(page_id);
+            self.object_page_cache
+                .insert(page_id, (Arc::clone(&arc), est_bytes));
+        }
+        Ok(arc)
+    }
+
+    /// Retrieve and SHA-256-verify a single object by digest.
+    pub fn get(
+        &mut self,
+        sha256: &[u8; 32],
+        source: Option<&dyn Source>,
+    ) -> Result<Vec<u8>, PackError> {
+        let idx = *self
+            .sha_to_obj
+            .get(sha256)
+            .ok_or(PackError::ObjectNotFound(*sha256))?;
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
+        self.reconstruct_object_bounded(idx, source, &lim, &mut budget)
+    }
+
+    /// Retrieve and SHA-256-verify multiple objects, batching external source fetches.
+    pub fn get_many(
+        &mut self,
+        shas: &[[u8; 32]],
+        source: Option<&dyn Source>,
+    ) -> Result<Vec<VerifiedObject>, PackError> {
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
+        let mut obj_idxs = Vec::with_capacity(shas.len());
+        let mut needed_ext: Vec<usize> = Vec::new();
+        for sha in shas {
+            let idx = *self
+                .sha_to_obj
+                .get(sha)
+                .ok_or(PackError::ObjectNotFound(*sha))?;
+            obj_idxs.push(idx);
+            self.collect_needed_externals(idx, &mut needed_ext)?;
+        }
+        if !needed_ext.is_empty() {
+            self.prefetch_externals(&needed_ext, source)?;
+        }
+        let mut out = Vec::with_capacity(shas.len());
+        for (sha, idx) in shas.iter().zip(obj_idxs) {
+            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
+            out.push((*sha, bytes));
+        }
+        Ok(out)
+    }
+
+    /// Stream and SHA-256-verify every object in the pack one at a time in bounded memory.
+    pub fn for_each_object<F>(
+        &mut self,
+        source: Option<&dyn Source>,
+        mut f: F,
+    ) -> Result<(), PackError>
+    where
+        F: FnMut([u8; 32], Vec<u8>) -> Result<(), PackError>,
+    {
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
+        let n_refs = self.references.len();
+        if n_refs > 0 {
+            let all_ext: Vec<usize> = (0..n_refs).collect();
+            self.prefetch_externals(&all_ext, source)?;
+        }
+        let n_objs = self.objects.len();
+        for idx in 0..n_objs {
+            let sha = self
+                .objects
+                .sha_at(idx)
+                .ok_or(PackError::OutOfRangeOrdinal("object_id"))?;
+            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
+            f(sha, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Unpack and SHA-256-verify every object in the pack.
+    pub fn unpack_all(
+        &mut self,
+        source: Option<&dyn Source>,
+    ) -> Result<Vec<VerifiedObject>, PackError> {
+        let mut out = Vec::with_capacity(self.objects.len().min(65_536));
+        self.for_each_object(source, |sha, bytes| {
+            out.push((sha, bytes));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Exact literal substring search across ALL objects (both packed and external).
+    pub fn search(
+        &mut self,
+        literal: &[u8],
+        source: Option<&dyn Source>,
+    ) -> Result<Vec<[u8; 32]>, PackError> {
+        if literal.is_empty() {
+            let mut all = self.list_objects();
+            all.sort_unstable();
+            return Ok(all);
+        }
+        let mut budget = AllocBudget::new(self.limits.max_decode_bytes);
+        let finder = Finder::new(literal);
+        let mut hits: Vec<[u8; 32]> = Vec::new();
+        let lim = self.limits;
+
+        // 1. Packed objects via IdentDict fast-path + VocabFreeHybridIndex (paged scan!)
+        if !self.blocks.is_empty() {
+            let num_blocks = self.blocks.len();
+            let ident_mask = if num_blocks <= 64 {
+                self.ident_dict
+                    .as_ref()
+                    .and_then(|d| d.query_block_mask(literal))
+            } else {
+                None
+            };
+            let cand_blocks: Vec<u32> = match self.pack_search {
+                Some(ref sidx) => sidx.query_groups(literal, ident_mask),
+                None => match ident_mask {
+                    Some(m) if num_blocks <= 64 => (0..num_blocks as u32)
+                        .filter(|&g| ((m >> g) & 1) == 1)
+                        .collect(),
+                    _ => (0..num_blocks as u32).collect(),
+                },
+            };
+
+            let mut cand_block_mask = vec![false; num_blocks];
+            for b in cand_blocks {
+                if let Some(slot) = cand_block_mask.get_mut(b as usize) {
+                    *slot = true;
+                }
+            }
+
+            let mut chunk_hit_cache: HashMap<u32, bool> = HashMap::new();
+            let qlen = literal.len();
+            let edge_len = qlen.saturating_sub(1);
+            let mut seam_buf = Vec::with_capacity(qlen * 2);
+            let n_objs = self.objects.len();
+
+            for oi in 0..n_objs {
+                if self.obj_to_ref.contains_key(&(oi as u32)) {
+                    continue;
+                }
+                let obj = self.load_object_row(oi, &lim, &mut budget)?;
+                if obj.stages.iter().any(|s| s == STAGE_DERIVE_1) {
+                    continue;
+                }
+                if !cand_block_mask
+                    .get(obj.block as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                let has_unwrap = obj.unwrap_tree.is_some();
+                let has_borrow = obj.slice_chunks.iter().any(|sl| {
+                    sl.iter()
+                        .any(|c| matches!(c, ChunkRef::BorrowedExternal { .. }))
+                });
+                if has_unwrap || has_borrow {
+                    let full = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
+                    if finder.find(&full).is_some() {
+                        hits.push(obj.sha256);
+                    }
+                    continue;
+                }
+
+                let Some(sl) = obj.slice_chunks.first() else {
+                    continue;
+                };
+                self.stages.validate(&obj.stages)?;
+
+                let mut matched = false;
+                for cr in sl {
+                    if let ChunkRef::Local(cid) = *cr {
+                        if let Some(&h) = chunk_hit_cache.get(&cid) {
+                            if h {
+                                matched = true;
+                                break;
+                            }
+                        } else {
+                            let decoded = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
+                            let h = finder.find(&decoded).is_some();
+                            chunk_hit_cache.insert(cid, h);
+                            if h {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched && sl.len() >= 2 && edge_len > 0 {
+                    let mut tail: Vec<u8> = Vec::with_capacity(qlen);
+                    for cr in sl {
+                        if let ChunkRef::Local(cid) = *cr {
+                            let slice = self.get_decoded_chunk_bounded(cid, &lim, &mut budget)?;
+                            if !tail.is_empty() {
+                                seam_buf.clear();
+                                seam_buf.extend_from_slice(&tail);
+                                let take = edge_len.min(slice.len());
+                                seam_buf.extend_from_slice(&slice[..take]);
+                                if finder.find(&seam_buf).is_some() {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if slice.len() >= edge_len {
+                                tail.clear();
+                                tail.extend_from_slice(&slice[slice.len() - edge_len..]);
+                            } else {
+                                tail.extend_from_slice(&slice);
+                                if tail.len() > edge_len {
+                                    let drop_n = tail.len() - edge_len;
+                                    tail.drain(0..drop_n);
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched {
+                    hits.push(obj.sha256);
+                }
+            }
+        }
+
+        // 2. External objects via ext_search index (or full batched fetch if disabled)
+        if !self.references.is_empty() {
+            let cand_ext_groups: Vec<u32> = match self.ext_search {
+                Some(ref esidx) => esidx.query_groups(literal, None),
+                None => (0..self.ext_groups.len() as u32).collect(),
+            };
+            let mut cand_refs: Vec<usize> = Vec::new();
+            for g in cand_ext_groups {
+                if let Some(v) = self.ext_groups.get(g as usize) {
+                    cand_refs.extend_from_slice(v);
+                }
+            }
+            if !cand_refs.is_empty() {
+                self.prefetch_externals(&cand_refs, source)?;
+                for ri in cand_refs {
+                    let oid = self.references[ri].obj_id as usize;
+                    let expected_sha = self
+                        .objects
+                        .sha_at(oid)
+                        .ok_or(PackError::OutOfRangeOrdinal("reference obj_id"))?;
+                    let bytes = self.ext_cache.get(&ri).unwrap();
+                    if finder.find(bytes).is_some() {
+                        hits.push(expected_sha);
+                    }
+                }
+            }
+        }
+
+        hits.sort_unstable();
+        hits.dedup();
+        Ok(hits)
+    }
+
+    fn collect_needed_externals(
+        &mut self,
+        obj_idx: usize,
+        out: &mut Vec<usize>,
+    ) -> Result<(), PackError> {
+        if let Some(&ri) = self.obj_to_ref.get(&(obj_idx as u32)) {
+            out.push(ri);
+        }
+        let lim = self.limits;
+        let obj =
+            self.load_object_row(obj_idx, &lim, &mut AllocBudget::new(lim.max_decode_bytes))?;
+        for sl in &obj.slice_chunks {
+            for cr in sl {
+                if let ChunkRef::BorrowedExternal { ext_obj_idx, .. } = *cr {
+                    out.push(ext_obj_idx as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prefetch_externals(
+        &mut self,
+        ref_idxs: &[usize],
+        source: Option<&dyn Source>,
+    ) -> Result<(), PackError> {
+        let mut missing: Vec<usize> = ref_idxs
+            .iter()
+            .copied()
+            .filter(|ri| !self.ext_cache.contains_key(ri))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        let src = source.ok_or_else(|| {
+            let kind = self
+                .references
+                .get(missing[0])
+                .map(|r| r.kind.as_str().to_string())
+                .unwrap_or_else(|| "external".to_string());
+            PackError::ExternalSourceMissing { kind }
+        })?;
+
+        let mut reqs: Vec<(&str, &[u8])> = Vec::with_capacity(missing.len());
+        for &ri in &missing {
+            let rf: &ReferenceRow = self
+                .references
+                .get(ri)
+                .ok_or(PackError::OutOfRangeOrdinal("reference ordinal"))?;
+            reqs.push((rf.kind.as_str(), rf.locator.as_slice()));
+        }
+        let blobs = src.fetch_batch(&reqs)?;
+        if blobs.len() != missing.len() {
+            return Err(PackError::CorruptData(
+                "external Source::fetch_batch returned wrong count".into(),
+            ));
+        }
+
+        for (ri, blob) in missing.into_iter().zip(blobs) {
+            let oid = self.references[ri].obj_id as usize;
+            let expected = self
+                .objects
+                .sha_at(oid)
+                .ok_or(PackError::OutOfRangeOrdinal("reference obj_id"))?;
+            let actual = sha256_bytes(&blob);
+            if actual != expected {
+                return Err(PackError::ExternalDigestMismatch { expected, actual });
+            }
+            self.ext_cache.insert(ri, blob);
+        }
+        Ok(())
+    }
+
+    // Scans walk object pages in order, so older pages go first. The latest page
+    // goes last: every following object in the scan still needs it.
+    fn evict_caches_for(&mut self, incoming: usize, max_bytes: usize) {
+        while self.cache_bytes() + incoming > max_bytes {
+            if self.object_page_order.len() > 1 {
+                self.evict_object_page();
+            } else if let Some(old_cid) = self.chunk_cache_order.pop_front() {
+                if let Some(v) = self.chunk_cache.remove(&old_cid) {
+                    self.chunk_cache_bytes = self.chunk_cache_bytes.saturating_sub(v.len());
+                }
+            } else if let Some(old_bid) = self.block_cache_order.pop_front() {
+                if let Some(v) = self.block_cache.remove(&old_bid) {
+                    self.block_cache_bytes = self.block_cache_bytes.saturating_sub(v.len());
+                }
+            } else if !self.evict_object_page() {
+                break;
+            }
+        }
+    }
+
+    fn evict_object_page(&mut self) -> bool {
+        let Some(page_id) = self.object_page_order.pop_front() else {
+            return false;
+        };
+        if let Some((_, size)) = self.object_page_cache.remove(&page_id) {
+            self.object_page_bytes = self.object_page_bytes.saturating_sub(size);
+        }
+        true
+    }
+
+    pub(crate) fn get_block_bounded(
+        &mut self,
+        block_id: u32,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Arc<[u8]>, PackError> {
+        if let Some(cached) = self.block_cache.get(&block_id) {
+            return Ok(Arc::clone(cached));
+        }
+        let dec = self
+            .blocks
+            .decompress_block(block_id, &self.codecs, limits, budget)?;
+        self.blocks_decoded += 1;
+        let len = dec.len();
+        let arc: Arc<[u8]> = Arc::from(dec);
+        if len <= limits.max_cache_bytes {
+            self.evict_caches_for(len, limits.max_cache_bytes);
+            self.block_cache_bytes += len;
+            self.block_cache_order.push_back(block_id);
+            self.block_cache.insert(block_id, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    pub(crate) fn get_decoded_chunk_bounded(
+        &mut self,
+        cid: u32,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Arc<[u8]>, PackError> {
+        if let Some(cached) = self.chunk_cache.get(&cid) {
+            budget.charge(cached.len(), "max_decode_bytes")?;
+            return Ok(Arc::clone(cached));
+        }
+        let loc = *self
+            .chunks
+            .get(cid as usize)
+            .ok_or(PackError::OutOfRangeOrdinal("chunk_id"))?;
+        let blk = self.get_block_bounded(loc.block_id, limits, budget)?;
+        let start = loc.offset as usize;
+        let end = start
+            .checked_add(loc.len as usize)
+            .ok_or(PackError::OutOfRangeOrdinal("chunk range overflow"))?;
+        let raw_slice = blk
+            .get(start..end)
+            .ok_or(PackError::OutOfRangeOrdinal("chunk range out of block"))?;
+
+        let after_wrt: Vec<u8> = if self.has_wrt_encoding {
+            let wrt = self
+                .wrt_dict
+                .as_ref()
+                .ok_or(PackError::CorruptData("missing wrt_dict".into()))?;
+            wrt.decode(raw_slice, limits)?
+        } else {
+            raw_slice.to_vec()
+        };
+
+        let decoded: Vec<u8> = if self.has_ident_encoding {
+            let idict = self
+                .ident_dict
+                .as_ref()
+                .ok_or(PackError::CorruptData("missing ident_dict".into()))?;
+            idict.decode_chunk(&after_wrt, limits)?
+        } else if self.has_wrt_encoding {
+            unescape_high_bytes(&after_wrt, limits)?
+        } else {
+            after_wrt
+        };
+
+        let len = decoded.len();
+        budget.charge(len, "max_decode_bytes")?;
+        let arc: Arc<[u8]> = Arc::from(decoded);
+        if len <= limits.max_cache_bytes {
+            self.evict_caches_for(len, limits.max_cache_bytes);
+            self.chunk_cache_bytes += len;
+            self.chunk_cache_order.push_back(cid);
+            self.chunk_cache.insert(cid, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+}
+
+/// Decompress a 4-byte-raw-len-prefixed metadata blob through ANY registered [`BlockCodec`].
+fn decompress_framed_meta(
+    codec: &dyn crate::pack::codec::BlockCodec,
+    framed: &[u8],
+    limits: &Limits,
+) -> Result<Vec<u8>, PackError> {
+    if framed.len() < 4 {
+        return Err(PackError::Truncated);
+    }
+    let raw_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+    if raw_len > limits.max_table_len {
+        return Err(PackError::AllocationLimitExceeded("framed meta blob"));
+    }
+    codec.decompress(&framed[4..], raw_len, limits)
+}
