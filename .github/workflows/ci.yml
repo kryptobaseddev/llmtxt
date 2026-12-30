@@ -21,9 +21,9 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo clippy -- -D warnings
 
-      - name: Run tests
+      - name: Run tests including Loro CRDT regressions
         working-directory: crates/llmtxt-core
-        run: cargo test
+        run: cargo test --features crdt
 
       - name: Clippy (pack-full)
         working-directory: crates/llmtxt-core
@@ -153,6 +153,14 @@ jobs:
       - name: Typecheck
         working-directory: packages/llmtxt
         run: pnpm run typecheck
+
+      # The 0.16.3 postinstall uses JSON import assertions removed in Node 24.
+      - name: Verify pinned cr-sqlite for the SDK replication fixture
+        run: |
+          curl -fsSL --retry 3 https://github.com/vlcn-io/cr-sqlite/releases/download/v0.16.3/crsqlite-linux-x86_64.zip -o "$RUNNER_TEMP/crsqlite.zip"
+          echo "8f6fd31a2be2ba8c3101aad067a504a2e63c8e9b51cc4ace786009c02e7ecbae  $RUNNER_TEMP/crsqlite.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/crsqlite.zip" crsqlite.so > "$RUNNER_TEMP/crsqlite.so"
+          echo "CRSQLITE_TEST_PATH=$RUNNER_TEMP/crsqlite.so" >> "$GITHUB_ENV"
 
       - name: SDK contract tests (LocalBackend + PostgresBackend)
         # DATABASE_URL_PG is set above via job-level env so both backends run.

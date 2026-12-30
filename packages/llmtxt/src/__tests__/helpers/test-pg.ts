@@ -226,11 +226,6 @@ function subscribeCrdtUpdatesStub(
   return () => { /* no-op */ };
 }
 
-function crdtStateVectorStub(state: Buffer): Buffer {
-  // Return first 8 bytes as a minimal state vector placeholder
-  return state.slice(0, Math.min(8, state.length));
-}
-
 // ── Minimal in-memory event bus stub ──────────────────────────────────────
 
 class StubEventBus {
@@ -1034,7 +1029,7 @@ export async function createPgBackend(): Promise<PgBackendHandle> {
     loadSectionState: loadSectionStateStub,
     subscribeCrdtUpdates: subscribeCrdtUpdatesStub,
     eventBus: new StubEventBus(),
-    crdtStateVector: crdtStateVectorStub,
+    crdtStateVector: (await import('../../crdt-primitives.js')).crdt_state_vector,
   });
 
   // Inject Wave C stub deps

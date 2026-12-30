@@ -304,6 +304,27 @@ describe("subscribeSection (Loro WS protocol)", () => {
 		assert.notEqual(frame[0], 0x00, "must NOT send legacy 0x00 Yjs frame");
 	});
 
+	it("answers the server vector with only the missing operations", () => {
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
+		const ws = getMockWs();
+		ws.simulateOpen();
+		const server = new Loro();
+		const base = makeLoroSnapshot("base");
+		server.import(base);
+		ws.simulateMessage(framed(MSG_UPDATE, base).buffer as ArrayBuffer);
+		const request = () => ws.simulateMessage(
+			framed(MSG_SYNC_STEP_1, server.oplogVersion().encode()).buffer as ArrayBuffer,
+		);
+		request();
+		assert.equal(ws.sentFrames.length, 1, "no empty sync response");
+		ws.simulateMessage(framed(MSG_UPDATE, makeLoroUpdate(base, " missing")).buffer as ArrayBuffer);
+		request();
+		const reply = ws.sentFrames[1];
+		assert.equal(reply[0], MSG_SYNC_STEP_2);
+		server.import(reply.subarray(1));
+		assert.equal(server.getText("content").toString(), "base missing");
+	});
+
 	it("SyncStep1 payload is non-empty Loro VersionVector bytes", () => {
 		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		getMockWs().simulateOpen();

@@ -127,7 +127,7 @@ const __dirname = path.dirname(__filename);
 const MIGRATIONS_PATH = path.join(__dirname, 'migrations');
 
 // ── Lazy CRDT primitives cache ─────────────────────────────────
-// Loaded on first applyCrdtUpdate call; avoids circular import at module init.
+// Optional on read only. Writes require the checked WASM primitives.
 // Safe to cache: crdt-primitives module is stateless (pure functions).
 let _crdtPrimitivesCache: typeof import('../crdt-primitives.js') | null = null;
 async function _loadCrdtPrimitives(): Promise<typeof import('../crdt-primitives.js') | null> {
@@ -1095,76 +1095,33 @@ export class LocalBackend implements Backend {
     agentId: string;
   }): Promise<CrdtState> {
     this._assertOpen();
+    const { crdt_apply_update, crdt_state_vector } = await import('../crdt-primitives.js');
     const now = Date.now();
-    const id = newId();
-
-    // Get current clock for seq
-    const currentState = this.db
-      .select()
-      .from(sectionCrdtStates)
-      .where(
-        and(
-          eq(sectionCrdtStates.documentId, params.documentId),
-          eq(sectionCrdtStates.sectionId, params.sectionKey)
-        )
-      )
-      .get();
-    const seq = (currentState?.clock ?? 0) + 1;
-
-    // Persist raw update
     const updateBlob = Buffer.from(params.updateBase64, 'base64');
-    this.db.insert(sectionCrdtUpdates).values({
-      id,
-      documentId: params.documentId,
-      sectionId: params.sectionKey,
-      updateBlob,
-      clientId: params.agentId,
-      seq,
-      createdAt: now,
-    }).run();
+    const key = { documentId: params.documentId, sectionId: params.sectionKey };
 
-    // Merge update into existing snapshot via Loro CRDT primitives (SSoT: crdt-primitives).
-    // crdt_apply_update is idempotent — applying same update twice yields same result.
-    // Uses a lazy async import that is safe since applyCrdtUpdate is already async.
-    // Falls back to raw update blob if WASM is unavailable or if the update bytes
-    // are not valid Loro binary (graceful degradation — no crash).
-    const existingState = currentState?.crdtState as Buffer | null;
-    let newState: Buffer;
-    {
-      const crdtPrimitives = await _loadCrdtPrimitives();
-      if (crdtPrimitives !== null) {
-        try {
-          const merged = crdtPrimitives.crdt_apply_update(
-            existingState ?? Buffer.alloc(0),
-            updateBlob,
-          );
-          // If WASM returns empty bytes, fall back to raw update blob to avoid
-          // corrupting state with an empty buffer.
-          newState = merged.length > 0 ? merged : updateBlob;
-        } catch {
-          // Invalid Loro bytes (e.g. test fixtures using raw binary) — degrade gracefully.
-          newState = updateBlob;
-        }
-      } else {
-        newState = updateBlob;
-      }
-    }
+    const { newState, svBase64 } = this.db.transaction((tx) => {
+      const current = tx.select().from(sectionCrdtStates).where(and(
+        eq(sectionCrdtStates.documentId, key.documentId),
+        eq(sectionCrdtStates.sectionId, key.sectionId),
+      )).get();
+      const seq = (current?.clock ?? 0) + 1;
+      const base = current ? current.crdtState : Buffer.alloc(0);
+      if (!Buffer.isBuffer(base)) throw new Error('Invalid local CRDT state');
+      const newState = crdt_apply_update(base, updateBlob);
+      const svBase64 = crdt_state_vector(newState).toString('base64');
 
-    // Upsert state
-    this.db
-      .insert(sectionCrdtStates)
-      .values({
-        documentId: params.documentId,
-        sectionId: params.sectionKey,
-        clock: seq,
-        updatedAt: now,
-        crdtState: newState,
-      })
-      .onConflictDoUpdate({
+      tx.insert(sectionCrdtUpdates).values({
+        ...key, id: newId(), updateBlob, clientId: params.agentId, seq, createdAt: now,
+      }).run();
+
+      const state = { clock: seq, updatedAt: now, crdtState: newState };
+      tx.insert(sectionCrdtStates).values({ ...key, ...state }).onConflictDoUpdate({
         target: [sectionCrdtStates.documentId, sectionCrdtStates.sectionId],
-        set: { clock: seq, updatedAt: now, crdtState: newState },
-      })
-      .run();
+        set: state,
+      }).run();
+      return { newState, svBase64 };
+    }, { behavior: 'immediate' });
 
     const crdtUpdate: CrdtUpdate = {
       documentId: params.documentId,
@@ -1176,21 +1133,6 @@ export class LocalBackend implements Backend {
 
     // Emit to subscribers
     this.bus.emit(`crdt:${params.documentId}:${params.sectionKey}`, crdtUpdate);
-
-    // Compute Loro VersionVector for stateVectorBase64 field.
-    // Fault-tolerant: if newState is not valid Loro binary (e.g. test fixtures),
-    // crdt_state_vector will throw — we fall back to snapshot bytes.
-    const crdtPrimitivesForSv = await _loadCrdtPrimitives();
-    let svBase64: string;
-    if (crdtPrimitivesForSv) {
-      try {
-        svBase64 = crdtPrimitivesForSv.crdt_state_vector(newState).toString('base64');
-      } catch {
-        svBase64 = newState.toString('base64');
-      }
-    } else {
-      svBase64 = newState.toString('base64');
-    }
 
     return {
       documentId: params.documentId,
@@ -1910,7 +1852,9 @@ export class LocalBackend implements Backend {
     // onto CrSqliteChangeRow downstream, so bridge through unknown (parity with the
     // prior cast — no behavioural change).
     const rows = this.rawDb
-      .prepare('SELECT * FROM crsql_changes WHERE db_version > ?')
+      .prepare(`SELECT "table" AS tableName, pk, cid, val, col_version AS colVersion,
+                       db_version AS dbVersion, site_id AS siteId, cl, seq
+                FROM crsql_changes WHERE db_version > ?`)
       .all(dbVersion.toString()) as unknown as CrSqliteChangeRow[];
 
     return serializeChangeset(rows);
@@ -1921,11 +1865,8 @@ export class LocalBackend implements Backend {
    *
    * Steps (all in a single synchronous transaction via BEGIN/COMMIT):
    *  1. Deserialize the changeset from Uint8Array wire format.
-   *  2. INSERT each row into crsql_changes (cr-sqlite applies LWW for all
-   *     relational columns).
-   *  3. Post-process rows where the table is `section_crdt_states` and the
-   *     column is `crdt_state`: fetch local blob, merge via crdt_merge_updates,
-   *     write merged result back. (DR-P2-04 MANDATORY — not LWW.)
+   *  2. Merge incoming CRDT blobs with local state before cr-sqlite can replace it.
+   *  3. Apply relational rows to crsql_changes and restore verified merges (DR-P2-04).
    *  4. Recompute documents.version_count for any document_id seen in the
    *     changeset (spec §6 of P2-crr-column-strategy.md).
    *  5. Return SELECT crsql_db_version() as bigint.
@@ -1933,8 +1874,7 @@ export class LocalBackend implements Backend {
    * Idempotent: cr-sqlite guarantees idempotency for relational columns; the
    * Loro merge is also idempotent (CRDT property).
    *
-   * Invalid crdt_state blob in the changeset: logs a warning and retains the
-   * local blob rather than corrupting the transaction.
+   * Invalid or incomplete CRDT updates abort the transaction so peers can retry.
    *
    * @throws CrSqliteNotLoadedError when hasCRR is false.
    * @returns New local db_version after applying.
@@ -1959,13 +1899,7 @@ export class LocalBackend implements Backend {
     // version_count (spec §6 of P2-crr-column-strategy.md).
     const affectedDocIds = new Set<string>();
 
-    // Track section_crdt_states rows needing Loro merge (DR-P2-04).
-    // Structure: { documentId, sectionId, incomingBlob }
-    const crdtStateUpdates: Array<{
-      documentId: string;
-      sectionId: string;
-      incomingBlob: Buffer;
-    }> = [];
+    const sections = new Map<string, { pk: Buffer; updates: Buffer[] }>();
 
     // Identify crdt_state rows before applying (pre-scan the incoming changeset).
     for (const row of rows) {
@@ -1974,31 +1908,42 @@ export class LocalBackend implements Backend {
         const docId = typeof row.pk === 'string' ? row.pk : String(row.pk);
         affectedDocIds.add(docId);
       }
-      if (row.tableName === 'versions' && row.documentId !== null) {
+      if (row.tableName === 'versions' && row.documentId != null) {
         const docId = typeof row.documentId === 'string'
           ? row.documentId
           : String(row.documentId);
         affectedDocIds.add(docId);
       }
-      if (row.tableName === 'section_crdt_states' && row.crdtStateBlob !== null) {
-        // DR-P2-04: this column MUST use Loro merge — capture incoming blob.
-        const incoming = row.crdtStateBlob instanceof Buffer
-          ? row.crdtStateBlob
-          : Buffer.from(row.crdtStateBlob as Uint8Array);
-        crdtStateUpdates.push({
-          documentId: String(row.documentId ?? row.pk ?? ''),
-          sectionId: String(row.sectionId ?? ''),
-          incomingBlob: incoming,
-        });
+      if (row.tableName === 'section_crdt_states' && row.cid === 'crdt_state') {
+        if (!Buffer.isBuffer(row.pk) || !Buffer.isBuffer(row.val)) {
+          throw new Error('Invalid CRDT changeset key or blob');
+        }
+        const key = row.pk.toString('hex');
+        const section = sections.get(key);
+        if (section) section.updates.push(row.val);
+        else sections.set(key, { pk: row.pk, updates: [row.val] });
       }
     }
 
-    // Execute everything in a single synchronous transaction.
-    // node:sqlite has no .transaction() wrapper — use explicit BEGIN/COMMIT,
-    // rolling back on any error to preserve the all-or-nothing semantics that
-    // better-sqlite3's .transaction() provided.
+    const primitives = sections.size ? await import('../crdt-primitives.js') : null;
     const applyTx = (): bigint => {
-      // Step 2: Insert rows into crsql_changes.
+      // cr-sqlite uses a packed composite key. Capture the local state before LWW.
+      const merged = new Map<Buffer, Buffer>();
+      if (primitives) {
+        const read = this.rawDb.prepare(
+          'SELECT crdt_state FROM section_crdt_states WHERE crsql_pack_columns(document_id, section_id) = ?'
+        );
+        for (const { pk, updates } of sections.values()) {
+          const local = read.get(pk)?.crdt_state;
+          if (local !== undefined && !(local instanceof Uint8Array)) {
+            throw new Error('Invalid local CRDT state');
+          }
+          const base = local && Buffer.from(local);
+          merged.set(pk, primitives.crdt_merge_updates(updates, base));
+        }
+      }
+
+      // Apply the relational changes.
       const insertStmt = this.rawDb.prepare(
         'INSERT INTO crsql_changes ' +
         '("table", "pk", "cid", "val", "col_version", "db_version", "site_id", "cl", "seq") ' +
@@ -2018,66 +1963,13 @@ export class LocalBackend implements Backend {
         );
       }
 
-      // Step 3: DR-P2-04 — Loro merge for section_crdt_states.crdt_state.
-      if (crdtStateUpdates.length > 0) {
-        // Lazy import of crdt_merge_updates (sync function, no await needed).
-        // We require the module synchronously since the BEGIN/COMMIT transaction
-        // MUST NOT be async. The module is pre-loaded by the time we reach here
-        // because crdt-primitives is a plain CJS-compatible module.
-        let mergeFn: ((updates: Buffer[]) => Buffer) | null = null;
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-var-requires
-          const crdtPrimitives = require('../crdt-primitives.js') as typeof import('../crdt-primitives.js');
-          mergeFn = crdtPrimitives.crdt_merge_updates;
-        } catch {
-          // WASM not available — fallback: keep local blob (safe, no corruption).
-          console.warn(
-            '[LocalBackend] applyChanges: crdt-primitives WASM unavailable — ' +
-            'crdt_state Loro merge skipped; local blob retained (no corruption).'
-          );
-        }
-
-        if (mergeFn !== null) {
-          const fetchLocalStmt = this.rawDb.prepare(
-            'SELECT crdt_state FROM section_crdt_states ' +
-            'WHERE document_id = ? AND section_id = ?'
-          );
-          const writeBackStmt = this.rawDb.prepare(
-            'UPDATE section_crdt_states SET crdt_state = ? ' +
-            'WHERE document_id = ? AND section_id = ?'
-          );
-
-          for (const update of crdtStateUpdates) {
-            const localRow = fetchLocalStmt.get(
-              update.documentId,
-              update.sectionId
-            ) as { crdt_state: Buffer | null } | undefined;
-
-            const localBlob: Buffer | null = localRow?.crdt_state ?? null;
-
-            if (localBlob === null || localBlob.length === 0) {
-              // No local state — incoming blob wins (no merge needed).
-              writeBackStmt.run(update.incomingBlob, update.documentId, update.sectionId);
-              continue;
-            }
-
-            let mergedBlob: Buffer;
-            try {
-              mergedBlob = mergeFn([localBlob, update.incomingBlob]);
-            } catch (err) {
-              // Invalid incoming blob — log warning and keep local blob.
-              // Per T405 acceptance criterion: "logs a warning and reverts only
-              // the blob column to local state (does not corrupt entire transaction)."
-              console.warn(
-                '[LocalBackend] applyChanges: Loro merge failed for ' +
-                `section_crdt_states(${update.documentId}, ${update.sectionId}) — ` +
-                `retaining local blob. Error: ${(err as Error).message}`
-              );
-              writeBackStmt.run(localBlob, update.documentId, update.sectionId);
-              continue;
-            }
-
-            writeBackStmt.run(mergedBlob, update.documentId, update.sectionId);
+      if (merged.size) {
+        const write = this.rawDb.prepare(
+          'UPDATE section_crdt_states SET crdt_state = ? WHERE crsql_pack_columns(document_id, section_id) = ?'
+        );
+        for (const [pk, snapshot] of merged) {
+          if (write.run(snapshot, pk).changes !== 1) {
+            throw new Error('Failed to store merged CRDT section');
           }
         }
       }
@@ -2403,8 +2295,6 @@ interface CrSqliteChangeRow {
 
   // Derived helpers populated by deserializeChangeset (not from raw row):
   documentId?: string | null;
-  sectionId?: string | null;
-  crdtStateBlob?: Buffer | null;
 }
 
 type CrSqliteValue = string | number | Buffer | null;
@@ -2523,26 +2413,6 @@ function deserializeChangeset(data: Uint8Array): CrSqliteChangeRow[] {
       cl: values[7] as number,
       seq: values[8] as number,
     };
-
-    // Populate derived helpers for DR-P2-04 detection.
-    // cid identifies the column name in the row; val is the column value.
-    if (row.tableName === 'section_crdt_states' && row.cid === 'crdt_state') {
-      row.crdtStateBlob = row.val instanceof Buffer
-        ? row.val
-        : (row.val !== null && row.val !== undefined ? Buffer.from(String(row.val)) : null);
-      // pk for section_crdt_states is composite JSON: {"document_id":"...","section_id":"..."}
-      if (typeof row.pk === 'string') {
-        try {
-          const parsed = JSON.parse(row.pk) as Record<string, string>;
-          row.documentId = parsed.document_id ?? null;
-          row.sectionId = parsed.section_id ?? null;
-        } catch {
-          // Fallback: treat pk as document_id
-          row.documentId = row.pk;
-          row.sectionId = null;
-        }
-      }
-    }
 
     if (row.tableName === 'versions' && row.cid === 'document_id') {
       row.documentId = typeof row.val === 'string' ? row.val : null;

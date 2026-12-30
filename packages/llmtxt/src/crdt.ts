@@ -53,7 +53,7 @@
  * ```
  */
 
-import { Loro } from "loro-crdt";
+import { Loro, VersionVector } from "loro-crdt";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -228,7 +228,19 @@ export function subscribeSection(
 
 			const { msgType, payload } = unframe(raw);
 
-			if (msgType === MSG_SYNC_STEP_2 || msgType === MSG_UPDATE) {
+			if (msgType === MSG_SYNC_STEP_1) {
+				// A server recovering a damaged snapshot may lack operations we still have.
+				try {
+					const from = VersionVector.decode(payload);
+					const order = state.doc.oplogVersion().compare(from);
+					if (order === undefined || order > 0) {
+						const diff = state.doc.export({ mode: "update", from });
+						state.ws?.send(framed(MSG_SYNC_STEP_2, diff));
+					}
+				} catch {
+					return;
+				}
+			} else if (msgType === MSG_SYNC_STEP_2 || msgType === MSG_UPDATE) {
 				// Import Loro binary blob into local doc (idempotent per CRDT invariant).
 				try {
 					state.doc.import(payload);
