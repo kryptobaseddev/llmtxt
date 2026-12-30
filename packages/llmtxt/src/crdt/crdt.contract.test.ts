@@ -97,15 +97,11 @@ describe('llmtxt/crdt — function signature contract', () => {
 // ── 3. subscribeSection — options shape contract ──────────────────────────────
 
 describe('llmtxt/crdt — subscribeSection options contract', () => {
-  it('works with no options argument (uses defaults)', () => {
-    // The default baseUrl is https://api.llmtxt.my — the WS will fail in test
-    // environment, but the function must not throw synchronously.
-    let unsub: (() => void) | undefined;
-    assert.doesNotThrow(() => {
-      unsub = subscribeSection('slug', 'section', () => { /* noop */ });
-    });
-    assert.equal(typeof unsub, 'function');
-    unsub!();
+  it('requires an explicit baseUrl before opening a socket or fetching state', async () => {
+    for (const options of [undefined, {}, { baseUrl: '  ' }]) {
+      assert.throws(() => subscribeSection('slug', 'section', () => {}, options), /baseUrl is required/);
+      await assert.rejects(getSectionText('slug', 'section', options), /baseUrl is required/);
+    }
   });
 
   it('accepts token option without throwing', () => {

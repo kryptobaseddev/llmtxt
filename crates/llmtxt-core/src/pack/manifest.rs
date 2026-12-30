@@ -29,6 +29,16 @@ pub struct ManifestRow {
     pub sha256: [u8; 32],
     /// Exact byte length of the referenced body.
     pub byte_size: u64,
+    /// Cold archive flag: excluded from default agent map & search unless explicitly requested.
+    pub cold: bool,
+}
+
+impl ManifestRow {
+    /// Return a copy of this manifest row with its `cold` flag set to `cold`.
+    pub fn with_cold(mut self, cold: bool) -> Self {
+        self.cold = cold;
+        self
+    }
 }
 
 /// Alias metadata supplied alongside body bytes when adding a version or loose object.
@@ -44,6 +54,8 @@ pub struct ManifestAlias {
     pub parent_version_uid: Option<String>,
     /// MIME media type.
     pub mime: String,
+    /// Cold archive flag (excluded from default agent map & search unless requested).
+    pub cold: bool,
 }
 
 /// One directed edge in the host-supplied reference graph (`ref_graph` SQL table).
@@ -130,6 +142,7 @@ pub(crate) fn encode_manifest_section(
             out.extend_from_slice(&m.sha256);
         }
         encode_varint_u64(m.byte_size, out);
+        out.push(u8::from(m.cold));
     }
 }
 
@@ -225,6 +238,12 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
             }
         };
         let byte_size = r.read_varint_u64()?;
+        let cold_flag = r.read_u8()?;
+        let cold = match cold_flag {
+            0 => false,
+            1 => true,
+            _ => return Err(PackError::CorruptData("invalid manifest cold flag".into())),
+        };
         if !VALIDATE_ONLY {
             rows.push(ManifestRow {
                 task: tasks[ti].clone(),
@@ -234,6 +253,7 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
                 mime: mimes[mi].clone(),
                 sha256,
                 byte_size,
+                cold,
             });
         }
     }

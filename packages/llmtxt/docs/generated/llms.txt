@@ -1,6 +1,6 @@
 # llmtxt
 > Primitives and SDK for LLM agent content workflows: compression, patching, progressive disclosure, signed URLs, collaborative document lifecycle, and retrieval planning
-> Version: 2026.4.13
+> Version: 2026.5.15
 
 ## Install
 
@@ -16,7 +16,7 @@ npm install -D llmtxt
 ## Packages
 
 ### main
-173 functions, 282 types
+176 functions, 338 types
 
 - setLocalAwarenessState() — Set the local agent's awareness state on a WebSocket connection. Encodes the state and sends it to the server (which relays to peers).
 - onAwarenessChange() — Subscribe to awareness state changes on a WebSocket connection. The callback is invoked with the full current state map whenever a peer's awareness changes.
@@ -172,16 +172,19 @@ npm install -D llmtxt
 - sanitizeHtmlAsync() — Sanitize an HTML string (async, works in both Node.js and browser).  Prefer `sanitizeHtmlSync` in browser contexts where DOMPurify is available on the global window. Use this async version in server-side (Node.js) contexts where JSDOM must be initialized.
 - sanitizeHtmlSync() — Sanitize an HTML string synchronously (browser-only).  This function requires `window.DOMPurify` or a pre-loaded DOMPurify instance. In a browser it uses the native DOM parser. In Node.js, call `sanitizeHtmlAsync` instead.
 - isSafeUri() — Check whether a URI is safe according to the platform allowlist.  Useful for validating href/src attributes before inserting them into the DOM without going through a full sanitization pass.
-- createPgBackend() — Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies all migrations (except pgvector), injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.
-- buildBlobChangeset() — Collect BlobRef entries for all active blobs modified since `sinceMs`.  The sync layer calls this after `getChangesSince` to augment the binary changeset with blob manifest metadata. The caller passes the combined BlobChangeset to the receiving peer.  `sinceMs = 0` returns refs for all active blobs on the document.
-- incomingWinsLWW() — Returns true if `incoming` wins over `existing` under the LWW rule.  LWW rule per ARCH-T428 §3.4:   - newer uploadedAt wins   - tie-break: higher uploadedBy lexicographically (deterministic)   - same (uploadedAt, uploadedBy) = same record, no-op
-- applyBlobChangeset() — Apply incoming BlobRef entries from a received changeset.  For each ref:   1. Query the local manifest for (docSlug, blobName).   2. Apply LWW: incoming wins if uploadedAt is newer or tie-breaks higher.   3. If incoming wins: soft-delete local record (if any), insert new record.   4. If the winner's hash is NOT on disk, schedule a lazy fetch.
-- makeEventStream() — Create an `AsyncIterable<T>` backed by `emitter` channel `channel`.
-- createMeshChangesetHandler() — Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Intended usage in apps/backend (Hono):
 - buildA2AMessage() — Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical_bytes()).
 - sendToInbox() — Send an A2A message to an agent's HTTP inbox.
 - pollInbox() — Poll an agent's inbox for messages.
 - onDirectMessage() — Subscribe to direct messages via polling loop.  Polls every `pollIntervalMs` milliseconds (default 5000ms). Returns a `stop()` function.
+- createPgBackend() — Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies the test schema, injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.
+- buildBlobChangeset() — Collect BlobRef entries for all active blobs modified since `sinceMs`.  The sync layer calls this after `getChangesSince` to augment the binary changeset with blob manifest metadata. The caller passes the combined BlobChangeset to the receiving peer.  `sinceMs = 0` returns refs for all active blobs on the document.
+- incomingWinsLWW() — Returns true if `incoming` wins over `existing` under the LWW rule.  LWW rule per ARCH-T428 §3.4:   - newer uploadedAt wins   - tie-break: higher uploadedBy lexicographically (deterministic)   - same (uploadedAt, uploadedBy) = same record, no-op
+- applyBlobChangeset() — Apply incoming BlobRef entries from a received changeset.  For each ref:   1. Query the local manifest for (docSlug, blobName).   2. Apply LWW: incoming wins if uploadedAt is newer or tie-breaks higher.   3. If incoming wins: soft-delete local record (if any), insert new record.   4. If the winner's hash is NOT on disk, schedule a lazy fetch.
+- makeEventStream() — Create an `AsyncIterable<T>` backed by `emitter` channel `channel`.
+- utf16Span() — Convert a UTF-8 span of `text` to UTF-16, to slice `text` with it.
+- createLmd() — Build the typed functions over a set of bindings.
+- init() — Load the WASM. Each worker or page has to do this once.
+- createMeshChangesetHandler() — Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Example using Hono:
 - bftQuorum() — Compute BFT quorum for given fault tolerance f. Formula: 2f + 1.
 - buildApprovalCanonicalPayload() — Build the canonical approval payload string (to be signed).  Format: `documentSlug\nreviewerId\nstatus\natVersion\ntimestamp`
 - signApproval() — Sign an approval with the given AgentIdentity.  Returns a `SignedApprovalEnvelope` ready for POST to /bft/approve.
@@ -257,7 +260,7 @@ npm install -D llmtxt
 - SectionDelta — A delta event emitted when the CRDT state for a section changes.
 - Unsubscribe — Function to call to unsubscribe and close the WebSocket connection.
 - SubscribeSectionOptions — Options for `subscribeSection`.
-- EmbeddingProvider — Standard embedding provider interface — matches apps/backend/src/utils/embeddings.ts. Implemented by both the local ONNX provider and the TF-IDF fallback.
+- EmbeddingProvider — Standard embedding provider interface. Implemented by both the local ONNX provider and the TF-IDF fallback.
 - SignatureHeaders — HTTP headers produced by `AgentIdentity.buildSignatureHeaders` / `signRequest`.
 - CanonicalPayloadOptions — Options for `buildCanonicalPayload`.  All fields map directly to the Rust `canonical_payload()` parameters in `crates/llmtxt-core/src/identity.rs`.
 - PredefinedSchemaName — Union of all registered predefined schema name strings.
@@ -430,6 +433,11 @@ npm install -D llmtxt
 - NewBlobAttachment — 
 - InsertDocument — 
 - SelectDocument — 
+- A2AEnvelope — Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
+- BuildA2AOptions — Options for building an A2A message.
+- InboxDeliveryResponse — Response from POST /agents/:id/inbox.
+- InboxMessage — Message in agent inbox response.
+- InboxPollResponse — Response from GET /agents/:id/inbox.
 - PeerTransport — PeerTransport — transport abstraction for P2P mesh (P3 spec §4.1).  Implementations MUST complete Ed25519 mutual handshake before any changeset data is exchanged. Unauthenticated peers MUST be rejected.
 - TransportIdentity — Local identity used by the transport layer for handshakes.
 - PeerInfo — 
@@ -449,7 +457,63 @@ npm install -D llmtxt
 - EventSubscriber — An object that can return an async iterable of typed events from a channel.  The iterable MUST yield events in the order they were published. Calling `return()` on the iterator MUST unsubscribe from the channel.
 - EventStream — A bidirectional event stream that can both publish and subscribe.
 - EmitterLike — Minimal EventEmitter surface required by makeEventStream.
-- DocumentEventBusLike — Shape of the document event bus used by PostgresBackend (injected from apps/backend realtime layer).  Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+- DocumentEventBusLike — Shape of the document event bus used by PostgresBackend (injected by the host). Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+- OffsetUnit — Unit of the offsets in a `Span`. `'utf16'` offsets index JavaScript strings, so `source.slice(span.start, span.end)` returns the spanned text.
+- Span — A half-open range of offsets. Each function that returns spans says which text they index. They count UTF-8 bytes unless it was asked for `'utf16'`.
+- Section — A section. Together, the section spans cover the entire source.
+- BlockKind — Syntax of a top-level `Block`.
+- Block — A top-level block. Together, the block spans cover the entire source.
+- Fence — A fenced code block.
+- Heading — A Markdown heading.
+- ReferenceKind — Syntax that produced a reference.
+- Passage — The `~start:end:sha256` suffix of a checked citation.
+- Reference — A wikilink, embed, typed relation, mention or tag.
+- BlockId — An addressable block marked with `^id`.
+- Component — A `:::name` fence, a `CleoQuery` element or a `cleo-html` page.
+- LmdDoc — Structure of one document, as returned by `Lmd.scan`.
+- DiagnosticCode — Reason for a `Diagnostic`.
+- Diagnostic — A problem found in a document. It can name a withheld reference, so show diagnostics only to someone who may edit the document.
+- LimitCode — Limit that made a result incomplete.
+- ResolverRequest — The reference that a `Resolver` has to look up.
+- ResolvedDocument — A document supplied by the host.
+- RevisionState — Standing of a pinned revision.
+- CitationTarget — The pinned revision that the host served for a citation.
+- DigestTarget — The record behind a `ref:id@digest` pin. Choose the kind from its type.
+- Resolver — The host's access check and store. Return `null` for a target that does not exist and for one that this reader may not see.
+- DiagnosticsOptions — Options for functions that keep editor-only details out of their result.
+- View — How an embed shows its document.
+- ExpandOptions — Options for `Lmd.expand`.
+- Source — A document that contributed to an expansion.
+- Expanded — Result of `Lmd.expand` and `Lmd.readerMap`, safe for the reader.
+- RenderOptions — Options for `Lmd.renderHtml`.
+- TocEntry — An entry of the table of contents.
+- Rendered — Result of `Lmd.renderHtml`, safe for the reader if a resolver was given.
+- CorpusDocument — A document of a corpus, as a pair of unique address and source.
+- Edge — One occurrence of a reference in a corpus.
+- LinkGraph — Result of `Lmd.graph`.
+- CitationStatus — Outcome of checking one citation.
+- CheckedCitation — One citation, as returned by `Lmd.checkCitations`. For editors only.
+- AkbPin — Pin of a complete AKB address: a revision counter or a content digest.
+- SubjectRecord — A candidate for `Lmd.lookupSubject`.
+- SubjectLookup — Result of `Lmd.lookupSubject`.
+- EditConflict — Why an edit or a view was refused. Nothing was changed.
+- Result — A value, or the conflict that prevented it.
+- SectionEdit — A replaced section or block.
+- SpanChange — One replacement of a `Rewrite`.
+- Rewrite — Several replacements, made at once.
+- BlockAnchor — Position and content of a block in one revision.
+- BlockIdMap — The caller's own block ids for one revision. It may cover only some blocks.
+- TrackedEdit — An edit that carried the caller's ids to the new revision.
+- ComponentManifest — Components and references of a page, with nothing resolved or executed.
+- JsonValue — A value that JSON can represent.
+- LeafContent — Content of a `Leaf`: exact Markdown, or the fields of a record.
+- Leaf — An independently addressed part of a document.
+- AgentViewInput — Input of `Lmd.agentView`. Prefer the source: JavaScript turns `1.0` into `1` and rounds large integers, and a leaf changed that way is refused.
+- AgentViewOptions — Options for `Lmd.agentView`.
+- RewriteOptions — Options for `Lmd.rewriteReferences`.
+- Lmd — The Linked Markdown functions, identical in both entries.
+- LmdBindings — The WASM exports that `createLmd` needs. Structured values are JSON.
+- InitSource — Where `init` gets the WASM: a URL to fetch, its bytes, or a compiled module. The file is exported as `llmtxt/lmd/web.wasm`.
 - PresenceEntry — Presence state broadcast by an agent to all connected peers. Matches the JSON structure in spec §6.1.
 - PresenceManagerOptions — 
 - AgentSessionState — Session state machine: Idle - Open - Active - Closing - Closed  - Idle: Initial state, waiting for open() - Open: Backend initialization in progress (transient; transitions to Active) - Active: Ready for contributions via contribute() - Closing: Teardown in progress (mutex-protected) - Closed: Teardown complete, receipt emitted
@@ -461,11 +525,6 @@ npm install -D llmtxt
 - PostgresChangesetAdapterOptions — Options for constructing a PostgresChangesetAdapter.
 - MeshChangesetRouteOptions — Options for the POST /mesh/changeset route handler.
 - MeshChangesetResult — Generic POST /mesh/changeset handler result.  The route handler is framework-agnostic: the caller (Hono/Express/etc.) provides the request body and receives a structured result to render.
-- A2AEnvelope — Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
-- BuildA2AOptions — Options for building an A2A message.
-- InboxDeliveryResponse — Response from POST /agents/:id/inbox.
-- InboxMessage — Message in agent inbox response.
-- InboxPollResponse — Response from GET /agents/:id/inbox.
 - BFTApprovalStatus — BFT approval status.
 - SignedApprovalEnvelope — Signed approval envelope ready to POST to /bft/approve.
 - BFTApprovalResponse — Response from POST /documents/:slug/bft/approve.

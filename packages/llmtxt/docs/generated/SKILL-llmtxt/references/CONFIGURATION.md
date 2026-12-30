@@ -79,7 +79,7 @@ import type { HubSpokeConfig } from "llmtxt";
 
 const config: Partial<HubSpokeConfig> = {
   topology: undefined,
-  // URL of the hub API instance (e.g. 'https://api.llmtxt.my'). REQUIRED — validation MUST fail fast if absent.
+  // URL of the hub API instance (e.g. 'https://api.example.test'). REQUIRED — validation MUST fail fast if absent.
   hubUrl: "...",
   // API key for authenticating with the hub. MUST be present for write operations.
   apiKey: "...",
@@ -95,7 +95,7 @@ const config: Partial<HubSpokeConfig> = {
 | Property | Type | Description |
 |----------|------|-------------|
 | `topology` | `"hub-spoke"` |  |
-| `hubUrl` | `string` | URL of the hub API instance (e.g. 'https://api.llmtxt.my'). REQUIRED — validation MUST fail fast if absent. |
+| `hubUrl` | `string` | URL of the hub API instance (e.g. 'https://api.example.test'). REQUIRED — validation MUST fail fast if absent. |
 | `apiKey` | `string | undefined` | API key for authenticating with the hub. MUST be present for write operations. |
 | `identityPath` | `string | undefined` | Ed25519 private key hex for signing writes (alternative to apiKey). If both are supplied, Ed25519 signed writes take precedence. |
 | `persistLocally` | `boolean | undefined` | When true, this spoke maintains a local cr-sqlite replica. Requires T385 (cr-sqlite) to be installed. Default: false (ephemeral swarm worker mode — no .db file). |
@@ -159,6 +159,8 @@ const config: Partial<BackendConfig> = {
   presenceTtlMs: 0,
   // Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash).
   crsqliteExtPath: "...",
+  // When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql_as_crr throws, or crsql_db_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync.
+  crsqliteRequired: true,
   // Maximum blob size in bytes. Defaults to 100 * 1024 * 1024 (100 MB).
   maxBlobSizeBytes: 0,
   // Blob storage mode for PostgresBackend. 's3' uses S3/R2 object storage (default). 'pg-lo' uses PostgreSQL large objects.
@@ -186,6 +188,7 @@ const config: Partial<BackendConfig> = {
 | `leaseReaperIntervalMs` | `number | undefined` | Lease reaper interval in milliseconds. Defaults to 10_000. Only relevant for LocalBackend. |
 | `presenceTtlMs` | `number | undefined` | Presence TTL in milliseconds. Defaults to 30_000. Only relevant for LocalBackend. |
 | `crsqliteExtPath` | `string | undefined` | Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash). |
+| `crsqliteRequired` | `boolean | undefined` | When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql_as_crr throws, or crsql_db_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync. |
 | `maxBlobSizeBytes` | `number | undefined` | Maximum blob size in bytes. Defaults to 100 * 1024 * 1024 (100 MB). |
 | `blobStorageMode` | `"s3" | "pg-lo" | undefined` | Blob storage mode for PostgresBackend. 's3' uses S3/R2 object storage (default). 'pg-lo' uses PostgreSQL large objects. |
 | `s3Endpoint` | `string | undefined` | S3/R2 endpoint URL (e.g. "https://s3.us-east-1.amazonaws.com"). |

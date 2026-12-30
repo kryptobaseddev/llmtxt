@@ -5,7 +5,7 @@
  * collaborative document lifecycle, versioning, and retrieval planning.
  * Provider-agnostic. Native drivers and WebAssembly load on demand.
  */
-export { encodeBase62, decodeBase62, compress, decompress, zstdCompressBytes, zstdDecompressBytes, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
+export { encodeBase62, decodeBase62, compress, decompress, decompressBounded, zstdCompressBytes, zstdDecompressBytes, zstdDecompressBytesBounded, generateId, hashContent, hashBlob, calculateTokens, calculateCompressionRatio, computeDiff, structuredDiff, } from './compression.js';
 export type { DiffResult, StructuredDiffLine, StructuredDiffResult } from './compression.js';
 export { validateJson, validateText, validateContent, autoValidate, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LINE_BYTES, } from './validation.js';
 export type { ValidationResult, ValidationError, ValidateContentOptions, } from './validation.js';
@@ -25,7 +25,7 @@ export { ROLE_PERMISSIONS } from './types.js';
 export type { DocumentRole, OrgRole, Permission } from './types.js';
 export { STATE_CHANGING_METHODS } from './types.js';
 export type { AuditAction } from './types.js';
-export { CONTENT_LIMITS } from './types.js';
+export { CONTENT_LIMITS, DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
 export { API_VERSION_REGISTRY, CURRENT_API_VERSION, LATEST_API_VERSION, } from './types.js';
 export type { ApiVersionInfo } from './types.js';
 export { VALID_LINK_TYPES } from './types.js';

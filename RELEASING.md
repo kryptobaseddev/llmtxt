@@ -92,8 +92,8 @@ For a **full release** (npm + crates.io, both tags needed):
 # Also update crates/llmtxt-core/Cargo.toml
 sed -i "s/^version = \".*\"/version = \"${NEW_VERSION}\"/" crates/llmtxt-core/Cargo.toml
 
-# Regenerate Cargo.lock
-cargo update --workspace --precise "$NEW_VERSION" 2>/dev/null || true
+# Refresh the crate version in its lockfile
+(cd crates/llmtxt-core && cargo update --workspace)
 ```
 
 ### Step 3: Write the CHANGELOG entry
@@ -119,30 +119,61 @@ For crate-level changes also update `crates/llmtxt-core/CHANGELOG.md`.
 bash scripts/pre-release-check.sh "$NEW_VERSION"
 ```
 
-This runs (in order):
-1. `scripts/validate-changelog.sh` — verifies CHANGELOG entry exists
-2. `apps/backend/scripts/check-migrations.sh` — no duplicate DDL
-3. `apps/backend/scripts/ci-migrate-check.sh` — fresh DB + idempotency run
-
-All three must exit 0 before tagging.
+This runs `scripts/validate-changelog.sh`. Resolve a missing entry before tagging.
 
 ### Step 5: Commit
 
 ```bash
 git add packages/llmtxt/package.json packages/llmtxt/CHANGELOG.md
 # If Rust version bumped:
-git add crates/llmtxt-core/Cargo.toml Cargo.lock crates/llmtxt-core/CHANGELOG.md
+git add crates/llmtxt-core/{Cargo.toml,Cargo.lock,CHANGELOG.md}
 
 git commit -m "release(v${NEW_VERSION}): bump version and update CHANGELOG"
 ```
 
-### Step 6: Push the commit to main first
+### Step 6: Verify the release PR before merging to main
+
+SDK tests and the subpath type guard use the committed `packages/llmtxt/wasm`.
+The browser tests use the `llmtxt-wasm-web` artifact from the same CI run.
+
+On every PR to main, **WASM drift check** rebuilds from `crates/llmtxt-core`
+on Ubuntu 24.04 with Cargo.lock, Rust 1.101.0 (`rust-toolchain.toml` in the crate)
+and wasm-pack 0.15.2 (`.github/actions/verify-wasm/action.yml`). The release
+profile strips the optional WASM `producers` metadata because wasm-bindgen
+can include a build-specific Git revision. CI compares the raw and Node
+function exports and the whole generated directory byte for byte, catching
+changes that preserve the API.
+
+If the rebuild differs, check the diff and download `llmtxt-wasm` from the
+**CI** run for that PR revision. Use the pinned CI build for commits because
+runner versions and build paths can change the bytes. Start with a clean
+checkout of that PR and review the replacement files.
 
 ```bash
-git push origin main
+# RUN_ID is the number after /actions/runs/ in the CI URL.
+rebuilt=$(mktemp -d) &&
+  gh run download "$RUN_ID" -n llmtxt-wasm -D "$rebuilt" &&
+  git rm -r packages/llmtxt/wasm &&
+  mv "$rebuilt" packages/llmtxt/wasm &&
+  git add -A packages/llmtxt/wasm
+git diff --cached --stat
 ```
 
-Wait for CI (`.github/workflows/ci.yml`) to go green before tagging.
+Once the staged files match the downloaded artifact, commit them on the PR branch.
+
+```bash
+git commit -m "Refresh the verified WASM package"
+git push
+```
+
+Wait for both checks and the rest of CI to pass on the PR and on main before
+tagging. The npm job repeats the pinned rebuild and comparison before testing
+and publishing the bundled WASM. npm users need no Rust installation. The
+crates.io job tests and publishes the Rust source separately.
+
+The browser package (`packages/llmtxt/wasm-web`) is not committed. The same action
+builds it from the locked sources, the SDK tests load it, and the release job
+ships its own build. Without Rust, everything except the browser tests works.
 
 ### Step 7: Tag — dual-tag convention
 
@@ -172,8 +203,6 @@ git push origin "core-v${NEW_VERSION}"
 2. Watch the `publish-npm` job (and `publish-crates` if applicable).
 3. Gate order in `publish-npm`:
    - CHANGELOG validation
-   - Migration lint (check-migrations.sh)
-   - Migration idempotency (ci-migrate-check.sh)
    - Rust tests + WASM build + TypeScript build + SDK tests
    - npm publish (skipped if already published — idempotent)
    - Provenance verification (npm audit signatures)
@@ -199,55 +228,17 @@ and do not promote the release until attestation is confirmed.
 
 ---
 
-## Migration gates
-
-### drizzle-kit additive-only rule
-
-Migrations in `apps/backend/src/db/migrations/` MUST be additive only.
-
-**Never** run `drizzle-kit generate` with `drop: true` or delete existing migration
-files. New columns/tables are always added as `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
-or a new migration file.
-
-**Never** regenerate migrations from scratch. Drizzle v1 beta detects state via the
-`_journal.json` and will attempt to re-apply migrations it thinks are new. This
-silently breaks deploys.
-
-### check-migrations.sh
-
-Runs static analysis across all `migration.sql` files. Detects duplicate
-`CREATE TABLE` or `CREATE INDEX` names across separate migration files — a
-symptom of the regeneration footgun.
-
-```bash
-# Run from apps/backend/
-bash scripts/check-migrations.sh
-```
-
-### ci-migrate-check.sh
-
-Spins up a temporary SQLite database, applies all migrations (first pass), then
-applies again (second pass). Both passes must exit 0 with no error strings.
-
-```bash
-# Run from apps/backend/
-bash scripts/ci-migrate-check.sh
-```
-
----
-
 ## Local publish is blocked
 
 `packages/llmtxt/package.json` has a `prepublishOnly` script that exits 1 unless
 `PUBLISH_ONLY_IN_CI=1` is set. This prevents contributors from running `npm publish`
-or `pnpm publish` locally, which would skip provenance, CHANGELOG, and migration gates.
+or `pnpm publish` locally, which would skip provenance, CHANGELOG, and test checks.
 
 ```
 ERROR: Direct npm publish is not allowed.
 Publishing llmtxt must go through GitHub Actions to ensure:
   - OIDC provenance attestation (--provenance flag)
   - CHANGELOG validation gate
-  - Migration safety gates
   - Full test suite
 ```
 

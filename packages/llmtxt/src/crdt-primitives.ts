@@ -3,7 +3,7 @@
  *
  * These six functions implement the core Loro sync protocol at the binary
  * level. They are the single source of truth for CRDT operations in the
- * backend. All callers (apps/backend) MUST import from this module via the
+ * backend. All callers MUST import from this module via the
  * `llmtxt/crdt-primitives` subpath rather than importing `yjs` or `loro-crdt`
  * directly.
  *
@@ -24,6 +24,7 @@
  */
 
 import { core, loro } from "./runtime.js";
+import { withError } from "./wasm-error.js";
 
 // ── Internal helper ────────────────────────────────────────────────────────────
 
@@ -34,6 +35,9 @@ import { core, loro } from "./runtime.js";
 function packUpdates(updates: Buffer[]): Uint8Array {
 	let totalLen = 0;
 	for (const u of updates) {
+		if (!u.length || totalLen + 4 + u.length > 0xffff_ffff) {
+			throw new RangeError("Invalid Loro update length");
+		}
 		totalLen += 4 + u.length;
 	}
 	const packed = new Uint8Array(totalLen);
@@ -46,6 +50,21 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 		offset += u.length;
 	}
 	return packed;
+}
+
+// The committed WASM may predate the pending-import check. Never persist a
+// snapshot whose peer counters omit any operation, even if the blob decodes.
+function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
+	if (!bytes.length) throw new Error("Empty Loro merge result");
+	const { decodeImportBlobMeta } = loro();
+	const actual = decodeImportBlobMeta(bytes, true).partialEndVersionVector;
+	for (const input of inputs) {
+		const required = decodeImportBlobMeta(input, true).partialEndVersionVector;
+		if ((actual.compare(required) ?? -1) < 0) {
+			throw new Error("Incomplete Loro merge: missing base or pending updates");
+		}
+	}
+	return Buffer.from(bytes);
 }
 
 // ── 1. crdt_new_doc ──────────────────────────────────────────────────────────
@@ -96,11 +115,16 @@ export function crdt_encode_state_as_update(state: Buffer): Buffer {
  * @param state  - current state bytes (may be empty for a new section).
  *   Empty state is treated as an empty Loro Doc.
  * @param update - incoming Loro update or snapshot bytes from a client.
+ * @throws If the update or base is corrupt or lacks dependencies.
  * @returns New Loro snapshot bytes ready for section_crdt_states.crdt_state.
  */
 export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
-	return Buffer.from(
-		core().crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
+	if (!update.length) return state;
+	return checkedSnapshot(
+		withError(() =>
+			core().crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
+		),
+		state.length ? [state, update] : [update],
 	);
 }
 
@@ -115,14 +139,19 @@ export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
  * The WASM function expects a packed buffer: `[len1:u32le][bytes1][len2:u32le]...`
  *
  * @param updates - array of Loro update Buffers from section_crdt_updates.
+ * @param base - shared snapshot required when updates depend on prior edits.
+ * @throws If the batch is corrupt or lacks dependencies.
  * @returns Single Loro snapshot encoding the merged state.
  */
-export function crdt_merge_updates(updates: Buffer[]): Buffer {
-	if (updates.length === 0) {
+export function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer {
+	const inputs = base?.length ? [base, ...updates] : updates;
+	if (inputs.length === 0) {
 		return crdt_new_doc();
 	}
-	const packed = packUpdates(updates);
-	return Buffer.from(core().crdt_merge_updates_wasm(packed));
+	return checkedSnapshot(
+		withError(() => core().crdt_merge_updates_wasm(packUpdates(inputs))),
+		inputs,
+	);
 }
 
 // ── 5. crdt_state_vector ────────────────────────────────────────────────────

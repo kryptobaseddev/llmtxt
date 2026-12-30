@@ -13,11 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
-
       - name: Check formatting
         working-directory: crates/llmtxt-core
         run: cargo fmt --check
@@ -26,17 +21,21 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo clippy -- -D warnings
 
-      - name: Run tests
+      - name: Run tests including Loro CRDT regressions
         working-directory: crates/llmtxt-core
-        run: cargo test
+        run: cargo test --features crdt
 
       - name: Clippy (pack-full)
         working-directory: crates/llmtxt-core
-        run: cargo clippy --features pack-full --lib --example ltxp -- -D warnings
+        run: cargo clippy --features pack-full --lib --example ltxp --example pack_bench -- -D warnings
 
       - name: Run pack tests (pack-full)
         working-directory: crates/llmtxt-core
         run: cargo test --features pack-full --lib pack::tests -- --nocapture
+
+      - name: Run pack_bench tests (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo test --features pack-full --example pack_bench
 
       - name: Run pack tests (pack, zstd-only)
         working-directory: crates/llmtxt-core
@@ -63,12 +62,55 @@ jobs:
           cargo build --target wasm32-unknown-unknown
           cargo build --target wasm32-unknown-unknown --features pack
 
-  typescript:
-    name: TypeScript (build + typecheck)
+  sql-index-schema:
+    name: SQL Index Schema (SQLite + Postgres)
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: llmtxt_index_test
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify INDEX_SCHEMA.md DDL and all 5 SQL queries on SQLite and Postgres
+        env:
+          DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_index_test
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          python3 bench/compression-challenge/verify_sql_schema.py \
+            --schema-md crates/llmtxt-core/src/pack/INDEX_SCHEMA.md \
+            --postgres-url "$DATABASE_URL_PG"
+
+  wasm:
+    name: WASM drift check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/verify-wasm
+
+  typescript:
+    name: TypeScript (build + typecheck)
+    # The drift job saves the browser package before it compares anything.
+    needs: wasm
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -80,15 +122,6 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
-      redis:
-        image: redis:7-alpine
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
-        ports:
-          - 6379:6379
     env:
       DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_test
     steps:
@@ -101,61 +134,60 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build WASM + TypeScript
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmtxt-wasm-web
+          path: packages/llmtxt/wasm-web
+
+      - name: Build TypeScript against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build:fixtures && pnpm run build
+
+      - name: Report WASM size
+        working-directory: packages/llmtxt
+        run: wc -c wasm/llmtxt_core_bg.wasm wasm-web/llmtxt_core_bg.wasm
 
       - name: Guard and measure package entry points
         working-directory: packages/llmtxt
         run: node scripts/entry-points.mjs
 
-      - name: Bundle public identity, hashing and similarity imports with Vite
+      - name: Bundle two browser apps with Vite
         run: |
-          app="$RUNNER_TEMP/llmtxt-browser"
-          mkdir -p "$app/node_modules"
-          cp packages/llmtxt/scripts/browser/* "$app/"
-          ln -s "$PWD/packages/llmtxt" "$app/node_modules/llmtxt"
-          if node -e "process.exit(require('./packages/llmtxt/package.json').exports['./lmd'] ? 0 : 1)"; then
-            echo 'import { scan } from "llmtxt/lmd"; window.scan = scan' >> "$app/main.js"
-          fi
-          pnpm --dir apps/frontend exec vite build "$app"
-          if grep -rE 'WebAssembly|loro-crdt|llmtxt_core' "$app/dist"; then exit 1; fi
+          for app in portable lmd; do
+            dir="$RUNNER_TEMP/llmtxt-browser/$app"
+            mkdir -p "$dir/node_modules"
+            cp packages/llmtxt/scripts/browser/$app/* "$dir/"
+            ln -s "$PWD/packages/llmtxt" "$dir/node_modules/llmtxt"
+            pnpm --dir packages/llmtxt exec vite build --target esnext "$dir"
+          done
+          cd "$RUNNER_TEMP/llmtxt-browser"
+          # Identity, hashing and similarity need no engine.
+          if grep -rE 'WebAssembly|loro-crdt|llmtxt_core' portable/dist; then exit 1; fi
+          # The language needs its own engine file and no collaboration code.
+          ls lmd/dist/assets/*.wasm
+          if grep -rl 'loro-crdt' lmd/dist; then exit 1; fi
 
       - name: Typecheck
         working-directory: packages/llmtxt
         run: pnpm run typecheck
 
+      # The 0.16.3 postinstall uses JSON import assertions removed in Node 24.
+      - name: Verify pinned cr-sqlite for the SDK replication fixture
+        run: |
+          curl -fsSL --retry 3 https://github.com/vlcn-io/cr-sqlite/releases/download/v0.16.3/crsqlite-linux-x86_64.zip -o "$RUNNER_TEMP/crsqlite.zip"
+          echo "8f6fd31a2be2ba8c3101aad067a504a2e63c8e9b51cc4ace786009c02e7ecbae  $RUNNER_TEMP/crsqlite.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/crsqlite.zip" crsqlite.so > "$RUNNER_TEMP/crsqlite.so"
+          echo "CRSQLITE_TEST_PATH=$RUNNER_TEMP/crsqlite.so" >> "$GITHUB_ENV"
+
       - name: SDK contract tests (LocalBackend + PostgresBackend)
         # DATABASE_URL_PG is set above via job-level env so both backends run.
         # LocalBackend always runs; PostgresBackend runs via the service container.
         working-directory: packages/llmtxt
-        run: pnpm run test
-
-      - name: Lint (backend)
-        working-directory: apps/backend
-        run: pnpm run lint
-
-      - name: Backend tests
-        working-directory: apps/backend
-        timeout-minutes: 10
-        env:
-          NODE_ENV: test
-          DATABASE_URL: ${{ env.DATABASE_URL_PG }}
-          SEMANTIC_BACKEND: pgvector
-          REDIS_TEST_URL: redis://localhost:6379
-          # observability-smoke.test.ts requires the deployed Railway stack.
         run: |
-          pnpm run db:migrate
+          sha256sum wasm/llmtxt_core_bg.wasm
           pnpm run test
 
       - uses: actions/setup-node@v4
@@ -165,100 +197,3 @@ jobs:
       - name: Exercise lazy schema loading and digest comparison on the minimum Node version
         working-directory: packages/llmtxt
         run: node scripts/entry-points.mjs graph llmtxt
-
-      # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
-      # Re-enable after April 2026 when the version aligns with the calendar again
-      # - name: Validate version (CalVer guard)
-      #   working-directory: packages/llmtxt
-      #   run: pnpm exec versionguard validate
-
-  migration-check:
-    name: Migration safety check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        working-directory: apps/backend
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint migrations (static duplicate detection)
-        working-directory: apps/backend
-        run: bash scripts/check-migrations.sh
-
-      - name: Run migrations against fresh DB (idempotency check)
-        working-directory: apps/backend
-        run: bash scripts/ci-migrate-check.sh
-
-  openapi-drift:
-    name: OpenAPI spec — drift check, validation, and artifacts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build WASM (required by llmtxt SDK)
-        working-directory: packages/llmtxt
-        run: pnpm run build:all
-
-      - name: Regenerate OpenAPI spec
-        working-directory: apps/backend
-        run: pnpm run openapi:gen
-
-      - name: Fail if OpenAPI spec is out of sync
-        # Postman collection excluded — its UUIDs regenerate nondeterministically
-        run: |
-          git diff --exit-code apps/backend/openapi.json apps/docs/public/api/openapi.json || {
-            echo "ERROR: openapi.json is out of sync. Run 'pnpm --filter backend run openapi:gen' and commit."
-            exit 1
-          }
-
-      - name: Validate OpenAPI 3.1 spec (openapi-schema-validator)
-        working-directory: apps/backend
-        run: node scripts/validate-openapi.mjs openapi.json
-
-      - name: Verify TypeScript client can be generated (openapi-typescript)
-        working-directory: apps/backend
-        run: pnpm run openapi:ts-client
-
-      - name: Upload Postman collection as build artifact
-        # Upload on push and PRs so reviewers can import the collection.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: postman-collection
-          path: apps/backend/postman-collection.json
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload OpenAPI spec as build artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openapi-spec
-          path: apps/backend/openapi.json
-          retention-days: 30
-          if-no-files-found: warn

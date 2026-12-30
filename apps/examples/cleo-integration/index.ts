@@ -14,7 +14,7 @@
  *     via the A2A inbox without needing a message broker.
  *
  * This example uses LocalBackend (no network, zero config), meaning any CLEO
- * task or agent harness can embed LLMtxt without deploying api.llmtxt.my.
+ * task or agent harness can embed LLMtxt without deploying a server.
  *
  * Run with:
  *   npx tsx apps/examples/cleo-integration/index.ts
@@ -54,7 +54,7 @@ async function taskAttachmentPattern() {
     content: `# T317 Portable SDK Specification
 
 ## Goal
-Make LLMtxt fully embeddable without api.llmtxt.my.
+Make LLMtxt fully embeddable without a server.
 
 ## Requirements
 - LocalBackend: SQLite + in-process EventEmitter

@@ -2,12 +2,13 @@
 //! of a passage in that version. Nothing here searches a newer document.
 use super::{DiagnosticCode, ExpandOptions, Reference, Resolver, Span, expand::Expansion, scan};
 use crate::hash_content;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
 /// An AKB counter must round-trip through a JavaScript safe integer. Digest
 /// pins are opaque even when every digit happens to be decimal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum AkbPin<'a> {
     Revision(u64),
     Digest(&'a str),
@@ -138,7 +139,7 @@ pub fn cite(address: &str, target_source: &str, bytes: Span) -> Result<String, C
 
 /// Metadata for the revision actually returned by the host. There is no
 /// slot for the body of the latest revision or of a successor.
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 pub struct CitationTarget {
     /// Canonical address shared with all aliases, including ordinary resolves.
     pub address: String,
@@ -149,7 +150,8 @@ pub struct CitationTarget {
 
 /// The host selects the digest domain from the record type, never by
 /// retrying a failed digest in another domain.
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DigestTarget {
     Document(CitationTarget),
     Section {
@@ -157,9 +159,15 @@ pub enum DigestTarget {
         address: String,
         id: String,
         text: String,
+        #[serde(default, deserialize_with = "present")]
         title: Option<String>,
         state: RevisionState,
     },
+}
+
+/// An absent title is valid, but JSON null is not part of the pinned object.
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 /// AKB section pins hash compact UTF-8 JSON in key order id, text, title.
@@ -173,6 +181,13 @@ fn section_digest(id: &str, text: &str, title: Option<&str>) -> String {
 }
 
 impl DigestTarget {
+    pub(super) fn address(&self) -> &str {
+        match self {
+            Self::Document(doc) => &doc.address,
+            Self::Section { address, .. } => address,
+        }
+    }
+
     pub(super) fn verify(
         self,
         r: &Reference<'_>,
@@ -209,7 +224,8 @@ impl DigestTarget {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RevisionState {
     Current,
     Changed,

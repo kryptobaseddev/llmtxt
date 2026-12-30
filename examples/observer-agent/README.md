@@ -17,13 +17,13 @@ CRDT WebSocket subscriptions — writing nothing to the document.
 ## Prerequisites
 
 - Node.js >= 22
-- An LLMtxt API key from https://llmtxt.my/settings
+- An LLMtxt API key from your compatible server
 
 ## Setup
 
 ```bash
-cp .env.example .env
-# Edit .env and set LLMTXT_API_KEY
+export LLMTXT_API_BASE=https://api.example.test
+export LLMTXT_API_KEY=your-api-key
 
 npm install
 ```

@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 
 // ---------------------------------------------------------------------------
@@ -43,23 +44,6 @@ async function cleanupBackend(backend: LocalBackend, dir: string): Promise<void>
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
     // ignore
-  }
-}
-
-/**
- * Determine whether @vlcn.io/crsqlite is available and the extension loads on
- * this platform. We check via the hasCRR flag after opening a test backend.
- */
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = tmpDir();
-  const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await backend.open();
-    return backend.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    await cleanupBackend(backend, dir);
   }
 }
 
@@ -91,15 +75,11 @@ describe('LocalBackend.getChangesSince', () => {
     }
   });
 
-  it('getChangesSince(0n) returns all change rows after write (conditional on hasCRR)', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping getChangesSince delta test');
-      return;
-    }
+  it('getChangesSince(0n) returns all change rows after write (conditional on hasCRR)', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dir = tmpDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     await backend.open();
     try {
       assert.ok(backend.hasCRR, 'hasCRR should be true');
@@ -116,15 +96,11 @@ describe('LocalBackend.getChangesSince', () => {
     }
   });
 
-  it('getChangesSince returns empty result when no changes exist after version', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping empty changeset test');
-      return;
-    }
+  it('getChangesSince returns empty result when no changes exist after version', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dir = tmpDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     await backend.open();
     try {
       // Write a document to create some changes.
@@ -174,17 +150,13 @@ describe('LocalBackend.applyChanges — standard LWW row', () => {
     }
   });
 
-  it('two backends sync via getChangesSince + applyChanges (conditional)', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping cross-backend LWW sync test');
-      return;
-    }
+  it('two backends sync via getChangesSince + applyChanges (conditional)', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dirA = tmpDir();
     const dirB = tmpDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
     try {
@@ -212,17 +184,13 @@ describe('LocalBackend.applyChanges — standard LWW row', () => {
     }
   });
 
-  it('applyChanges is idempotent — applying same changeset twice is safe (conditional)', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping idempotency test');
-      return;
-    }
+  it('applyChanges is idempotent — applying same changeset twice is safe (conditional)', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dirA = tmpDir();
     const dirB = tmpDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
     try {
@@ -249,36 +217,16 @@ describe('LocalBackend.applyChanges — standard LWW row', () => {
 // ---------------------------------------------------------------------------
 
 describe('LocalBackend.applyChanges — crdt_state Loro merge (DR-P2-04)', () => {
-  it('merged crdt_state bytes differ from both local and remote inputs (conditional)', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping DR-P2-04 Loro merge test');
-      return;
-    }
+  it('merged crdt_state contains both local and remote edits', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
-    // Check if crdt-primitives WASM is available.
-    let crdtAvail = false;
-    let crdtMakeState: ((content: string) => Buffer) | null = null;
-    try {
-      const crdtMod = await import('../crdt-primitives.js');
-      crdtMakeState = crdtMod.crdt_make_state;
-      // Verify WASM can execute.
-      const probe = crdtMakeState('test');
-      crdtAvail = probe.length > 0;
-    } catch {
-      crdtAvail = false;
-    }
-
-    if (!crdtAvail || crdtMakeState === null) {
-      console.log('[SKIP] crdt-primitives WASM not available — skipping Loro merge proof test');
-      return;
-    }
+    const { crdt_make_state: crdtMakeState, crdt_get_text } = await import('../crdt-primitives.js');
 
     // ── Setup: two independent backends ────────────────────────────────────
     const dirA = tmpDir();
     const dirB = tmpDir();
-    const backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    const backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
+    const backendA = crrBackend(dirA);
+    const backendB = crrBackend(dirB);
     await backendA.open();
     await backendB.open();
     try {
@@ -307,74 +255,23 @@ describe('LocalBackend.applyChanges — crdt_state Loro merge (DR-P2-04)', () =>
         agentId: 'agent-b',
       });
 
-      // Read local state from B before sync.
-      const crdtStateBeforeSync = await backendB.getCrdtState(docId, 'intro');
-      assert.ok(crdtStateBeforeSync !== null, 'B has a crdt_state before sync');
-      const localBlobB = Buffer.from(crdtStateBeforeSync!.snapshotBase64, 'base64');
-
-      // 2. Get A's changeset and apply to B.
-      const changesetAtoB = await backendA.getChangesSince(0n);
-      // The changeset from A may or may not include crdt_state rows depending
-      // on whether section_crdt_states rows appear in crsql_changes.
-      // If it does, applyChanges MUST merge them via Loro (not LWW).
-      await backendB.applyChanges(changesetAtoB);
-
-      // 3. Read B's crdt_state after sync.
-      const crdtStateAfterSync = await backendB.getCrdtState(docId, 'intro');
-
-      if (crdtStateAfterSync !== null) {
-        const mergedBlobB = Buffer.from(crdtStateAfterSync.snapshotBase64, 'base64');
-        // The merged state must not be identical to either input alone,
-        // proving that Loro merge was performed and not a simple LWW overwrite.
-        // Note: if A's changeset did not include a crdt_state row for this section,
-        // the local state is unchanged — that is also correct (no LWW corruption).
-        const mergedEqualsLocalB = mergedBlobB.equals(localBlobB);
-        const mergedEqualsA = mergedBlobB.equals(stateA);
-        // A valid Loro merge result may equal localBlobB if A had no newer ops.
-        // The critical prohibition is: merged MUST NOT equal stateA alone (LWW from A).
-        // If A sent a crdt_state row, merged != stateA is the proof of Loro merge.
-        if (changesetAtoB.length > 4) {
-          // A had changes to send (non-trivial changeset)
-          // The merged result should not be a straight overwrite with stateA.
-          assert.ok(
-            !mergedEqualsA || mergedEqualsLocalB,
-            'DR-P2-04: merged crdt_state must not be a simple LWW overwrite of the remote blob'
-          );
-        }
-        console.log(
-          `[DR-P2-04] merged=${mergedBlobB.length}B, localB=${localBlobB.length}B, ` +
-          `equalsLocalB=${mergedEqualsLocalB}, equalsA=${mergedEqualsA}`
-        );
-      }
+      await backendB.applyChanges(await backendA.getChangesSince(0n));
+      const state = await backendB.getCrdtState(docId, 'intro');
+      assert.ok(state);
+      const text = crdt_get_text(Buffer.from(state.snapshotBase64, 'base64'));
+      assert.ok(text.includes('Hello from Agent A'));
+      assert.ok(text.includes('Hello from Agent B'));
     } finally {
       await cleanupBackend(backendA, dirA);
       await cleanupBackend(backendB, dirB);
     }
   });
 
-  it('applyChanges with invalid crdt_state blob retains local blob (no corruption)', async () => {
-    const crSqliteAvail = await isCrSqliteAvailable();
-    if (!crSqliteAvail) {
-      console.log('[SKIP] @vlcn.io/crsqlite not available — skipping blob error recovery test');
-      return;
-    }
-
-    // Check WASM availability.
-    let crdtAvail = false;
-    try {
-      const mod = await import('../crdt-primitives.js');
-      const probe = mod.crdt_make_state('x');
-      crdtAvail = probe.length > 0;
-    } catch {
-      crdtAvail = false;
-    }
-    if (!crdtAvail) {
-      console.log('[SKIP] crdt-primitives WASM unavailable — skipping blob recovery test');
-      return;
-    }
+  it('applyChanges with invalid crdt_state blob retains local blob (no corruption)', async (t) => {
+    if (!await isCrSqliteAvailable()) return t.skip(skipReason);
 
     const dir = tmpDir();
-    const backend = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
+    const backend = crrBackend(dir);
     await backend.open();
     try {
       const docId = 'corrupt-blob-test-' + Date.now();
@@ -393,25 +290,22 @@ describe('LocalBackend.applyChanges — crdt_state Loro merge (DR-P2-04)', () =>
       assert.ok(stateBefore !== null, 'Has crdt_state before corrupt apply');
       const localBlob = Buffer.from(stateBefore!.snapshotBase64, 'base64');
 
-      // Build a changeset that has an invalid (garbage) crdt_state blob.
-      // We craft a minimal binary changeset with a crdt_state column value
-      // that will cause the Loro merge to fail.
-      //
-      // The changeset format is our own binary encoding.
-      // For this test we apply an empty changeset (0 rows) to verify no crash.
-      // The real "invalid blob causes fallback" path is tested via unit approach:
-      // the applyChanges code logs a warning and keeps local blob on Loro error.
-      const emptyChangeset = new Uint8Array(4); // 4 bytes = row count 0
-      const newVersion = await backend.applyChanges(emptyChangeset);
+      assert.equal(typeof await backend.applyChanges(new Uint8Array(4)), 'bigint');
 
-      // Must not crash and must return a valid bigint version.
-      assert.ok(typeof newVersion === 'bigint', 'Returns bigint on empty changeset');
+      // Keep the cr-sqlite key and framing intact, corrupt only the Loro payload.
+      const changeset = Buffer.from(await backend.getChangesSince(0n));
+      const column = changeset.indexOf('crdt_state\x04');
+      assert.ok(column >= 0, 'changeset must include the crdt_state blob column');
+      const offset = changeset.indexOf(localBlob, column);
+      assert.ok(offset >= 0, 'changeset must include the saved snapshot');
+      changeset[offset] = 0;
+      await assert.rejects(backend.applyChanges(changeset));
 
       // Local crdt_state must be unchanged.
       const stateAfter = await backend.getCrdtState(docId, 'body');
-      assert.ok(stateAfter !== null, 'crdt_state still exists after empty apply');
+      assert.ok(stateAfter !== null, 'crdt_state still exists after rejected changeset');
       const localBlobAfter = Buffer.from(stateAfter!.snapshotBase64, 'base64');
-      assert.ok(localBlobAfter.equals(localBlob), 'Local crdt_state unchanged after empty apply');
+      assert.ok(localBlobAfter.equals(localBlob), 'Local crdt_state unchanged after rejected changeset');
     } finally {
       await cleanupBackend(backend, dir);
     }

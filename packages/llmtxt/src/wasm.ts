@@ -3,6 +3,8 @@ import { hashContent } from './hash.js';
 export { hashBlob, hashContent, fnv1aHash } from './hash.js';
 export * from './similarity/primitives.js';
 import { core } from './runtime.js';
+import { DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
+import { withError } from './wasm-error.js';
 
 // ── Compression ─────────────────────────────────────────────────
 
@@ -32,6 +34,30 @@ export async function decompress(data: Buffer): Promise<string> {
   return core().decompress(new Uint8Array(data));
 }
 
+/** WASM would wrap a negative or huge limit around to another number. */
+function checkedLimit(maxLen: number): number {
+  if (!Number.isInteger(maxLen) || maxLen < 0 || maxLen > 0xffff_ffff) {
+    throw new RangeError('maxLen must be a whole number of bytes below 4 GiB');
+  }
+  return maxLen;
+}
+
+/**
+ * Decompress zstd or legacy zlib bytes to UTF-8 with an output limit.
+ *
+ * @param data - Compressed bytes.
+ * @param maxLen - Maximum decompressed bytes (defaults to 128 MiB).
+ * @returns Decompressed UTF-8 text.
+ * @throws Error if decompression fails or output exceeds `maxLen`.
+ */
+export async function decompressBounded(
+  data: Buffer,
+  maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
+): Promise<string> {
+  const limit = checkedLimit(maxLen);
+  return withError(() => core().decompress_bounded(new Uint8Array(data), limit));
+}
+
 /**
  * Compress raw bytes using zstd, returning compressed bytes.
  *
@@ -55,6 +81,19 @@ export function zstdCompressBytes(data: Uint8Array): Uint8Array {
  */
 export function zstdDecompressBytes(data: Uint8Array): Uint8Array {
   return core().zstd_decompress_bytes(data);
+}
+
+/**
+ * Decompress raw zstd bytes with a maximum output size.
+ *
+ * @param data - zstd-compressed bytes.
+ * @param maxLen - Maximum decompressed bytes.
+ * @returns Decompressed raw bytes.
+ * @throws Error if decompression fails or output exceeds `maxLen`.
+ */
+export function zstdDecompressBytesBounded(data: Uint8Array, maxLen: number): Uint8Array {
+  const limit = checkedLimit(maxLen);
+  return withError(() => core().zstd_decompress_bytes_bounded(data, limit));
 }
 
 // ── Base62 ──────────────────────────────────────────────────────

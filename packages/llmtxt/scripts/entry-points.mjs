@@ -116,7 +116,7 @@ if (mode === 'time') {
     assert(Object.hasOwn(manifest.exports, './' + required), 'Missing llmtxt/' + required);
   }
   for (const key of Object.keys(manifest.exports)) {
-    if (key.includes('*') || key.endsWith('.wasm')) continue;
+    if (key.includes('*') || /\.(?:wasm|json)$/.test(key)) continue;
     const specifier = manifest.name + key.slice(1);
     const run = arg => JSON.parse(execFileSync(process.execPath, [script, arg, specifier], { encoding: 'utf8' }));
     const graph = run('graph');
@@ -133,6 +133,7 @@ if (mode === 'time') {
   const { loadZod } = await import('../dist/deferred-schema.js');
   assert.equal(await loadZod(), z);
   assert.equal(root.promptV1Schema.constructor, z.ZodObject);
+  const baseUrl = 'https://api.example.test';
   let socket;
   globalThis.WebSocket = class {
     static CONNECTING = 0;
@@ -140,7 +141,7 @@ if (mode === 'time') {
     constructor() { socket = this; }
     close() { this.readyState = 3; }
   };
-  const unsubscribe = root.subscribeSection('doc', 'intro', () => {});
+  const unsubscribe = root.subscribeSection('doc', 'intro', () => {}, { baseUrl });
   assert.equal(socket.readyState, 0);
   unsubscribe();
   assert.equal(socket.readyState, 3);
@@ -149,5 +150,5 @@ if (mode === 'time') {
   assert.equal(loro().Loro, (await import('loro-crdt')).Loro);
   const stateBase64 = crdt_make_state('hello').toString('base64');
   globalThis.fetch = async () => Response.json({ stateBase64 });
-  assert.equal(await root.getSectionText('doc', 'intro'), 'hello');
+  assert.equal(await root.getSectionText('doc', 'intro', { baseUrl }), 'hello');
 }

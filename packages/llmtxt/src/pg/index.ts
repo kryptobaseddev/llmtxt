@@ -3,7 +3,7 @@
  *
  * Import via: `import { PostgresBackend } from 'llmtxt/pg'`
  *
- * This subpath is intended for server-side use only (apps/backend).
+ * This subpath is intended for server-side use only.
  * Client-side and CLI code MUST use LocalBackend or RemoteBackend.
  */
 

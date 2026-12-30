@@ -61,6 +61,9 @@ export const CONTENT_LIMITS = {
   maxMergeSources: 10,
 } as const;
 
+/** Maximum decode size: a ten-source merge (100 MiB) plus 28 MiB headroom. */
+export const DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
+
 // ── API Versioning Constants ────────────────────────────────────
 
 /**

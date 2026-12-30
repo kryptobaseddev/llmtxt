@@ -12,8 +12,10 @@ export {
   decodeBase62,
   compress,
   decompress,
+  decompressBounded,
   zstdCompressBytes,
   zstdDecompressBytes,
+  zstdDecompressBytesBounded,
   generateId,
   hashContent,
   hashBlob,
@@ -143,7 +145,7 @@ export { STATE_CHANGING_METHODS } from './types.js';
 export type { AuditAction } from './types.js';
 
 // ── Content Limits ──────────────────────────────────────────────
-export { CONTENT_LIMITS } from './types.js';
+export { CONTENT_LIMITS, DEFAULT_MAX_DECOMPRESSED_BYTES } from './types.js';
 
 // ── API Versioning ──────────────────────────────────────────────
 export {

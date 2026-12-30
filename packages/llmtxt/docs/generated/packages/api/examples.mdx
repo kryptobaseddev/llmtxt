@@ -159,7 +159,7 @@ await backend.close();
 
 ## `PostgresBackend`
 
-*PostgresBackend — Backend implementation using drizzle-orm/postgres-js.  Registers as `fastify.backendCore` via apps/backend/src/plugins/postgres-backend-plugin.ts. All route handlers call `fastify.backendCore.*` instead of querying Drizzle directly.*
+*PostgresBackend — Backend implementation using drizzle-orm/postgres-js.*
 
 [View in API reference](/packages/./api/functions#postgresbackend)
 
@@ -170,6 +170,7 @@ const backend = new PostgresBackend({
   connectionString: process.env.DATABASE_URL,
 });
 await backend.open();
+backend.setSchema(schema);
 const doc = await backend.createDocument({ title: 'My Doc', createdBy: 'agent-1' });
 await backend.close();
 ```

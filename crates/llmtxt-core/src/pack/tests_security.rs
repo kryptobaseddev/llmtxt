@@ -913,6 +913,7 @@ fn property_builder_output_always_readable_by_default_reader() {
                     mime: mime.clone(),
                     sha256: sha,
                     byte_size,
+                    cold: false,
                 });
             }
             if rng.gen_bool(50) {
@@ -943,6 +944,7 @@ fn property_builder_output_always_readable_by_default_reader() {
                     mime: mime.clone(),
                     sha256: sha,
                     byte_size,
+                    cold: false,
                 });
             }
         }
@@ -1176,6 +1178,7 @@ fn run_exact_boundary_suite(
                     mime: mime_s.clone(),
                     sha256: sha,
                     byte_size: 16,
+                    cold: false,
                 });
             }
             *cur += 1;
@@ -1415,6 +1418,7 @@ fn run_exact_boundary_suite(
                 version_uid: "v_over_limit".to_string(),
                 parent_version_uid: None,
                 mime: "text/plain".to_string(),
+                cold: false,
             }],
         }],
         make_opts(),
@@ -1560,6 +1564,7 @@ fn hostile_manifest_string_clone_bomb_rejected_at_small_bound() {
             mime: big_mime.clone(),
             sha256: sha,
             byte_size: 14,
+            cold: false,
         })
         .collect();
 
@@ -1890,7 +1895,11 @@ fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
     let mut mid_sample = None;
     let mut last_sample = None;
 
-    for i in 0..870_000usize {
+    // With `cold: bool` on `ManifestRow` (+8 B struct padding + 1 B wire flag), 840,000 distinct
+    // small versions sit safely under the 256 MiB paged open ceiling (~262 MB) while still far
+    // exceeding the 256 MiB eager materialization budget (~345 MB).
+    const N_REPACK_VERSIONS: usize = 840_000;
+    for i in 0..N_REPACK_VERSIONS {
         let mut body = [0u8; 16];
         body[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         body[8..16]
@@ -1906,16 +1915,16 @@ fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
         );
         if i == 0 {
             first_sample = Some((sha, body_vec));
-        } else if i == 435_000 {
+        } else if i == N_REPACK_VERSIONS / 2 {
             mid_sample = Some((sha, body_vec));
-        } else if i == 869_999 {
+        } else if i == N_REPACK_VERSIONS - 1 {
             last_sample = Some((sha, body_vec));
         }
     }
 
     let (flat, _) = builder
         .build_flat()
-        .expect("870,000 small versions must build under Limits::default()");
+        .expect("840,000 small versions must build under Limits::default()");
     drop(builder);
 
     let s_first = first_sample.unwrap();
@@ -1930,9 +1939,9 @@ fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
             StageRegistry::default(),
             default_limits,
         )
-        .expect("paged PackReader must open 870k-version pack under default limits");
-        assert_eq!(reader.list_manifest().len(), 870_000);
-        assert_eq!(reader.object_count(), 870_000);
+        .expect("paged PackReader must open 840k-version pack under default limits");
+        assert_eq!(reader.list_manifest().len(), N_REPACK_VERSIONS);
+        assert_eq!(reader.object_count(), N_REPACK_VERSIONS);
         for (sha, want) in [&s_first, &s_mid, &s_last] {
             assert_eq!(
                 reader.read(sha, None, &default_limits),
@@ -1942,12 +1951,12 @@ fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
     }
 
     // 2. Eager PackTables::from_flat_bytes refuses cleanly with TooLargeForEagerDecode
-    //    (cannot materialize 870k ObjectRows + 870k ManifestRows within 256 MiB).
+    //    (cannot materialize 840k ObjectRows + 840k ManifestRows within 256 MiB).
     let rss_before = proc_status_kb("VmRSS:").unwrap_or(0);
     let eager_res = PackTables::from_flat_bytes(&flat, &codecs, &default_limits);
     let rss_after = proc_status_kb("VmRSS:").unwrap_or(0);
     eprintln!(
-        "[T853 eager_870k] rss_before_kb={} rss_after_kb={} rss_delta_kb={} err={:?}",
+        "[T853 eager_840k] rss_before_kb={} rss_after_kb={} rss_delta_kb={} err={:?}",
         rss_before,
         rss_after,
         rss_after.saturating_sub(rss_before),
@@ -1955,23 +1964,166 @@ fn repack_870k_versions_succeeds_and_eager_decoder_returns_too_large() {
     );
     assert!(
         matches!(eager_res, Err(PackError::TooLargeForEagerDecode(_))),
-        "870k-version pack must return TooLargeForEagerDecode in eager from_flat_bytes, got {:?}",
+        "840k-version pack must return TooLargeForEagerDecode in eager from_flat_bytes, got {:?}",
         eager_res.err()
     );
 
     // 3. Paged repack_flat succeeds under Limits::default() and remains readable bit-for-bit!
     let (repacked, _) = repack_flat(&flat, &[], make_opts(), codecs, None, &default_limits)
-        .expect("repack_flat must succeed on 870k-version pack under Limits::default()");
+        .expect("repack_flat must succeed on 840k-version pack under Limits::default()");
     drop(flat);
 
     let mut repacked_reader = PackReader::from_flat_owned(repacked)
-        .expect("paged PackReader must open repacked 870k-version pack under default limits");
-    assert_eq!(repacked_reader.list_manifest().len(), 870_000);
-    assert_eq!(repacked_reader.object_count(), 870_000);
+        .expect("paged PackReader must open repacked 840k-version pack under default limits");
+    assert_eq!(repacked_reader.list_manifest().len(), N_REPACK_VERSIONS);
+    assert_eq!(repacked_reader.object_count(), N_REPACK_VERSIONS);
     for (sha, want) in [&s_first, &s_mid, &s_last] {
         assert_eq!(
             repacked_reader.read(sha, None, &default_limits),
             ReadOutcome::Found(want.clone())
         );
     }
+}
+
+// One block larger than the cache and 200 distinct one-byte chunks in that block.
+fn repeated_block_pack(block_len: usize) -> Vec<u8> {
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    let body: Vec<u8> = (0..200).collect();
+    builder.add_object(body.clone());
+    let (mut tables, _) = builder.build_tables().unwrap();
+    let mut raw = body;
+    raw.resize(block_len, 0);
+    let block = &mut tables.blocks[0];
+    block.raw_len = raw.len() as u32;
+    block.sha256 = sha256_bytes(&raw);
+    block.data = ZstdCodec { level: 1 }.compress(&raw).unwrap();
+    tables.chunks = (0..200)
+        .map(|offset| ChunkLoc {
+            block_id: 0,
+            offset,
+            len: 1,
+            decoded_len: 1,
+        })
+        .collect();
+    tables.objects[0].slice_chunks = vec![(0..200).map(ChunkRef::Local).collect()];
+    tables
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .unwrap()
+}
+
+#[test]
+fn decode_budget_bounds_repeated_uncached_block_and_resets_per_operation() {
+    // Scale the 128 MiB block and limits down together for a fast regression test.
+    let flat = repeated_block_pack(128 << 10);
+    let limits = Limits {
+        max_cache_bytes: 64 << 10,
+        max_decode_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let mut reader = PackReader::from_flat_with(
+        &flat,
+        CodecRegistry::default(),
+        StageRegistry::default(),
+        limits,
+    )
+    .unwrap();
+    let sha = reader.list_objects()[0];
+    assert!(matches!(
+        reader.for_each_object(None, |_, _| Ok(())),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+    // The eighth decode would exceed the budget, regardless of remaining chunk count.
+    assert_eq!(reader.blocks_decoded(), 7);
+    assert!(matches!(
+        reader.search(&[255], None),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+    assert!(matches!(
+        reader.read_range(&sha, 199, 1, None, &limits),
+        ReadOutcome::Found(bytes) if bytes == [199]
+    ));
+}
+
+#[test]
+fn decode_budget_spans_the_whole_batch_even_on_cache_hits() {
+    let mut builder = PackBuilder::new(PackOptions::live());
+    let a = builder.add_object(vec![1; 32]);
+    let b = builder.add_object(vec![2; 32]);
+    let (tables, _) = builder.build_tables().unwrap();
+    let mut reader = PackReader::from_tables(tables).unwrap();
+    reader.get(&a, None).unwrap();
+    reader.get(&b, None).unwrap();
+    reader.limits.max_decode_bytes = 32;
+    assert!(matches!(
+        reader.get_many(&[a, b], None),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+    assert!(matches!(
+        reader.for_each_object(None, |_, _| Ok(())),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+    assert_eq!(reader.get(&a, None).unwrap(), [1; 32]);
+}
+
+#[test]
+fn object_pages_too_large_to_cache_spend_the_decode_budget() {
+    let mut builder = PackBuilder::new(PackOptions::live());
+    for i in 0..50u8 {
+        builder.add_object(vec![i; 8]);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    assert_eq!(reader.limits.max_decode_bytes, usize::MAX);
+    reader.limits.max_cache_bytes = 1;
+    let mut count = 0;
+    reader
+        .for_each_object(None, |_, _| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 50);
+    // Without the page, 50 decodes of one 400-byte block and its chunks fit.
+    reader.limits.max_decode_bytes = 50 * 1024;
+    assert!(matches!(
+        reader.for_each_object(None, |_, _| Ok(())),
+        Err(PackError::AllocationLimitExceeded("max_decode_bytes"))
+    ));
+}
+
+#[test]
+fn a_full_cache_keeps_the_object_page_a_scan_is_using() {
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    let mut state = 1u32;
+    let bodies = 40 * 4096;
+    for _ in 0..40 {
+        let body: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b'a' + (state >> 24) as u8 % 26
+            })
+            .collect();
+        builder.add_object(body);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    // The block fits, but the block and all of its chunks together do not.
+    reader.limits.max_cache_bytes = bodies * 5 / 4;
+    // One decode of each block, chunk and page, with room to spare.
+    reader.limits.max_decode_bytes = bodies * 2 + (64 << 10);
+    reader.for_each_object(None, |_, _| Ok(())).unwrap();
+    assert_eq!(reader.blocks_decoded(), 1);
+    reader.search(b"not in this pack", None).unwrap();
 }

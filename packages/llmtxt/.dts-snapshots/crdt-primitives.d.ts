@@ -3,7 +3,7 @@
  *
  * These six functions implement the core Loro sync protocol at the binary
  * level. They are the single source of truth for CRDT operations in the
- * backend. All callers (apps/backend) MUST import from this module via the
+ * backend. All callers MUST import from this module via the
  * `llmtxt/crdt-primitives` subpath rather than importing `yjs` or `loro-crdt`
  * directly.
  *
@@ -56,6 +56,7 @@ export declare function crdt_encode_state_as_update(state: Buffer): Buffer;
  * @param state  - current state bytes (may be empty for a new section).
  *   Empty state is treated as an empty Loro Doc.
  * @param update - incoming Loro update or snapshot bytes from a client.
+ * @throws If the update or base is corrupt or lacks dependencies.
  * @returns New Loro snapshot bytes ready for section_crdt_states.crdt_state.
  */
 export declare function crdt_apply_update(state: Buffer, update: Buffer): Buffer;
@@ -68,9 +69,11 @@ export declare function crdt_apply_update(state: Buffer, update: Buffer): Buffer
  * The WASM function expects a packed buffer: `[len1:u32le][bytes1][len2:u32le]...`
  *
  * @param updates - array of Loro update Buffers from section_crdt_updates.
+ * @param base - shared snapshot required when updates depend on prior edits.
+ * @throws If the batch is corrupt or lacks dependencies.
  * @returns Single Loro snapshot encoding the merged state.
  */
-export declare function crdt_merge_updates(updates: Buffer[]): Buffer;
+export declare function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer;
 /**
  * Extract the Loro VersionVector from a state snapshot.
  *

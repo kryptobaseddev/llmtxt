@@ -165,7 +165,8 @@ fn every_expansion_checks_permissions_and_digest_before_delivery() {
         rendered.diagnostics[0].code,
         DiagnosticCode::PassageNotFound
     );
-    assert_eq!(resolver.checked.get(), 3);
+    // The failed passage is checked again before delivery too.
+    assert_eq!(resolver.checked.get(), 4);
     assert_eq!(resolver.ordinary.get(), 2);
     assert_eq!(
         expand(&embed, &resolver, ExpandOptions::default()).text,
@@ -180,7 +181,7 @@ fn every_expansion_checks_permissions_and_digest_before_delivery() {
     assert_eq!(denied.diagnostics[0].code, DiagnosticCode::Missing);
     assert!(!denied.html.contains(RULE));
     assert!(!denied.html.contains("hx-get"));
-    assert_eq!(resolver.checked.get(), 7);
+    assert_eq!(resolver.checked.get(), 8);
 }
 
 #[test]

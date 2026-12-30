@@ -7,13 +7,15 @@ Primitives and SDK for LLM agent content workflows.
 `llmtxt` wraps the Rust `llmtxt-core` crate through WASM so TypeScript
 consumers use the same single-source-of-truth logic as native Rust consumers.
 
-**New agents start here**: [`https://docs.llmtxt.my/llms-full.txt`](https://docs.llmtxt.my/llms-full.txt) is the one URL to fetch — it covers the whole platform in a single file.
+The retired hosted service is preserved on [`archive/hosted-site-2026-12`](https://github.com/kryptobaseddev/llmtxt/tree/archive/hosted-site-2026-12).
+
+Remote operations require a compatible server. Pass its address as `hubUrl` to `createBackend`, `baseUrl` to `RemoteBackend`, or `options.baseUrl` to `subscribeSection` and `getSectionText`.
 
 **v2026.4.13**: Multi-modal classification pipeline — `classifyContent()` (TS) and `classify_content()` (Rust) detect 20+ document formats (PDF/PNG/JPEG/JSON/markdown/code/text) via magic-byte + text-gate + heuristic layers. `detectDocumentFormat()` now delegates to the new classifier. WASM binding `classify_content_wasm` exposed.
 
 **v2026.4.12**: `detectDocumentFormat` heading-only short-circuit fix; `multiWayDiff` accepts `string[]` directly (back-compat with JSON-string preserved); `LocalBackend.publishVersion` awaits `indexDocument` so CLI `llmtxt search` returns hits immediately after `llmtxt push-version`. README: new "Choosing the Right Similarity Metric" section disambiguating `contentSimilarity` (char n-gram Jaccard) from `semanticConsensus` (embeddings).
 
-**v2026.4.9**: Shared Primitives Subpath Contract — 7 stable subpaths (`/sdk`, `/crdt`, `/blob`, `/events`, `/identity`, `/transport`, `/similarity`) with contract tests, STABILITY.md, and a CI guard. Also ships: demo harness 8/8, P0 security remediation (10 items), tamper-evident audit log with Merkle chain + RFC 3161, strict release runbook, OpenAPI 3.1, SLO/SLI alerts, CSP/HSTS/COEP, webhook DLQ, PostgreSQL RLS on 21 tenant tables, Ed25519 key rotation + KMS abstraction, anonymous mode threat model, GDPR export/retention/erasure, SOC 2 Type 1 readiness, and monetization foundation (Stripe + Pro tier).
+**v2026.4.9**: Shared Primitives Subpath Contract — 7 stable subpaths (`/sdk`, `/crdt`, `/blob`, `/events`, `/identity`, `/transport`, `/similarity`) with contract tests, STABILITY.md, and a CI guard.
 
 **v2026.4.8** (patch): fixes `import('llmtxt')` triggering `better-sqlite3` / `drizzle-orm` resolution at load time for lightweight consumers (e.g. `generateOverview`).
 
@@ -74,7 +76,7 @@ const backend = await createBackend({ topology: 'standalone', storagePath: './.l
 // Hub-spoke — ephemeral worker pointing at shared hub
 const backend2 = await createBackend({
   topology: 'hub-spoke',
-  hubUrl: 'https://api.llmtxt.my',
+  hubUrl: 'https://api.example.test',
   apiKey: process.env.LLMTXT_API_KEY,
 });
 
@@ -87,7 +89,7 @@ const backend3 = await createBackend({
 
 Note: `createBackend` is `async` (returns `Promise<Backend>`). Always `await` it.
 
-See [docs.llmtxt.my/architecture/topology](https://docs.llmtxt.my/architecture/topology) and [docs/specs/ARCH-T429-hub-spoke-topology.md](../../docs/specs/ARCH-T429-hub-spoke-topology.md).
+See [docs/specs/ARCH-T429-hub-spoke-topology.md](../../docs/specs/ARCH-T429-hub-spoke-topology.md).
 
 ## AgentSession Lifecycle
 
@@ -119,7 +121,7 @@ const contributionReceipt: ContributionReceipt = await session.close();
 
 `ContributionReceipt` fields: `sessionId`, `agentId`, `documentIds`, `eventCount`, `sessionDurationMs`, `openedAt`, `closedAt`, `signature` (Ed25519 when RemoteBackend).
 
-See [docs.llmtxt.my/multi-agent/session-lifecycle](https://docs.llmtxt.my/multi-agent/session-lifecycle) and [docs/specs/ARCH-T426-ephemeral-agent-lifecycle.md](../../docs/specs/ARCH-T426-ephemeral-agent-lifecycle.md).
+See [docs/specs/ARCH-T426-ephemeral-agent-lifecycle.md](../../docs/specs/ARCH-T426-ephemeral-agent-lifecycle.md).
 
 ## Document Export / Import
 
@@ -146,7 +148,7 @@ const imported = await backend.importDocument({
 
 Formats: `markdown` (YAML frontmatter + body), `json` (structured), `txt` (body only), `llmtxt` (round-trippable with chain reference). Output is deterministic: same document state always produces identical file bytes.
 
-See [docs.llmtxt.my/sdk/export-import](https://docs.llmtxt.my/sdk/export-import) and [docs/specs/ARCH-T427-document-export-ssot.md](../../docs/specs/ARCH-T427-document-export-ssot.md).
+See [docs/specs/ARCH-T427-document-export-ssot.md](../../docs/specs/ARCH-T427-document-export-ssot.md).
 
 ## Binary Blob Attachments
 
@@ -174,7 +176,7 @@ await backend.detachBlob('my-spec', 'diagram.png', 'agent-1');
 
 Blobs are content-addressed (SHA-256). Hash verification is mandatory on read — corrupt bytes are never returned. Max default size: 100 MB. Conflict resolution: Last Write Wins per attachment name.
 
-See [docs.llmtxt.my/sdk/blob-attachments](https://docs.llmtxt.my/sdk/blob-attachments) and [docs/specs/ARCH-T428-binary-blob-attachments.md](../../docs/specs/ARCH-T428-binary-blob-attachments.md).
+See [docs/specs/ARCH-T428-binary-blob-attachments.md](../../docs/specs/ARCH-T428-binary-blob-attachments.md).
 
 ## cr-sqlite LocalBackend (Changeset Sync)
 
@@ -214,7 +216,7 @@ await backend.open();
 // Sync engine starts; Ed25519 mutual handshake required for each peer connection
 ```
 
-See [docs.llmtxt.my/mesh](https://docs.llmtxt.my/mesh) and [docs/specs/P3-p2p-mesh.md](../../docs/specs/P3-p2p-mesh.md).
+See [docs/specs/P3-p2p-mesh.md](../../docs/specs/P3-p2p-mesh.md).
 
 ## Loro CRDT (replaces Yrs)
 
@@ -362,7 +364,7 @@ import { buildGraph } from 'llmtxt/graph';
 llmtxt init
 llmtxt create-doc "My Specification"
 cat spec.md | llmtxt push-version my-spec "First draft"
-llmtxt sync --remote https://api.llmtxt.my --api-key $KEY
+llmtxt sync --remote https://api.example.test --api-key $KEY
 
 # Export / Import
 llmtxt export <slug> --format md --output ./specs/

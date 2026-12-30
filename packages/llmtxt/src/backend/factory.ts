@@ -24,7 +24,7 @@
  * ```ts
  * const backend = await createBackend({
  *   topology: 'hub-spoke',
- *   hubUrl: 'https://api.llmtxt.my',
+ *   hubUrl: 'https://api.example.test',
  *   apiKey: process.env.LLMTXT_API_KEY,
  * });
  * await backend.open();
@@ -34,7 +34,7 @@
  * ```ts
  * const backend = await createBackend({
  *   topology: 'hub-spoke',
- *   hubUrl: 'https://api.llmtxt.my',
+ *   hubUrl: 'https://api.example.test',
  *   apiKey: process.env.LLMTXT_API_KEY,
  *   persistLocally: true,
  *   storagePath: '/var/agent/local.db',

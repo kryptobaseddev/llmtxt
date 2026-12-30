@@ -41,7 +41,7 @@ pub fn read<'a>(docs: &[(&str, &'a str)], address: &str) -> Option<&'a str>
 
 ## Editing
 
-`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
+`scan_utf16` reports every span in UTF-16 code units for JavaScript `source.slice(start, end)`. All other Rust functions use UTF-8 byte offsets. In particular, section and block edits, reference rewrites, manifests and diagnostics (including HTML and expansion diagnostics) accept and return byte spans only. Convert those spans against the corresponding original or edited string before slicing in JavaScript. Both scans preserve the original text, including BOM, tabs, combining marks, CRLF, CR and LF. Each line ending counts once. Both modes compute lowercase SHA-256 over the **original UTF-8 bytes** of each section and block.
 
 Top-level blocks include paragraphs, headings, lists, tables, block quotes, thematic breaks, frontmatter, HTML, fenced code, components and `cleo-html`. A list or quote owns its children. The `other` kind covers unclassified content such as indented code, standalone separators, a BOM and blank lines. Concatenating all block slices reconstructs the input exactly.
 
@@ -182,6 +182,7 @@ The last three outcomes include the verified passage in `text` when a range was 
 ```rust
 pub trait Resolver {
     fn resolve(&self, reference: &Reference<'_>) -> Resolution;
+    fn immutable_source(&self, reference: &Reference<'_>) -> Option<&dyn ImmutableSource> { None }
     fn resolve_citation(&self, reference: &Reference<'_>) -> Option<CitationTarget> { None }
     fn resolve_digest(&self, reference: &Reference<'_>) -> Option<DigestTarget> {
         self.resolve_citation(reference).map(DigestTarget::Document)
@@ -196,17 +197,61 @@ pub enum Resolution {
 
 The host supplies the whole authorized revision, canonical address and content hash. Return `Missing` for both missing and forbidden documents. Refuse stale or ambiguous requests at the host boundary. Authorized navigation stays intact in expanded text. Each withheld reference becomes `…` in text and HTML, including on cycles and unknown views. A resource limit instead yields `⟨incomplete⟩` and the serialized `incomplete` field names the first limit (for example, `resolutionLimit`). Oversized HTML input has an empty body and `byteLimit`. The authored source never changes.
 
-`expand`, resolver-backed `render_html`, `reader_map` and `reader_graph` check each occurrence at load and check successful inclusions again before delivery. Two identical authorized references take four calls. Two refusals take two. A denial or changed binding at delivery suppresses all affected copies and their provenance across aliases of the same canonical address. An earlier grant never authorizes another occurrence. Supply the same stable, reader-safe `address` on `Resolution::Found`, `CitationTarget` and `DigestTarget::Section` whenever they bind to the same source. For example, when `doc` and a passage in `doc@3` name the same record, both routes return the same address. The engine still checks the requested revision separately.
+`expand`, resolver-backed `render_html`, `reader_map` and `reader_graph` check each occurrence at load and check everything they loaded again before delivery, including documents they did not show and targets that failed a passage, digest or size check. Two identical authorized references take four calls. Two refusals take two. A denial or changed binding after an earlier grant discards the whole result. The engine starts over and treats every alias of that canonical address as missing from the start, so neither the document nor the budget it used can show in the output. All other references are checked again, and the host is not asked again about requests it refused. After four tries without a stable answer, every reference becomes `⟨incomplete⟩`. One unavoidable gap: a refusal carries no address, so another form of the request (an alias, passage or digest pin) refused only once does not withdraw a document that every later check still grants. An earlier grant never authorizes another occurrence. Supply the same stable, reader-safe `address` on `Resolution::Found`, `CitationTarget` and `DigestTarget::Section` whenever they bind to the same source. For example, when `doc` and a passage in `doc@3` name the same record, both routes return the same address. The engine still checks the requested revision separately.
+
+In both passes the engine checks all top-level references in source order before descending into embeds and pins. Corpus readers do this across documents in address order. Each admission reserves a delivery check. With two admitted roots, at most 510 successful nested checks and their delivery checks fit. An unchecked nested reference withholds the enclosing pin.
+
+Hosts that separate authorization from loading can opt into `Resolver::immutable_source` for current immutable documents. Select the store by route. Use the combined methods for sections, mutable sources and revision history. The default keeps every combined lookup. A split store must call its live access policy in `ImmutableSource::authorize` for every occurrence at `Check::Admission` and again at `Check::Delivery`. Return `None` there for missing or refused requests. Never signal a refusal by changing the store selection.
+
+Return a `SourceKey` containing the project, subject, binding, route, immutable version, non-secret grant identifier, exact passage range, canonical address and served revision. The key must uniquely identify the authorized bytes across all stores in the request. Use `None` for an absent range or revision. Delivery requires the same key. Only `load` can be skipped, and only after fresh authorization. The engine retains up to `max_bytes` of verified document bytes for one try. It charges byte limits and checks fingerprints on every use. Pending pin tokens have their own `max_bytes` cap.
 
 `Expanded.sources` lists unique pairs of reader address and SHA-256 in first-use order. `Source.hash` covers exactly the UTF-8 text the embed contributes to `Expanded.text`, after redaction and nested expansion. This applies to full documents, outlines, summaries, blocks, sections, passages and the formatted card itself. Card sizes count projected bytes. Different views of one record can have different hashes. The fetched body digest and host-supplied hash stay internal to delivery verification. For a partial digest embed or a pin that could fingerprint nested references, the reader drops the digest suffix from the displayed address and omits the raw pin from headings, navigation, graph and map. The authorized child still renders inline.
 
 The Rust `diagnostics` fields include reasons, source spans and enclosing addresses for authorized editors only. Both result types omit diagnostics from serialization.
 
-`ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. One operation allows 256 embed attempts and 1,024 resolver calls across the document and its children, including misses and reserved delivery checks. Separate byte limits cover selected views and projected Markdown size. Each pass has the configured byte limit for whole targets and another for passages, plus 5 MiB for resolver metadata. A card or fragment charges the entire fetched document.
+`ExpandOptions::default()` uses `max_depth: 3`, `max_bytes: 5 MiB` and `default_view: View::Full`. Other views are `Outline`, `Summary` and `Card`. One try allows 256 embed attempts and 1,024 resolver calls across the document and its children, including misses and reserved delivery checks. An operation has one try, plus up to three more if access changes while it runs, so a host sees at most 4,096 calls. Separate byte limits cover selected views and projected Markdown size. Each pass has the configured byte limit for whole targets and another for passages, plus 5 MiB for resolver metadata. A card or fragment charges the entire fetched document.
 
 Supply unique `(address, source)` pairs. Use `reader_graph` with authorized source documents and the reader’s resolver. It omits withheld edges, backlinks and dangling targets. Its offsets count the marker in place of the original token. Check `truncated` before treating the graph as complete. Use `reader_map` for the same access checks on map entries. Its `text` contains titles, IDs, lengths, hashes and counts derived from the reader projection. Raw `graph`, `map` and `read` operate on the unfiltered authoring corpus. `map` lists documents first, then sections, with title, byte size, the first eight SHA-256 hex digits and link counts. It estimates tokens as `ceil(UTF-8 bytes / 4)`. `read` returns the original slice at a document, section, heading or block address without expanding embeds.
 
-T857 will measure the WASM size cost of `icu_properties` after exporting the scanner, with `unicode-general-category` as the fallback.
+## JavaScript
+
+`llmtxt/lmd` loads its WASM on import and needs Node. `llmtxt/lmd/web` has the same functions for browsers and workers. It loads nothing on import, so server-side rendering can import it, and its functions throw until `init` completes.
+
+```ts
+import wasmUrl from 'llmtxt/lmd/web.wasm?url'; // Vite
+
+const lmd = await import('llmtxt/lmd/web');
+await lmd.init(wasmUrl);
+const { references } = lmd.scan(source, 'utf16');
+```
+
+`init` accepts a URL to fetch, the bytes (`BufferSource`) or a compiled `WebAssembly.Module`, and has no default. Serve the file as `application/wasm` from your own origin. With a Content Security Policy, allow `'wasm-unsafe-eval'` in `script-src`. Each worker calls `init` itself. Repeated calls share the first successful load.
+
+Names use camel case. Methods of `BlockIdMap` become `editTrackedSection`, `editTrackedBlock` and `rewriteTrackedReferences`. An `EditConflict` arrives as `{ ok: false, conflict }` and other errors are thrown.
+
+`expand`, `renderHtml`, `checkCitations`, `readerMap` and `readerGraph` take a `Resolver` with **synchronous** methods, because the engine asks again before delivery. A method that answers from data fetched earlier limits the second check to the age of that data. Results are safe for the reader. Pass `onDiagnostics` to receive the editor-only reasons separately.
+
+| Spans | Functions |
+| --- | --- |
+| In the unit you pass, `'utf8'` by default | `scan`, `lint`, `componentManifest`, `checkCitations`, `cite`, `graph`, all edits and rewrites, `fromAgentView` |
+| Always UTF-8 bytes | `Passage.bytes`, `BlockIdMap` including `preserved`, diagnostics from `onDiagnostics`, `Rendered.frontmatter`, `readerGraph` |
+
+`utf16Span(text, span)` converts a UTF-8 span when you hold the text that it indexes. Build a `BlockIdMap` from a `'utf8'` scan.
+
+JavaScript turns the record value `1.0` into `1` and rounds integers above 2^53. `humanView` and `agentView` refuse a leaf changed that way. Pass `{ source, ids }` to `agentView` to avoid the round trip.
+
+The npm package includes the fixtures below `llmtxt/fixtures/lmd/`, starting at `manifest.json`.
+
+### Scanner size in WASM
+
+The scanner uses `icu_properties` for Unicode letters and numbers. In a control build we removed that direct dependency and replaced `letter_or_number` with `char::is_alphanumeric`. The control also accepts some combining marks, so it is unsuitable for matching IDs. Both builds still use ICU indirectly through `url` and `idna`.
+
+The table gives byte counts for `llmtxt_core_bg.wasm` alone, first raw and then compressed with Node's `gzipSync` at level 9. Both builds used Rust 1.101.0 and wasm-pack 0.15.2 on macOS arm64 with the same locked versions, release profile and wasm-opt settings.
+
+| Target and features | With scanner ICU, raw / gzip | Without scanner ICU, raw / gzip | Change from using ICU |
+| --- | ---: | ---: | ---: |
+| Node (`nodejs`, `crdt,pack`) | 3,881,184 / 1,447,876 | 3,881,176 / 1,448,668 | +8 / −792 |
+| Browser (`web`, `pack`) | 2,399,842 / 871,492 | 2,401,214 / 871,320 | −1,372 / +172 |
 
 ## Leaves and views
 

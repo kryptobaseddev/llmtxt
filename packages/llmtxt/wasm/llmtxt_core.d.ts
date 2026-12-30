@@ -39,6 +39,34 @@ export enum DocumentState {
 }
 
 /**
+ * A paged pack reader. wasm-bindgen supplies free() for deterministic release.
+ */
+export class PackArchive {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * List all aliases without decompressing any blocks.
+     */
+    list(): string;
+    /**
+     * Validate the pack directory before exposing any entries. Blocks stay lazy.
+     */
+    constructor(data: any);
+    /**
+     * Restore and verify the exact bytes of one logical version.
+     */
+    read(version: any): Uint8Array;
+    /**
+     * Return all manifest aliases for exact indexed byte matches.
+     */
+    search(literal: any): string;
+    /**
+     * Reconstruct and verify every object, including historical versions.
+     */
+    verify(): void;
+}
+
+/**
  * WASM: build and sign an A2A message.
  *
  * Parameters:
@@ -284,8 +312,8 @@ export function cosine_similarity_wasm(a_json: string, b_json: string): number;
  * * `state`  — current state bytes (may be empty for a new section).
  * * `update` — incoming Loro update or snapshot bytes from a client.
  *
- * # Returns
- * New snapshot bytes suitable for persisting, or empty vec on decode error.
+ * # Errors
+ * Returns an error for invalid input, missing dependencies or a failed export.
  */
 export function crdt_apply_update(state: Uint8Array, update: Uint8Array): Uint8Array;
 
@@ -379,13 +407,19 @@ export function decode_base62(s: string): bigint;
  * - `0xFD 0x2F 0xB5 0x28` → zstd (RFC 8478)
  * - `0x78 __` (zlib CMF byte) → zlib/deflate (RFC 1950, legacy)
  *
- * This guarantees backward compatibility: all rows written before the zstd
- * migration continue to decode correctly without a schema change.
- *
  * # Errors
  * Returns an error string if decompression or UTF-8 conversion fails.
  */
 export function decompress(data: Uint8Array): string;
+
+/**
+ * Decompress bytes to UTF-8, rejecting output larger than `max_len`.
+ *
+ * # Errors
+ * Returns an error if the output exceeds `max_len`, decompression fails, or
+ * the output is not UTF-8.
+ */
+export function decompress_bounded(data: Uint8Array, max_len: number): string;
 
 /**
  * WASM-exposed default max content bytes.
@@ -688,6 +722,126 @@ export function jaccard_similarity_wasm(a: string, b: string): number;
 export function l2_normalize_wasm(vec_json: string): string;
 
 /**
+ * Emit the agent view of `{leaves}`, or of `{source, ids}` without a
+ * round trip of the leaves through JavaScript numbers.
+ */
+export function lmd_agent_view(input_json: string, options_json: string): string;
+
+/**
+ * Recognize a complete AKB address. Returns `null` for any other address.
+ */
+export function lmd_akb_pin(address: string): string;
+
+/**
+ * Check every citation in `source` once. For editors only.
+ */
+export function lmd_check_citations(source: string, offsets: string, resolver: Function): string;
+
+/**
+ * Write a checked citation of a `{start, end}` range of `target_source`.
+ */
+export function lmd_cite(address: string, target_source: string, span_json: string, offsets: string): string;
+
+/**
+ * List components, references and provenance without resolving anything.
+ */
+export function lmd_component_manifest(source: string, offsets: string): string;
+
+/**
+ * Replace a block by its scanned ID or, with an ID map, by its caller ID.
+ */
+export function lmd_edit_block(source: string, block_id: string, new_text: string, expected_sha256: string, ids_json: string | null | undefined, offsets: string): string;
+
+/**
+ * Replace the block that occupies exactly `span_json`.
+ */
+export function lmd_edit_block_at(source: string, span_json: string, new_text: string, expected_sha256: string, offsets: string): string;
+
+/**
+ * Replace a section. With an ID map, also carry its IDs over the edit.
+ */
+export function lmd_edit_section(source: string, section_id: string, new_text: string, expected_sha256: string, ids_json: string | null | undefined, offsets: string): string;
+
+/**
+ * Expand embeds. Returns the reader-safe `result` and, separately, the
+ * editor-only `diagnostics` in UTF-8 bytes.
+ */
+export function lmd_expand(source: string, options_json: string, resolver: Function): string;
+
+/**
+ * Apply an edited agent view to the revision it was made from.
+ */
+export function lmd_from_agent_view(base_source: string, ids_json: string, edited_view: string, offsets: string): string;
+
+/**
+ * Unfiltered authoring graph of `[address, source]` pairs.
+ */
+export function lmd_graph(docs_json: string, offsets: string): string;
+
+/**
+ * Concatenate leaves into Markdown.
+ */
+export function lmd_human_view(leaves_json: string): string;
+
+/**
+ * Import a revision as leaves. The map needs an ID for every block.
+ */
+export function lmd_leaves(source: string, ids_json: string): string;
+
+/**
+ * Report hidden characters as an array of diagnostics.
+ */
+export function lmd_lint(source: string, offsets: string): string;
+
+/**
+ * Find the single current record for a subject in an authorized snapshot.
+ */
+export function lmd_lookup_subject(records_json: string, subject: string, scope: string): string;
+
+/**
+ * Unfiltered authoring map of `[address, source]` pairs, as plain text.
+ */
+export function lmd_map(docs_json: string, token_budget: number): string;
+
+/**
+ * Read a map address verbatim. Returns `undefined` when it does not exist.
+ */
+export function lmd_read(docs_json: string, address: string): string | undefined;
+
+/**
+ * Graph with every reference checked. Spans are UTF-8 bytes of the redacted
+ * sources, which are not returned.
+ */
+export function lmd_reader_graph(docs_json: string, resolver: Function): string;
+
+/**
+ * Map with every reference checked, in the same envelope as `lmd_expand`.
+ */
+export function lmd_reader_map(docs_json: string, token_budget: number, resolver: Function): string;
+
+/**
+ * Create a record leaf from a JSON object.
+ */
+export function lmd_record_leaf(id: string, fields_json: string): string;
+
+/**
+ * Render an HTML fragment, in the same envelope as `lmd_expand`. Without a
+ * resolver, references stay unchecked for an authorized author.
+ */
+export function lmd_render_html(source: string, options_json: string, resolver?: Function | null): string;
+
+/**
+ * Replace the local targets of one reference kind and scheme.
+ */
+export function lmd_rewrite_references(source: string, input_json: string, ids_json: string | null | undefined, offsets: string): string;
+
+/**
+ * Scan `source` into an `LmdDoc`. `offsets` selects `utf8` bytes or `utf16`
+ * code units here and in every other function that takes it.
+ */
+export function lmd_scan(source: string, offsets: string): string;
+
+/**
  * Mark reviews as stale for the given version. JSON I/O for WASM.
  *
  * Returns a JSON array of updated reviews.
@@ -718,6 +872,11 @@ export function min_hash_fingerprint_wasm(text: string, num_hashes: number, ngra
  * `{"error": "<message>"}` on failure.
  */
 export function multi_way_diff_wasm(base: string, versions_json: string): string;
+
+/**
+ * Build one self-contained pack from version records and their raw byte views.
+ */
+export function pack_build(versions: any): Uint8Array;
 
 /**
  * Execute a JSONPath query against JSON content.
@@ -986,3 +1145,10 @@ export function zstd_compress_bytes(data: Uint8Array): Uint8Array;
  * Accepts a `Uint8Array` from JavaScript.
  */
 export function zstd_decompress_bytes(data: Uint8Array): Uint8Array;
+
+/**
+ * WASM binding: decompress zstd bytes with a maximum output size.
+ *
+ * Accepts a `Uint8Array` from JavaScript and rejects output above `max_len`.
+ */
+export function zstd_decompress_bytes_bounded(data: Uint8Array, max_len: number): Uint8Array;

@@ -1,7 +1,7 @@
 /**
  * sync-engine.test.ts — T417: Mesh Sync Engine tests
  *
- * 6 tests covering:
+ * Tests covering:
  *  1. Periodic sync triggers sendChangeset for each peer.
  *  2. Local changeset is signed before transmission.
  *  3. Unsigned inbound changeset is rejected (SECURITY).
@@ -14,7 +14,7 @@
 
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 
 import { AgentIdentity } from '../identity.js';
 import {
@@ -182,6 +182,56 @@ describe('SyncEngine', () => {
     assert.ok(typeof env.sig === 'string' && env.sig.length > 0, 'sig must be present');
     assert.ok(typeof env.integrityHash === 'string' && env.integrityHash.length === 64, 'integrityHash must be hex sha256');
     assert.equal(env.from, identity.pubkeyHex);
+  });
+
+  it('never skips unsent local edits when applying an inbound changeset advances the DB clock', { timeout: 5000 }, async () => {
+    const other = await makeIdentity();
+    const peer = (id: AgentIdentity) => ({
+      agentId: id.pubkeyHex, address: 'mock', pubkeyBase64: Buffer.from(id.pk).toString('base64'),
+    });
+    const sentSince: bigint[] = [];
+    const backend = mockBackend();
+    backend.getChangesSince = async (version: bigint) => {
+      sentSince.push(version);
+      return new Uint8Array([42]);
+    };
+    const outgoing = mockTransport();
+    const incoming = mockTransport();
+    const a = new SyncEngine({
+      backend, identity, transport: outgoing, discovery: mockDiscovery([peer(other)]), syncIntervalMs: 100_000,
+    });
+    const b = new SyncEngine({
+      backend: mockBackend({ changes: new Uint8Array([99]) }), identity: other,
+      transport: incoming, discovery: mockDiscovery([peer(identity)]), syncIntervalMs: 100_000,
+    });
+    async function deliver(to: SyncEngine, transport: typeof incoming, from: AgentIdentity, bytes: Uint8Array) {
+      const applied = once(to, 'applied');
+      transport.listener!(from.pubkeyHex, bytes);
+      await applied;
+    }
+    await a.start();
+    await b.start();
+    try {
+      await b.syncNow();
+      await deliver(a, outgoing, other, incoming.sent[0].data);
+      await a.syncNow();
+      // A successful socket send alone cannot acknowledge a lost packet.
+      await a.syncNow();
+      assert.deepEqual(sentSince, [0n, 0n]);
+      await deliver(b, incoming, identity, outgoing.sent[1].data);
+      await b.syncNow();
+      const reply = incoming.sent[1].data;
+      const forged = JSON.parse(new TextDecoder().decode(reply.subarray(1)));
+      forged.appliedSig = '00'.repeat(64);
+      await deliver(a, outgoing, other, Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(forged))]));
+      await a.syncNow();
+      assert.deepEqual(sentSince, [0n, 0n, 0n], 'invalid receipt cannot advance the cursor');
+      await deliver(a, outgoing, other, reply);
+      await a.syncNow();
+      assert.deepEqual(sentSince, [0n, 0n, 0n, 1n]);
+    } finally {
+      await Promise.all([a.stop(), b.stop()]);
+    }
   });
 
   it('test-3: SECURITY — unsigned inbound changeset is rejected before applyChanges', async () => {

@@ -112,7 +112,7 @@ describe('loadCrSqliteExtensionPath — package absent', () => {
 // ---------------------------------------------------------------------------
 
 describe('loadCrSqliteExtensionPath — package present', () => {
-  it('returns a non-empty string when @vlcn.io/crsqlite is installed', async () => {
+  it('returns a non-empty string when @vlcn.io/crsqlite is installed', async (t) => {
     // Attempt to import the real package. If absent, skip gracefully.
     let packageAvailable = false;
     try {
@@ -123,11 +123,7 @@ describe('loadCrSqliteExtensionPath — package present', () => {
     }
 
     if (!packageAvailable) {
-      // Soft-skip: record that the package is absent; test passes.
-      console.log(
-        '[SKIP] @vlcn.io/crsqlite not installed — skipping presence assertion'
-      );
-      return;
+      return t.skip('@vlcn.io/crsqlite not installed');
     }
 
     const result = await loadCrSqliteExtensionPath();

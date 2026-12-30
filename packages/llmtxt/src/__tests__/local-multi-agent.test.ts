@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { crrBackend, isCrSqliteAvailable, skipReason } from './crr-fixture.js';
 import { LocalBackend } from '../local/local-backend.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -35,23 +36,6 @@ function tmpDir(): string {
 async function cleanupBackend(backend: LocalBackend, dir: string): Promise<void> {
   try { await backend.close(); } catch { /* ignore */ }
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-}
-
-/**
- * Check whether cr-sqlite is available by opening a probe backend.
- * Returns false if @vlcn.io/crsqlite is absent or fails to load.
- */
-async function isCrSqliteAvailable(): Promise<boolean> {
-  const dir = tmpDir();
-  const b = new LocalBackend({ storagePath: dir, wal: false, leaseReaperIntervalMs: 0 });
-  try {
-    await b.open();
-    return b.hasCRR;
-  } catch {
-    return false;
-  } finally {
-    await cleanupBackend(b, dir);
-  }
 }
 
 /**
@@ -128,9 +112,9 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     dirB = tmpDir();
     dirC = tmpDir();
 
-    backendA = new LocalBackend({ storagePath: dirA, wal: false, leaseReaperIntervalMs: 0 });
-    backendB = new LocalBackend({ storagePath: dirB, wal: false, leaseReaperIntervalMs: 0 });
-    backendC = new LocalBackend({ storagePath: dirC, wal: false, leaseReaperIntervalMs: 0 });
+    backendA = crrBackend(dirA);
+    backendB = crrBackend(dirB);
+    backendC = crrBackend(dirC);
 
     await backendA.open();
     await backendB.open();
@@ -144,15 +128,15 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     await cleanupBackend(backendC, dirC);
   });
 
-  it('all 3 backends have hasCRR=true', () => {
-    if (!crSqliteAvail) return;
+  it('all 3 backends have hasCRR=true', (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
     assert.ok(backendA.hasCRR, 'backendA hasCRR');
     assert.ok(backendB.hasCRR, 'backendB hasCRR');
     assert.ok(backendC.hasCRR, 'backendC hasCRR');
   });
 
-  it('each backend writes 10 documents independently', async () => {
-    if (!crSqliteAvail) return;
+  it('each backend writes 10 documents independently', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Agent A writes 10 docs.
     for (let i = 0; i < 10; i++) {
@@ -179,8 +163,8 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     assert.equal(listC.items.length, 10, 'C has 10 docs before sync');
   });
 
-  it('pairwise changeset exchange converges all 3 to 30 docs with matching fingerprints', async () => {
-    if (!crSqliteAvail) return;
+  it('pairwise changeset exchange converges all 3 to 30 docs with matching fingerprints', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Round 1: A ↔ B, B ↔ C.
     await exchangePair(backendA, backendB, 0n, 0n);
@@ -212,8 +196,8 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     assert.equal(fpB, fpC, 'fingerprint B === C (identical document set)');
   });
 
-  it('getChangesSince returns 0 bytes when nothing new since last applied version', async () => {
-    if (!crSqliteAvail) return;
+  it('getChangesSince returns 0 bytes when nothing new since last applied version', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // After full sync above, requesting changes since a very high version should
     // return an empty or near-empty changeset.
@@ -224,8 +208,8 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     assert.ok(csA.length <= 4, `Changeset since MAX_SAFE_INTEGER must be tiny (got ${csA.length}B)`);
   });
 
-  it('applying a changeset twice is idempotent — no duplicate documents', async () => {
-    if (!crSqliteAvail) return;
+  it('applying a changeset twice is idempotent — no duplicate documents', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Create one more doc on A.
     const extra = await backendA.createDocument({ title: 'Idempotency-check', createdBy: 'agent-a' });
@@ -247,8 +231,8 @@ describe('multi-agent: 3 LocalBackend instances converge via cr-sqlite changeset
     assert.equal(matching.length, 1, 'exactly one copy of the document in B (idempotent)');
   });
 
-  it('write overhead: changeset exchange for 30-doc corpus completes in < 10s', async () => {
-    if (!crSqliteAvail) return;
+  it('write overhead: changeset exchange for 30-doc corpus completes in < 10s', async (t) => {
+    if (!crSqliteAvail) return t.skip(skipReason);
 
     // Time the full pairwise exchange from version 0 as a representative
     // performance probe.
