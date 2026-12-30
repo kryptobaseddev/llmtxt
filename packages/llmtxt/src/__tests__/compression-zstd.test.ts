@@ -134,6 +134,14 @@ describe("bounded decompression (T862)", () => {
     assert.throws(() => zstdDecompressBytesBounded(compressed, input.length - 1));
   });
 
+  it("rejects limits that WASM would wrap to another number", async () => {
+    const compressed = zstdCompressBytes(new Uint8Array(16));
+    for (const limit of [-1, Number.NaN, 1.5, 2 ** 32]) {
+      assert.throws(() => zstdDecompressBytesBounded(compressed, limit), RangeError);
+      await assert.rejects(decompressBounded(await compress("text"), limit), RangeError);
+    }
+  });
+
   it("rejects a truncated frame", () => {
     const compressed = zstdCompressBytes(new Uint8Array(4096));
     assert.throws(() =>

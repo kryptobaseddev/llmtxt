@@ -37,6 +37,14 @@ export async function decompress(data: Buffer): Promise<string> {
   return wasmModule.decompress(new Uint8Array(data));
 }
 
+/** WASM would wrap a negative or huge limit around to another number. */
+function checkedLimit(maxLen: number): number {
+  if (!Number.isInteger(maxLen) || maxLen < 0 || maxLen > 0xffff_ffff) {
+    throw new RangeError('maxLen must be a whole number of bytes below 4 GiB');
+  }
+  return maxLen;
+}
+
 /**
  * Decompress zstd or legacy zlib bytes to UTF-8 with an output limit.
  *
@@ -49,7 +57,7 @@ export async function decompressBounded(
   data: Buffer,
   maxLen = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<string> {
-  return wasmModule.decompress_bounded(new Uint8Array(data), maxLen);
+  return wasmModule.decompress_bounded(new Uint8Array(data), checkedLimit(maxLen));
 }
 
 /**
@@ -86,7 +94,7 @@ export function zstdDecompressBytes(data: Uint8Array): Uint8Array {
  * @throws Error if decompression fails or output exceeds `maxLen`.
  */
 export function zstdDecompressBytesBounded(data: Uint8Array, maxLen: number): Uint8Array {
-  return wasmModule.zstd_decompress_bytes_bounded(data, maxLen);
+  return wasmModule.zstd_decompress_bytes_bounded(data, checkedLimit(maxLen));
 }
 
 // ── Base62 ──────────────────────────────────────────────────────

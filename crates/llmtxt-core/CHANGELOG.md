@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `zstd_decompress_bounded`, `decompress_bytes_bounded` and `decompress_bounded` limit the output size. (T862)
+
 ### Changed
 - **Breaking, feature `crdt`:** `crdt_apply_update` and `crdt_merge_updates` return a `Result`. They fail on corrupt input and on updates whose earlier edits are missing, instead of silently losing them. (T856)
 
