@@ -15,9 +15,10 @@
  * version + 16-byte checksum + payload). This format is bitwise INCOMPATIBLE
  * with the previous Yrs lib0 v1 format.
  *
- * All functions delegate to the Rust/WASM implementation in crates/llmtxt-core
- * (built with --features crdt). Bytes that crash Loro give an error, and the
- * next call gets a new engine.
+ * All six core functions delegate to the Rust/WASM implementation in
+ * crates/llmtxt-core (built with --features crdt). The crdt_get_text helper
+ * and test-construction helpers use the loro-crdt npm package for client-side
+ * LoroText extraction (crdt_get_text is not exported from WASM).
  *
  * All six functions are synchronous and pure (no side effects).
  */
@@ -194,7 +195,7 @@ export declare class CrdtTextSession {
      * Take in an update or a whole state from someone else, in any order, also repeatedly.
      * @throws If the bytes are invalid, or if earlier edits are missing. The session keeps
      * an early update and applies it as soon as the missing edits arrive. After 16 MiB of
-     * early updates it takes in nothing new. Then open a new session from a complete state.
+     * early updates it takes in only what it can apply at once.
      */
     receive(update: Uint8Array): void;
     /** The current text. */
