@@ -393,7 +393,8 @@ export class CrdtTextSession {
 	/**
 	 * Take in an update or a whole state from someone else, in any order, also repeatedly.
 	 * @throws If the bytes are invalid, or if earlier edits are missing. The session keeps
-	 * an early update and applies it as soon as the missing edits arrive.
+	 * an early update and applies it as soon as the missing edits arrive. After 16 MiB of
+	 * early updates it takes in nothing new. Then open a new session from a complete state.
 	 */
 	receive(update: Uint8Array): void {
 		const bytes = new Uint8Array(update);

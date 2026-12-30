@@ -211,7 +211,7 @@ The shortest script counts whole graphemes and preserves unchanged runs.
 An open editor should use `CrdtTextSession`: open it from the saved state, call `edit`
 for local changes and `receive` for updates from others, save `state()`, and close it.
 All its edits share one identity, which keeps the history small. The identity is random
-and cannot be read or set, so open a new session after a restart and one per editor.
+and cannot be set or reused, so open a new session after a restart and one per editor.
 `receive` throws when earlier edits are missing. The session keeps that update and
 applies it when they arrive.
 One update takes at most 10,000 operations. Split a larger edit into several
