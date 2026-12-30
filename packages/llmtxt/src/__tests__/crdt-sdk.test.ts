@@ -305,7 +305,7 @@ describe("subscribeSection (Loro WS protocol)", () => {
 	});
 
 	it("answers the server vector with only the missing operations", () => {
-		subscribeSection("doc", "sec", () => {});
+		subscribeSection("doc", "sec", () => {}, { baseUrl });
 		const ws = getMockWs();
 		ws.simulateOpen();
 		const server = new Loro();
