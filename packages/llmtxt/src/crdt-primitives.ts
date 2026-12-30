@@ -54,6 +54,15 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 	return packed;
 }
 
+// The WASM throws plain strings. Callers expect an Error with a message.
+function withError<T>(run: () => T): T {
+	try {
+		return run();
+	} catch (error) {
+		throw error instanceof Error ? error : new Error(String(error));
+	}
+}
+
 // The committed WASM may predate the pending-import check. Never persist a
 // snapshot whose peer counters omit any operation, even if the blob decodes.
 function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
@@ -122,7 +131,9 @@ export function crdt_encode_state_as_update(state: Buffer): Buffer {
 export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
 	if (!update.length) return state;
 	return checkedSnapshot(
-		wasmModule.crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
+		withError(() =>
+			wasmModule.crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
+		),
 		state.length ? [state, update] : [update],
 	);
 }
@@ -148,7 +159,7 @@ export function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer {
 		return crdt_new_doc();
 	}
 	return checkedSnapshot(
-		wasmModule.crdt_merge_updates_wasm(packUpdates(inputs)),
+		withError(() => wasmModule.crdt_merge_updates_wasm(packUpdates(inputs))),
 		inputs,
 	);
 }

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Breaking, feature `crdt`:** `crdt_apply_update` and `crdt_merge_updates` return a `Result`. They fail on corrupt input and on updates whose earlier edits are missing, instead of silently losing them. (T856)
+
 ## [2026.4.13] - 2026-04-21
 
 ### Added

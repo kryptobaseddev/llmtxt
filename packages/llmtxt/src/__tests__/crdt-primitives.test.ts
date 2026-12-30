@@ -157,9 +157,10 @@ describe("crdt_merge_updates", () => {
 		const a = Buffer.from(fork.export({ mode: "update", from }));
 		const b = crdt_make_incremental_update(base, " last");
 
-		assert.throws(() => crdt_merge_updates([a, b]));
+		const readable = { name: "Error", message: /\w/ };
+		assert.throws(() => crdt_merge_updates([a, b]), readable);
 		assert.throws(() => crdt_merge_updates([a, b], crdt_make_state("unrelated")));
-		assert.throws(() => crdt_apply_update(Buffer.alloc(0), a));
+		assert.throws(() => crdt_apply_update(Buffer.alloc(0), a), readable);
 		const sequential = crdt_apply_update(crdt_apply_update(base, a), b);
 		assert.equal(crdt_get_text(sequential), `first ${content} last`);
 		for (const updates of [[a, b], [b, a]]) {
