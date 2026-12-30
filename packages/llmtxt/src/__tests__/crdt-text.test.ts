@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { VersionVector } from "loro-crdt";
 import { describe, it } from "node:test";
 import {
+	CrdtTextSession,
 	crdt_apply_update,
 	crdt_convert_text_index,
 	crdt_diff_text,
@@ -22,34 +23,56 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 	}
 }
 
-describe("positional section updates through WASM", () => {
-	it("keeps the history of one session small and reports a reused identity", () => {
-		const type = (session?: bigint) => {
-			let state: Buffer = Buffer.alloc(0);
-			for (let index = 0; index < 300; index++) {
-				const op = { op: "insert", index, text: "a" } as const;
-				state = crdt_apply_update(state, crdt_make_text_update(state, [op], session));
-			}
-			assert.equal(crdt_get_text(state), "a".repeat(300));
-			return state.length;
-		};
-		assert.ok(type(7n) < 1_000);
-		assert.ok(type() > 10_000);
+describe("editing session", () => {
+	const insert = (index: number, text: string) => [{ op: "insert", index, text } as const];
 
-		const base = crdt_make_state("base ");
-		const edit = (text: string) => crdt_make_text_update(base, [{ op: "insert", index: 5, text }], 7n);
-		const conflict = { name: "Error", message: /same identity: session 7/ };
-		for (const [first, second] of [[edit("AAAA"), edit("BBBBBB")], [edit("BBBBBB"), edit("AAAA")]]) {
-			const state = crdt_apply_update(base, first);
-			assert.deepEqual(crdt_get_text(crdt_apply_update(state, first)), crdt_get_text(state));
-			assert.throws(() => crdt_apply_update(state, second), conflict);
-			assert.throws(() => crdt_merge_updates([first, second], base), conflict);
-		}
-		for (const session of [-1n, 2n ** 64n - 1n, 2n ** 64n]) {
-			assert.throws(() => crdt_make_text_update(base, [], session), RangeError);
-		}
+	it("keeps the history small and exchanges edits with others", () => {
+		const session = new CrdtTextSession();
+		for (let i = 0; i < 300; i++) session.edit(insert(i, "a"));
+		assert.equal(session.text(), "a".repeat(300));
+		const saved = session.state();
+		assert.ok(saved.length < 1_000, `${saved.length} bytes`);
+		assert.equal(crdt_get_text(saved), session.text());
+
+		// A restart from the saved state, while the first session goes on.
+		const restarted = new CrdtTextSession(saved);
+		const mine = session.edit(insert(0, "AAAA "));
+		const theirs = restarted.edit(insert(300, " BBBBBB"));
+		restarted.receive(mine);
+		restarted.receive(mine);
+		session.receive(theirs);
+		assert.equal(session.text(), `AAAA ${"a".repeat(300)} BBBBBB`);
+		assert.equal(restarted.text(), session.text());
+		assert.deepEqual(crdt_state_vector(session.state()), session.stateVector());
+		// It works together with the separate functions.
+		assert.equal(crdt_get_text(crdt_apply_update(crdt_apply_update(saved, theirs), mine)), session.text());
+		session.close();
+		restarted.close();
 	});
 
+	it("reports errors, keeps early updates and refuses use after close", () => {
+		const writer = new CrdtTextSession();
+		const first = writer.edit(insert(0, "one "));
+		const second = writer.edit(insert(4, "two"));
+		const reader = new CrdtTextSession();
+		assert.throws(() => reader.receive(second), { name: "Error", message: /Missing earlier edits/ });
+		reader.receive(first);
+		assert.equal(reader.text(), "one two");
+		assert.throws(() => reader.edit([{ op: "delete", index: 5, length: 99 }]), { name: "Error", message: /\w/ });
+		assert.equal(reader.text(), "one two");
+		assert.throws(() => new CrdtTextSession(Buffer.of(1, 2, 3)), { name: "Error", message: /\w/ });
+		reader.close();
+		reader.close();
+		for (let i = 0; i < 3_000; i++) {
+			assert.throws(() => reader.text(), /closed/);
+			assert.throws(() => writer.edit([{ op: "delete", index: 0, length: 99 }]));
+		}
+		assert.equal(writer.text(), "one two");
+		writer.close();
+	});
+});
+
+describe("positional section updates through WASM", () => {
 	it("releases every document, so a loop does not run out of memory", () => {
 		const state = crdt_make_state("x".repeat(2_000_000));
 		const before = process.memoryUsage().rss;

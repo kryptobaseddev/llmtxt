@@ -26,6 +26,7 @@
 import type { Loro, LoroText } from "loro-crdt";
 import { core, loro } from "./runtime.js";
 import { withError } from "./wasm-error.js";
+import type { CrdtTextSession as CoreSession } from "../wasm/llmtxt_core.js";
 
 // ── Internal helper ────────────────────────────────────────────────────────────
 
@@ -347,24 +348,76 @@ export function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "t
  * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
  * and tied inserts keep input order. Overlaps, partial graphemes and more than
  * 10,000 operations throw.
- *
- * @param session - Identity of the editing session, a random 64-bit number such as
- *   `crypto.getRandomValues(new BigUint64Array(1))[0]`. Edits of one session then share
- *   it, which keeps the section small: 1,000 one-letter edits take about 0.5 KB instead
- *   of 65 KB. Each edit has to build on a state that holds all earlier edits of the
- *   session. A session that was restarted, copied or restored from an older state needs
- *   a new number. Two different edits with the same identity throw when they meet, and
- *   one of them has to be made again. Without a session every edit gets its own identity.
  */
 export function crdt_make_text_update(
 	state: Buffer,
 	operations: readonly CrdtTextOp[],
-	session?: bigint,
 ): Buffer {
-	// WASM would wrap a larger number around to another session. Loro reserves the last one.
-	if (session !== undefined && (session < 0n || session >= 0xffff_ffff_ffff_ffffn)) {
-		throw new RangeError("session must be an unsigned 64-bit number");
-	}
 	const json = JSON.stringify(operations);
-	return Buffer.from(withError(() => core().crdt_make_text_update(state, json, session)));
+	return Buffer.from(withError(() => core().crdt_make_text_update(state, json)));
+}
+
+/**
+ * Keeps one section open for many edits.
+ *
+ * Every edit is stored with an author identity. {@link crdt_make_text_update} needs a new
+ * one each time, about 65 bytes per edit. A session uses one for all its edits, so 1,000
+ * one-letter edits take about 0.5 KB. The identity never leaves the session. Open a new
+ * session after a restart, and one per open editor. Call close() when done, because the
+ * section stays in WASM memory until then.
+ */
+export class CrdtTextSession {
+	#core: CoreSession | undefined;
+
+	/** @param state - Saved state of the section. Leave it out to start a new one. */
+	constructor(state: Uint8Array = new Uint8Array()) {
+		this.#core = withError(() => new (core().CrdtTextSession)(new Uint8Array(state)));
+	}
+
+	#run<T>(use: (session: CoreSession) => T): T {
+		const session = this.#core;
+		if (!session) throw new Error("The session is closed");
+		return withError(() => use(session));
+	}
+
+	/**
+	 * Edit the current text. Operations as in {@link crdt_make_text_update}.
+	 * @returns The update to send to the others.
+	 * @throws If an operation is invalid. The text then stays as it was.
+	 */
+	edit(operations: readonly CrdtTextOp[]): Buffer {
+		const json = JSON.stringify(operations);
+		return this.#run((session) => Buffer.from(session.edit(json)));
+	}
+
+	/**
+	 * Take in an update or a whole state from someone else, in any order, also repeatedly.
+	 * @throws If the bytes are invalid, or if earlier edits are missing. The session keeps
+	 * an early update and applies it as soon as the missing edits arrive.
+	 */
+	receive(update: Uint8Array): void {
+		const bytes = new Uint8Array(update);
+		this.#run((session) => session.receive(bytes));
+	}
+
+	/** The current text. */
+	text(): string {
+		return this.#run((session) => session.text());
+	}
+
+	/** The state to save. It leaves out updates that still wait for earlier edits. */
+	state(): Buffer {
+		return this.#run((session) => Buffer.from(session.state()));
+	}
+
+	/** The version to send to others, so that they can answer with what is missing here. */
+	stateVector(): Buffer {
+		return this.#run((session) => Buffer.from(session.state_vector()));
+	}
+
+	/** Release the memory. Calling it again does nothing. */
+	close(): void {
+		this.#core?.free();
+		this.#core = undefined;
+	}
 }

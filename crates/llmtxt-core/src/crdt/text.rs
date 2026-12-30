@@ -1,7 +1,7 @@
 //! Positional edits to one section. All positions refer to the unchanged base.
 
 use super::load_doc;
-use loro::ExportMode;
+use loro::{ExportMode, LoroDoc};
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 use unicode_segmentation::UnicodeSegmentation;
@@ -110,23 +110,17 @@ const MAX_TEXT_OPS: usize = 10_000;
 /// Rejects invalid or incomplete history, invalid boundaries, overlapping deletes,
 /// inserts strictly inside a deleted range, and more than 10,000 operations.
 /// No partial update is returned.
-///
-/// `session` names the editing session. Its edits share one identity, which keeps the
-/// history small. A session must build each edit on a state that holds all its earlier
-/// ones. Without a session every edit gets a random identity.
-pub fn crdt_make_text_update(
-    state: &[u8],
-    ops: &[CrdtTextOp],
-    session: Option<u64>,
-) -> Result<Vec<u8>, String> {
+pub fn crdt_make_text_update(state: &[u8], ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
+    let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
+    edit_document(&doc, ops)
+}
+
+/// Apply all operations to `doc` and export them, or change nothing.
+pub(super) fn edit_document(doc: &LoroDoc, ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
     use CrdtTextOp::{Delete, Insert};
 
     if ops.len() > MAX_TEXT_OPS {
         return Err("Too many text operations in one update (limit 10,000)".into());
-    }
-    let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
-    if let Some(peer) = session {
-        doc.set_peer_id(peer).map_err(|e| e.to_string())?;
     }
     let before = doc.oplog_vv();
     let text = doc.get_text("content");
@@ -143,6 +137,7 @@ pub fn crdt_make_text_update(
         Insert { index, .. } => (*index, false),
         Delete { index, .. } => (*index, true),
     });
+    let mut checked = Vec::with_capacity(edits.len());
     for op in edits.into_iter().rev() {
         let (index, length) = match *op {
             Insert { index, .. } => (index, 0),
@@ -155,13 +150,16 @@ pub fn crdt_make_text_update(
         if boundaries.binary_search(&index).is_err() || boundaries.binary_search(&end).is_err() {
             return Err("Text operation splits a grapheme cluster".into());
         }
+        checked.push((op, index, length));
+        right = index;
+    }
+    for (op, index, length) in checked {
         match op {
             Insert { text: value, .. } if !value.is_empty() => text.insert(index, value),
             Delete { .. } if length > 0 => text.delete(index, length),
             _ => continue,
         }
         .map_err(|err| err.to_string())?;
-        right = index;
     }
 
     doc.export(ExportMode::updates(&before))
@@ -174,13 +172,9 @@ mod wasm {
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen(js_name = crdt_make_text_update)]
-    pub fn make_update(
-        state: &[u8],
-        operations: &str,
-        session: Option<u64>,
-    ) -> Result<Vec<u8>, String> {
+    pub fn make_update(state: &[u8], operations: &str) -> Result<Vec<u8>, String> {
         let ops: Vec<CrdtTextOp> = serde_json::from_str(operations).map_err(|e| e.to_string())?;
-        crdt_make_text_update(state, &ops, session)
+        crdt_make_text_update(state, &ops)
     }
 
     #[wasm_bindgen(js_name = crdt_diff_text)]
@@ -223,7 +217,7 @@ mod tests {
     }
 
     fn base(text: &str) -> Vec<u8> {
-        let update = crdt_make_text_update(&[], &[insert(0, text)], None).unwrap();
+        let update = crdt_make_text_update(&[], &[insert(0, text)]).unwrap();
         crdt_apply_update(&[], &update).unwrap()
     }
 
@@ -244,8 +238,8 @@ mod tests {
     #[test]
     fn empty_section_keeps_both_initial_inserts_in_peer_order() {
         let state = base("");
-        let a = crdt_make_text_update(&[], &[insert(0, "left")], None).unwrap();
-        let b = crdt_make_text_update(&[], &[insert(0, "right")], None).unwrap();
+        let a = crdt_make_text_update(&[], &[insert(0, "left")]).unwrap();
+        let b = crdt_make_text_update(&[], &[insert(0, "right")]).unwrap();
         let merged = crdt_merge_updates(&[&a, &b]).unwrap();
         let text = crdt_get_text(&merged).unwrap();
         assert!(matches!(text.as_str(), "leftright" | "rightleft"));
@@ -255,11 +249,11 @@ mod tests {
     #[test]
     fn one_update_takes_a_bounded_number_of_operations() {
         let mut ops = vec![insert(0, "a"); MAX_TEXT_OPS];
-        let update = crdt_make_text_update(&[], &ops, None).unwrap();
+        let update = crdt_make_text_update(&[], &ops).unwrap();
         let state = crdt_apply_update(&[], &update).unwrap();
         assert_eq!(crdt_get_text(&state).unwrap().len(), MAX_TEXT_OPS);
         ops.push(insert(0, "a"));
-        assert!(crdt_make_text_update(&[], &ops, None).is_err());
+        assert!(crdt_make_text_update(&[], &ops).is_err());
     }
 
     #[test]
@@ -290,18 +284,18 @@ mod tests {
                 insert(9, "Y"),
             ]
         );
-        let a = crdt_make_text_update(&state, &ops, None).unwrap();
-        let b = crdt_make_text_update(&state, &[insert(5, "!")], None).unwrap();
+        let a = crdt_make_text_update(&state, &ops).unwrap();
+        let b = crdt_make_text_update(&state, &[insert(5, "!")]).unwrap();
         assert_convergence(&state, &a, &b, "XX mid!dle Y");
     }
 
     #[test]
     fn positional_delta_requires_its_base_and_replay_is_idempotent() {
         let state = base("abcd");
-        let update = crdt_make_text_update(&state, &[insert(2, "X")], None).unwrap();
+        let update = crdt_make_text_update(&state, &[insert(2, "X")]).unwrap();
         assert!(crdt_apply_update(&[], &update).is_err());
         assert!(crdt_merge_updates(&[&update]).is_err());
-        assert!(crdt_make_text_update(&update, &[insert(0, "lost")], None).is_err());
+        assert!(crdt_make_text_update(&update, &[insert(0, "lost")]).is_err());
         let once = crdt_apply_update(&state, &update).unwrap();
         let twice = crdt_apply_update(&once, &update).unwrap();
         assert_eq!(crdt_get_text(&twice).as_deref(), Some("abXcd"));
@@ -320,7 +314,6 @@ mod tests {
                 index: 1,
                 length: 3,
             }],
-            None,
         )
         .unwrap();
         let b = crdt_make_text_update(
@@ -329,11 +322,10 @@ mod tests {
                 index: 3,
                 length: 2,
             }],
-            None,
         )
         .unwrap();
         assert_convergence(&state, &a, &b, "af");
-        let c = crdt_make_text_update(&state, &[insert(2, "X")], None).unwrap();
+        let c = crdt_make_text_update(&state, &[insert(2, "X")]).unwrap();
         assert_convergence(&state, &a, &c, "aXef");
     }
 
@@ -353,15 +345,14 @@ mod tests {
         for (unit, index) in [(Scalar, 3), (Utf8, 2), (Utf16, 2), (Utf16, 4), (Scalar, 6)] {
             assert!(crdt_convert_text_index(s, index, unit, Scalar).is_err());
         }
-        assert!(crdt_make_text_update(&state, &[insert(3, "x")], None).is_err());
+        assert!(crdt_make_text_update(&state, &[insert(3, "x")]).is_err());
         assert!(
             crdt_make_text_update(
                 &state,
                 &[Delete {
                     index: 2,
                     length: 1
-                }],
-                None
+                }]
             )
             .is_err()
         );
@@ -376,8 +367,8 @@ mod tests {
                 insert(2, "e\u{308}")
             ]
         );
-        let a = crdt_make_text_update(&state, &ops, None).unwrap();
-        let b = crdt_make_text_update(&state, &[insert(4, "!")], None).unwrap();
+        let a = crdt_make_text_update(&state, &ops).unwrap();
+        let b = crdt_make_text_update(&state, &[insert(4, "!")]).unwrap();
         assert_convergence(&state, &a, &b, "a😀e\u{308}!z");
     }
 
@@ -408,10 +399,10 @@ mod tests {
                 },
             ],
         ] {
-            assert!(crdt_make_text_update(&state, &invalid, None).is_err());
+            assert!(crdt_make_text_update(&state, &invalid).is_err());
         }
         let ops = [insert(3, "!"), insert(1, "X"), insert(1, "Y")];
-        let update = crdt_make_text_update(&state, &ops, None).unwrap();
+        let update = crdt_make_text_update(&state, &ops).unwrap();
         let out = crdt_apply_update(&state, &update).unwrap();
         assert_eq!(crdt_get_text(&out).as_deref(), Some("aXYbc!"));
     }
@@ -432,7 +423,7 @@ mod tests {
             if before == after {
                 assert!(ops.is_empty());
             }
-            let delta = crdt_make_text_update(&state, &ops, None).unwrap();
+            let delta = crdt_make_text_update(&state, &ops).unwrap();
             let changed = crdt_apply_update(&state, &delta).unwrap();
             assert_eq!(crdt_get_text(&changed).as_deref(), Some(after));
         }

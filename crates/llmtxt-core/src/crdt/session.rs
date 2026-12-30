@@ -1,0 +1,205 @@
+//! A live editing session on one section.
+
+use super::text::edit_document;
+use super::{CrdtTextOp, load_doc};
+use loro::{ExportMode, LoroDoc};
+
+/// Keeps one section open for many edits.
+///
+/// Loro records an author identity with every edit. [`crdt_make_text_update`] has to use a
+/// new one each time, which grows a section by about 65 bytes per edit. A session uses one
+/// for all its edits. The identity is random and never leaves the session: two different
+/// edits with the same identity would be mixed without an error, so it must not be saved,
+/// copied or reused. After a restart, open a new session from the saved state.
+///
+/// [`crdt_make_text_update`]: super::crdt_make_text_update
+pub struct CrdtTextSession {
+    doc: LoroDoc,
+}
+
+impl CrdtTextSession {
+    /// Open a section from its saved state. An empty state starts a new section.
+    ///
+    /// # Errors
+    /// Rejects an invalid or incomplete state.
+    pub fn new(state: &[u8]) -> Result<Self, String> {
+        let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
+        Ok(Self { doc })
+    }
+
+    /// Edit the current text and return the update for the others. See
+    /// [`crdt_make_text_update`](super::crdt_make_text_update) for the operations.
+    ///
+    /// # Errors
+    /// Rejects invalid operations. The text then stays as it was.
+    pub fn edit(&mut self, ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
+        edit_document(&self.doc, ops)
+    }
+
+    /// Take in an update or a whole state from someone else, in any order and any number
+    /// of times.
+    ///
+    /// # Errors
+    /// Reports invalid bytes, and an update whose earlier edits are missing. The session
+    /// keeps such an update and applies it as soon as the missing edits arrive.
+    pub fn receive(&mut self, update: &[u8]) -> Result<(), String> {
+        let status = self.doc.import(update).map_err(|e| e.to_string())?;
+        if status.pending.is_some() {
+            return Err("Missing earlier edits: this update waits until they arrive".into());
+        }
+        Ok(())
+    }
+
+    /// The current text.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.doc.get_text("content").to_string()
+    }
+
+    /// The state to save. It leaves out updates that still wait for earlier edits.
+    ///
+    /// # Errors
+    /// Reports a failed export.
+    pub fn state(&self) -> Result<Vec<u8>, String> {
+        self.doc
+            .export(ExportMode::Snapshot)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The version to send to others, so that they can answer with what is missing here.
+    #[must_use]
+    pub fn state_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+}
+
+#[cfg(feature = "wasm")]
+mod wasm {
+    use super::CrdtTextSession;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(js_name = CrdtTextSession)]
+    pub struct Session(CrdtTextSession);
+
+    #[wasm_bindgen(js_class = CrdtTextSession)]
+    impl Session {
+        #[wasm_bindgen(constructor)]
+        pub fn new(state: &[u8]) -> Result<Session, String> {
+            CrdtTextSession::new(state).map(Self)
+        }
+
+        pub fn edit(&mut self, operations: &str) -> Result<Vec<u8>, String> {
+            let ops = serde_json::from_str::<Vec<_>>(operations).map_err(|e| e.to_string())?;
+            self.0.edit(&ops)
+        }
+
+        pub fn receive(&mut self, update: &[u8]) -> Result<(), String> {
+            self.0.receive(update)
+        }
+
+        pub fn text(&self) -> String {
+            self.0.text()
+        }
+
+        pub fn state(&self) -> Result<Vec<u8>, String> {
+            self.0.state()
+        }
+
+        pub fn state_vector(&self) -> Vec<u8> {
+            self.0.state_vector()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crdt::{crdt_apply_update, crdt_get_text, crdt_make_text_update};
+
+    fn insert(index: usize, text: &str) -> Vec<CrdtTextOp> {
+        vec![CrdtTextOp::Insert {
+            index,
+            text: text.into(),
+        }]
+    }
+
+    #[test]
+    fn one_session_keeps_the_history_small() {
+        let mut session = CrdtTextSession::new(&[]).unwrap();
+        let mut separate = Vec::new();
+        for i in 0..1_000 {
+            session.edit(&insert(i, "a")).unwrap();
+            let update = crdt_make_text_update(&separate, &insert(i, "a")).unwrap();
+            separate = crdt_apply_update(&separate, &update).unwrap();
+        }
+        let state = session.state().unwrap();
+        assert_eq!(crdt_get_text(&state).unwrap(), "a".repeat(1_000));
+        assert!(state.len() < 2_000 && separate.len() > 30 * state.len());
+    }
+
+    #[test]
+    fn sessions_from_one_saved_state_keep_every_edit() {
+        let mut first = CrdtTextSession::new(&[]).unwrap();
+        first.edit(&insert(0, "base ")).unwrap();
+        let saved = first.state().unwrap();
+        // The first session goes on. Two restarts continue from the older state.
+        let a = first.edit(&insert(5, "AAAA")).unwrap();
+        let mut second = CrdtTextSession::new(&saved).unwrap();
+        let b = second.edit(&insert(5, "BBBBBB")).unwrap();
+        let mut third = CrdtTextSession::new(&saved).unwrap();
+        let c = third.edit(&insert(5, "CC")).unwrap();
+        let mut texts = Vec::new();
+        for order in [[&a, &b, &c], [&c, &a, &b], [&b, &c, &a]] {
+            let mut reader = CrdtTextSession::new(&saved).unwrap();
+            for update in order.into_iter().chain(order) {
+                reader.receive(update).unwrap();
+            }
+            texts.push(reader.text());
+        }
+        assert!(texts.iter().all(|text| *text == texts[0]));
+        for part in ["base ", "AAAA", "BBBBBB", "CC"] {
+            assert!(texts[0].contains(part), "{}", texts[0]);
+        }
+    }
+
+    #[test]
+    fn a_refused_edit_changes_nothing() {
+        let mut session = CrdtTextSession::new(&[]).unwrap();
+        session.edit(&insert(0, "abc")).unwrap();
+        let version = session.state_vector();
+        // The insert is valid, the deletion reaches past the end.
+        let mut ops = insert(3, "x");
+        ops.push(CrdtTextOp::Delete {
+            index: 1,
+            length: 9,
+        });
+        assert!(session.edit(&ops).is_err());
+        ops[1] = CrdtTextOp::Delete {
+            index: 1,
+            length: 1,
+        };
+        ops.push(CrdtTextOp::Insert {
+            index: 99,
+            text: "y".into(),
+        });
+        assert!(session.edit(&ops).is_err());
+        assert_eq!(
+            (session.text().as_str(), session.state_vector()),
+            ("abc", version)
+        );
+    }
+
+    #[test]
+    fn an_early_update_waits_for_the_missing_edits() {
+        let mut writer = CrdtTextSession::new(&[]).unwrap();
+        let first = writer.edit(&insert(0, "one ")).unwrap();
+        let second = writer.edit(&insert(4, "two")).unwrap();
+        let mut reader = CrdtTextSession::new(&[]).unwrap();
+        assert!(reader.receive(&second).is_err());
+        assert_eq!(reader.text(), "");
+        reader.receive(&first).unwrap();
+        assert_eq!(reader.text(), "one two");
+        assert!(reader.receive(&[1, 2, 3]).is_err());
+        assert_eq!(reader.text(), "one two");
+    }
+}

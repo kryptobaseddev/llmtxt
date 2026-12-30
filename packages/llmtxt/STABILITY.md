@@ -188,6 +188,7 @@ need direct control over CRDT state buffers.
 | `crdt_make_text_update` | function |
 | `crdt_diff_text` | function |
 | `crdt_convert_text_index` | function |
+| `CrdtTextSession` | class |
 
 Each section has its own text CRDT. The host (Cleo) manages the document tree,
 including section moves and splits. `crdt_make_text_update(base, ops)` keeps
@@ -207,10 +208,12 @@ UTF-8 bytes, it returns `"too_large"` before running Myers. Retain the edit
 and supply positional editor operations directly. Otherwise, pass the
 returned array to `crdt_make_text_update(base, ops)`.
 The shortest script counts whole graphemes and preserves unchanged runs.
-Pass `session`, a random 64-bit number per open editor, to keep the history small. Make
-each edit on a state that holds all earlier edits of that session, and take a new number
-after a restart, a copy or a restore. Two different edits with the same identity raise an
-error when they meet. Nothing is dropped silently.
+An open editor should use `CrdtTextSession`: open it from the saved state, call `edit`
+for local changes and `receive` for updates from others, save `state()`, and close it.
+All its edits share one identity, which keeps the history small. The identity is random
+and cannot be read or set, so open a new session after a restart and one per editor.
+`receive` throws when earlier edits are missing. The session keeps that update and
+applies it when they arrive.
 One update takes at most 10,000 operations. Split a larger edit into several
 updates, each made against the state after the previous one.
 Apply the resulting update to the same base or a descendant. Missing history
