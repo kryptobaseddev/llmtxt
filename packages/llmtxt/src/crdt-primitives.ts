@@ -347,11 +347,24 @@ export function crdt_diff_text(before: string, after: string): CrdtTextOp[] | "t
  * Each offset refers to the unchanged base. Deletes precede inserts at the same offset,
  * and tied inserts keep input order. Overlaps, partial graphemes and more than
  * 10,000 operations throw.
+ *
+ * @param session - Identity of the editing session, a random 64-bit number such as
+ *   `crypto.getRandomValues(new BigUint64Array(1))[0]`. Edits of one session then share
+ *   it, which keeps the section small: 1,000 one-letter edits take about 0.5 KB instead
+ *   of 65 KB. Each edit has to build on a state that holds all earlier edits of the
+ *   session. A session that was restarted, copied or restored from an older state needs
+ *   a new number. Two different edits with the same identity throw when they meet, and
+ *   one of them has to be made again. Without a session every edit gets its own identity.
  */
 export function crdt_make_text_update(
 	state: Buffer,
 	operations: readonly CrdtTextOp[],
+	session?: bigint,
 ): Buffer {
+	// WASM would wrap a larger number around to another session. Loro reserves the last one.
+	if (session !== undefined && (session < 0n || session >= 0xffff_ffff_ffff_ffffn)) {
+		throw new RangeError("session must be an unsigned 64-bit number");
+	}
 	const json = JSON.stringify(operations);
-	return Buffer.from(withError(() => core().crdt_make_text_update(state, json)));
+	return Buffer.from(withError(() => core().crdt_make_text_update(state, json, session)));
 }

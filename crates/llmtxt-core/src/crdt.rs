@@ -28,6 +28,8 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "crdt")]
+mod repeats;
 mod text;
 pub use text::{
     CrdtDiffTooLarge, CrdtIndexUnit, CrdtTextOp, crdt_convert_text_index, crdt_diff_text,
@@ -148,6 +150,7 @@ pub fn crdt_merge_updates(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
 fn merge_into(doc: LoroDoc, updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut required = doc.oplog_vv();
     for &update in updates {
+        repeats::check_repeats(&doc, update)?;
         let status = doc.import(update).map_err(|e| e.to_string())?;
         // Later frames can satisfy earlier dependencies. Check all ranges at the end.
         for range in std::iter::once(status.success).chain(status.pending) {

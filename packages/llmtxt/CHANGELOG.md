@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Identity, similarity and the new `llmtxt/hash` subpath work with WebAssembly disabled.
 - `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
 - **Behaviour change in `llmtxt/crdt-primitives`:** `crdt_apply_update` and `crdt_merge_updates` now throw an `Error` when an update is corrupt or depends on edits that are missing. Before, those edits were silently lost. Pass the shared snapshot as the new `base` argument of `crdt_merge_updates` when updates build on earlier edits. A section already damaged by the old merge throws when a dependent update arrives. (T856, #17)
+- They also throw when two different edits carry the same identity. Before, the result mixed parts of both. (T914)
 - `decompressSnapshot`, `decompressSessionData` and the PostgreSQL export refuse content that expands beyond 128 MiB. The first two take a `maxLen` argument to change that. (T862)
 
 ### Fixed
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llmtxt/pack` and `llmtxt/pack/web` (experimental): build, list, read, search and verify lossless packs. (T857)
 - `decompressBounded` and `zstdDecompressBytesBounded`: decompress with a maximum output size, so a small hostile input cannot fill memory. (T862)
 - `crdt_make_text_update`, `crdt_diff_text` and `crdt_convert_text_index` in `llmtxt/crdt-primitives`: insert and delete at a position in a shared section, so two people can edit the same paragraph. (T870)
+- `crdt_make_text_update` takes an optional `session` identity. 1,000 one-letter edits of one session take about 0.5 KB of history instead of 65 KB. (T914)
 - `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
 
 ## [2026.5.15] - 2026-05-29

@@ -23,6 +23,33 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 }
 
 describe("positional section updates through WASM", () => {
+	it("keeps the history of one session small and reports a reused identity", () => {
+		const type = (session?: bigint) => {
+			let state = Buffer.alloc(0);
+			for (let index = 0; index < 300; index++) {
+				const op = { op: "insert", index, text: "a" } as const;
+				state = crdt_apply_update(state, crdt_make_text_update(state, [op], session));
+			}
+			assert.equal(crdt_get_text(state), "a".repeat(300));
+			return state.length;
+		};
+		assert.ok(type(7n) < 1_000);
+		assert.ok(type() > 10_000);
+
+		const base = crdt_make_state("base ");
+		const edit = (text: string) => crdt_make_text_update(base, [{ op: "insert", index: 5, text }], 7n);
+		const conflict = { name: "Error", message: /same identity: session 7/ };
+		for (const [first, second] of [[edit("AAAA"), edit("BBBBBB")], [edit("BBBBBB"), edit("AAAA")]]) {
+			const state = crdt_apply_update(base, first);
+			assert.deepEqual(crdt_get_text(crdt_apply_update(state, first)), crdt_get_text(state));
+			assert.throws(() => crdt_apply_update(state, second), conflict);
+			assert.throws(() => crdt_merge_updates([first, second], base), conflict);
+		}
+		for (const session of [-1n, 2n ** 64n - 1n, 2n ** 64n]) {
+			assert.throws(() => crdt_make_text_update(base, [], session), RangeError);
+		}
+	});
+
 	it("releases every document, so a loop does not run out of memory", () => {
 		const state = crdt_make_state("x".repeat(2_000_000));
 		const before = process.memoryUsage().rss;
