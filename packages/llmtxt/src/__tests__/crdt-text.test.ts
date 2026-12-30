@@ -25,7 +25,7 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 describe("positional section updates through WASM", () => {
 	it("keeps the history of one session small and reports a reused identity", () => {
 		const type = (session?: bigint) => {
-			let state = Buffer.alloc(0);
+			let state: Buffer = Buffer.alloc(0);
 			for (let index = 0; index < 300; index++) {
 				const op = { op: "insert", index, text: "a" } as const;
 				state = crdt_apply_update(state, crdt_make_text_update(state, [op], session));

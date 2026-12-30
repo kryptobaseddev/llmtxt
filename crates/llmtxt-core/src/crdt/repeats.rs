@@ -5,7 +5,8 @@
 //! the importer silently keeps parts of each.
 
 use loro::{
-    Frontiers, ID, IdSpan, JsonChange, JsonOpContent, JsonTextOp, LoroDoc, PeerID, VersionVector,
+    ContainerID, Frontiers, ID, IdSpan, JsonChange, JsonOpContent, JsonTextOp, LoroDoc, PeerID,
+    VersionVector,
 };
 
 /// Check the operations in `frame` that `doc` already has under the same names.
@@ -75,7 +76,7 @@ pub(super) fn check_repeats(doc: &LoroDoc, frame: &[u8]) -> Result<(), String> {
         return conflict(first.peer);
     }
     for (span, ours) in spans.iter().zip(&ours) {
-        if atoms(ours) != atoms(&alone.export_json_in_id_span(*span)) {
+        if !atoms(ours).eq(atoms(&alone.export_json_in_id_span(*span))) {
             return conflict(span.peer);
         }
     }
@@ -90,40 +91,40 @@ enum Atom {
 }
 
 /// One entry per character, because Loro joins neighbouring operations when it can.
-fn atoms(changes: &[JsonChange]) -> Vec<(i32, u32, String, Atom)> {
-    let mut out = Vec::new();
-    for change in changes {
-        for op in &change.ops {
-            let mut push = |i: i32, atom| {
-                let counter = op.counter + i;
-                let lamport = change.lamport + (counter - change.id.counter) as u32;
-                out.push((counter, lamport, op.container.to_string(), atom));
-            };
-            match &op.content {
-                JsonOpContent::Text(JsonTextOp::Insert { pos, text }) => {
-                    for (i, c) in (0..).zip(text.chars()) {
-                        push(i, Atom::Insert(pos + i as u32, c));
-                    }
-                }
+fn atoms(changes: &[JsonChange]) -> impl Iterator<Item = (i32, u32, &ContainerID, Atom)> {
+    changes.iter().flat_map(|change| {
+        change.ops.iter().flat_map(|op| {
+            let part = |i: i32| match &op.content {
                 JsonOpContent::Text(JsonTextOp::Delete { pos, len, start_id }) => {
-                    for i in 0..len.abs() {
-                        // A negative length deletes backwards from the last character.
-                        let (at, id) = if *len < 0 {
-                            (pos - i, -len - 1 - i)
-                        } else {
-                            (*pos, i)
-                        };
-                        push(i, Atom::Delete(at, start_id.inc(id)));
-                    }
+                    // A negative length deletes backwards from the last character.
+                    let (at, id) = if *len < 0 {
+                        (pos - i, -len - 1 - i)
+                    } else {
+                        (*pos, i)
+                    };
+                    Atom::Delete(at, start_id.inc(id))
                 }
-                other => push(
-                    0,
-                    Atom::Other(serde_json::to_string(other).unwrap_or_default()),
-                ),
-            }
-        }
-    }
-    out
+                other => Atom::Other(serde_json::to_string(other).unwrap_or_default()),
+            };
+            let (chars, parts) = match &op.content {
+                JsonOpContent::Text(JsonTextOp::Insert { pos, text }) => (Some((*pos, text)), 0),
+                JsonOpContent::Text(JsonTextOp::Delete { len, .. }) => (None, len.abs()),
+                _ => (None, 1),
+            };
+            let inserted = chars.into_iter().flat_map(|(pos, text)| {
+                (0..)
+                    .zip(text.chars())
+                    .map(move |(i, c)| (i, Atom::Insert(pos + i as u32, c)))
+            });
+            inserted
+                .chain((0..parts).map(move |i| (i, part(i))))
+                .map(|(i, atom)| {
+                    let counter = op.counter + i;
+                    let lamport = change.lamport + (counter - change.id.counter) as u32;
+                    (counter, lamport, &op.container, atom)
+                })
+        })
+    })
 }
 
 #[cfg(test)]
