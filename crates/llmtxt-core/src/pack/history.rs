@@ -14,7 +14,7 @@
 use crate::pack::builder::{PackBuilder, PackOptions, PackStats};
 use crate::pack::chunk::{DocKind, order_by_similarity, simhash64};
 use crate::pack::codec::CodecRegistry;
-use crate::pack::error::{Limits, PackError, SharedStr};
+use crate::pack::error::{AllocBudget, Limits, PackError, SharedStr};
 use crate::pack::manifest::{ManifestAlias, ManifestRow};
 use crate::pack::reader::PackReader;
 use crate::pack::stage::{Source, StageRegistry};
@@ -246,13 +246,20 @@ fn repack_from_reader(
         .map(|r| (r.obj_id, (r.kind.clone(), r.locator.clone())))
         .collect();
 
-    let n_objs = reader.objects.len();
-    for oid in 0..n_objs {
-        let sha = reader
-            .objects
-            .sha_at(oid)
-            .ok_or(PackError::OutOfRangeOrdinal("repack object ordinal"))?;
-        let bytes = reader.get(&sha, source)?;
+    // The builder keeps every body anyway. Add them in ordinal order, so that the
+    // new pack does not depend on how the old one was read.
+    let mut bodies = vec![Vec::new(); reader.objects.len()];
+    let limits = reader.limits;
+    reader.scan_objects(
+        &limits,
+        &mut AllocBudget::new(limits.max_decode_bytes),
+        |_, _| true,
+        |reader, oid, row, budget| {
+            bodies[oid] = reader.reconstruct_row_bounded(&row, source, &limits, budget)?;
+            Ok(())
+        },
+    )?;
+    for (oid, bytes) in bodies.into_iter().enumerate() {
         if let Some((kind, loc)) = ext_by_obj.get(&(oid as u32)) {
             builder.add_external_object(kind.as_str(), loc.clone(), bytes);
         } else {
