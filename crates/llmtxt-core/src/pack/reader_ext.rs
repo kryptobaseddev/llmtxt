@@ -11,6 +11,7 @@ use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::reader::PackReader;
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
 use crate::pack::stage::Source;
+use crate::pack::tables::ObjectRow;
 use std::collections::HashSet;
 
 impl PackReader {
@@ -235,7 +236,16 @@ impl PackReader {
         budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, PackError> {
         let obj = self.load_object_row(idx, limits, budget)?;
+        self.reconstruct_row_bounded(&obj, source, limits, budget)
+    }
 
+    pub(crate) fn reconstruct_row_bounded(
+        &mut self,
+        obj: &ObjectRow,
+        source: Option<&dyn Source>,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<u8>, PackError> {
         if (obj.raw_len as usize) > limits.max_object_len {
             return Err(PackError::AllocationLimitExceeded("object raw_len"));
         }
@@ -360,16 +370,16 @@ impl PackReader {
 
         if num_blocks > 0 && !pack_cfg.is_empty() {
             let mut sidx = VocabFreeHybridIndex::new(num_blocks as u32, pack_cfg);
-            let n_objs = self.objects.len();
-            for oi in 0..n_objs {
-                if self.obj_to_ref.contains_key(&(oi as u32)) {
-                    continue;
-                }
-                let obj = self.load_object_row(oi, &lim, &mut budget)?;
-                let primary_block = obj.block as usize;
-                let bytes = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
-                sidx.add_doc(primary_block, &bytes, &mut q_scratch);
-            }
+            self.scan_objects(
+                &lim,
+                &mut budget,
+                |reader, obj| !reader.obj_to_ref.contains_key(&obj.id),
+                |reader, _, obj, budget| {
+                    let bytes = reader.reconstruct_row_bounded(&obj, source, &lim, budget)?;
+                    sidx.add_doc(obj.block as usize, &bytes, &mut q_scratch);
+                    Ok(())
+                },
+            )?;
             rows.extend(sidx.to_rows("pack"));
         }
 
@@ -397,23 +407,24 @@ impl PackReader {
     ) -> Result<Vec<IdentifierRow>, PackError> {
         let all_shas = self.list_objects();
         let n_objs = self.objects.len();
-        let mut docs: Vec<Vec<u8>> = Vec::with_capacity(n_objs);
-        let mut doc_masks: Vec<u64> = Vec::with_capacity(n_objs);
+        let mut docs: Vec<Vec<u8>> = vec![Vec::new(); n_objs];
+        let mut doc_masks: Vec<u64> = vec![0; n_objs];
         let num_blocks = self.blocks.len();
         let lim = self.limits;
         let mut budget = AllocBudget::new(lim.max_decode_bytes);
 
-        for oi in 0..n_objs {
-            let obj = self.load_object_row(oi, &lim, &mut budget)?;
-            let bytes = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
-            let mask = if !self.obj_to_ref.contains_key(&obj.id) && obj.block < 64 {
-                1u64 << obj.block
-            } else {
-                0
-            };
-            docs.push(bytes);
-            doc_masks.push(mask);
-        }
+        self.scan_objects(
+            &lim,
+            &mut budget,
+            |_, _| true,
+            |reader, oi, obj, budget| {
+                docs[oi] = reader.reconstruct_row_bounded(&obj, source, &lim, budget)?;
+                if !reader.obj_to_ref.contains_key(&obj.id) && obj.block < 64 {
+                    doc_masks[oi] = 1u64 << obj.block;
+                }
+                Ok(())
+            },
+        )?;
 
         let mut dict = IdentDict::build(&all_shas, &docs, true, true);
         let mut encoded = Vec::with_capacity(docs.len());
@@ -434,18 +445,11 @@ impl PackReader {
     where
         F: FnMut([u8; 32], &[u8]) -> Vec<RefEdgeRow>,
     {
-        let n_objs = self.objects.len();
-        let lim = self.limits;
-        let mut budget = AllocBudget::new(lim.max_decode_bytes);
         let mut edges = Vec::new();
-        for oi in 0..n_objs {
-            let sha = self
-                .objects
-                .sha_at(oi)
-                .ok_or(PackError::OutOfRangeOrdinal("object_id"))?;
-            let bytes = self.reconstruct_object_bounded(oi, source, &lim, &mut budget)?;
+        self.for_each_object(source, |sha, bytes| {
             edges.extend(extractor(sha, &bytes));
-        }
+            Ok(())
+        })?;
         edges.sort();
         edges.dedup();
         Ok(edges)

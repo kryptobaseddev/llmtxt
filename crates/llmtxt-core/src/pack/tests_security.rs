@@ -2127,3 +2127,208 @@ fn a_full_cache_keeps_the_object_page_a_scan_is_using() {
     assert_eq!(reader.blocks_decoded(), 1);
     reader.search(b"not in this pack", None).unwrap();
 }
+
+#[test]
+fn full_scans_decode_each_block_once_even_when_blocks_exceed_the_cache() {
+    let mut builder = PackBuilder::new(PackOptions {
+        block_target_bytes: 16 << 10,
+        ..PackOptions::live()
+    });
+    let mut state = 1u64;
+    // A few shared bytes do not bring documents together, but all use one early chunk.
+    let footers = ["MIT", "Apache", "Private", "Draft", "Public domain"];
+    for i in 0..200 {
+        let mut body = format!("# Document {i}\n").into_bytes();
+        while body.len() < 6_000 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            body.extend_from_slice(format!("{:x} ", mixed >> 20).as_bytes());
+        }
+        let footer = footers[i % footers.len()];
+        body.extend_from_slice(format!("\n\n## License\n\n{footer}\n").as_bytes());
+        builder.add_object(body);
+    }
+    let (flat, _) = builder.build_flat().unwrap();
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    let blocks = reader.block_count();
+    // Room for a few of the blocks.
+    reader.limits.max_cache_bytes = 256 << 10;
+    assert!(blocks > 20, "{blocks} blocks");
+
+    let mut decoded = 0;
+    let mut once = |reader: &PackReader, what: &str| {
+        let now = reader.blocks_decoded();
+        assert!(
+            now - decoded <= blocks,
+            "{what}: {} of {blocks}",
+            now - decoded
+        );
+        decoded = now;
+    };
+    let all = reader.unpack_all(None).unwrap();
+    once(&reader, "unpack_all");
+    let order: Vec<_> = all.iter().map(|(sha, _)| *sha).collect();
+    assert_eq!(
+        order,
+        reader.list_objects(),
+        "results keep the object order"
+    );
+    assert!(reader.cache_bytes() <= 256 << 10);
+
+    let mut seen = 0;
+    reader
+        .for_each_object(None, |sha, bytes| {
+            assert_eq!(sha256_bytes(&bytes), sha);
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 200);
+    once(&reader, "for_each_object");
+
+    assert_eq!(reader.search(b"Document 1", None).unwrap().len(), 111);
+    once(&reader, "search");
+    reader.rebuild_identifier_index(None).unwrap();
+    once(&reader, "rebuild_identifier_index");
+
+    reader
+        .rebuild_search_index(
+            SearchIndexConfig::default(),
+            SearchIndexConfig::disabled(),
+            None,
+        )
+        .unwrap();
+    once(&reader, "rebuild_search_index");
+
+    let limits = reader.limits;
+    reader
+        .scan_objects(
+            &limits,
+            &mut crate::pack::error::AllocBudget::new(usize::MAX),
+            |_, _| true,
+            |reader, _, row, budget| {
+                reader.reconstruct_row_bounded(&row, None, &limits, budget)?;
+                assert!(reader.cache_bytes() <= limits.max_cache_bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    // Nothing stays pinned after a scan, not even after one that stops early.
+    let stop = reader.for_each_object(None, |_, _| Err(PackError::CorruptData("stop".into())));
+    assert!(stop.is_err());
+    assert_eq!(reader.chunk_cache.len(), reader.chunk_cache_order.len());
+}
+
+#[test]
+fn many_shared_chunks_do_not_make_a_scan_slow() {
+    // Object 0 lives in block 0 and uses every one-byte chunk of block 1.
+    const CHUNKS: u32 = 100_000;
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    builder.add_object(vec![0; CHUNKS as usize + 1]);
+    builder.add_object(vec![0; 2]);
+    let (mut tables, _) = builder.build_tables().unwrap();
+    let raw = vec![0; 1 << 20];
+    let block = |id: u32| BlockRow {
+        id,
+        raw_len: raw.len() as u32,
+        sha256: sha256_bytes(&raw),
+        data: ZstdCodec { level: 1 }.compress(&raw).unwrap(),
+        ..tables.blocks[0].clone()
+    };
+    tables.blocks = vec![block(0), block(1)];
+    let chunk = |block_id, offset| ChunkLoc {
+        block_id,
+        offset,
+        len: 1,
+        decoded_len: 1,
+    };
+    tables.chunks = vec![chunk(0, 0)];
+    tables.chunks.extend((0..CHUNKS).map(|i| chunk(1, i)));
+    for row in &mut tables.objects {
+        let big = row.raw_len > 2;
+        row.block = u32::from(!big);
+        let used = if big { 0..=CHUNKS } else { 1..=2 };
+        row.slice_chunks = vec![used.map(ChunkRef::Local).collect()];
+    }
+    let flat = tables
+        .to_flat_bytes(CODEC_ZSTD_1, &CodecRegistry::default())
+        .unwrap();
+    assert!(flat.len() < 1 << 20);
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(reader.unpack_all(None).unwrap().len(), 2);
+    // About a second in a debug build. Handling chunks one by one takes minutes.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn many_empty_blocks_do_not_make_a_scan_slow() {
+    // Block 0 fills the cache queue. Every other block is a batch of its own, costs
+    // nothing to store and is never decoded, because its only object is empty.
+    const CHUNKS: u32 = 100_000;
+    const BLOCKS: u32 = 60_000;
+    let mut builder = PackBuilder::new(PackOptions {
+        enable_ids: false,
+        enable_wrt: false,
+        enable_unwrap: false,
+        pack_search: SearchIndexConfig::disabled(),
+        ..PackOptions::live()
+    });
+    let big = builder.add_object(vec![0; CHUNKS as usize]);
+    let empty = builder.add_object(Vec::new());
+    let (mut tables, _) = builder.build_tables().unwrap();
+    let raw = vec![0; 1 << 20];
+    tables.blocks[0].raw_len = raw.len() as u32;
+    tables.blocks[0].sha256 = sha256_bytes(&raw);
+    tables.blocks[0].data = ZstdCodec { level: 1 }.compress(&raw).unwrap();
+    tables.chunks = (0..CHUNKS)
+        .map(|offset| ChunkLoc {
+            block_id: 0,
+            offset,
+            len: 1,
+            decoded_len: 1,
+        })
+        .collect();
+    for row in &mut tables.objects {
+        let used = if row.sha256 == big { CHUNKS } else { 0 };
+        row.slice_chunks = vec![(0..used).map(ChunkRef::Local).collect()];
+    }
+    let first = tables.blocks[0].clone();
+    tables.blocks.extend((1..=BLOCKS).map(|id| BlockRow {
+        id,
+        raw_len: 64 << 20,
+        data: Vec::new(),
+        ..first.clone()
+    }));
+    let mut reader = PackReader::from_tables(tables).unwrap();
+    let limits = reader.limits;
+    let mut budget = crate::pack::error::AllocBudget::new(usize::MAX);
+    for cid in 0..CHUNKS {
+        reader
+            .get_decoded_chunk_bounded(cid, &limits, &mut budget)
+            .unwrap();
+    }
+    let queued = reader.chunk_cache_order.len();
+    assert_eq!(queued, CHUNKS as usize);
+    // One batch per block, with nothing to load and nothing to keep.
+    let empty = reader.sha_to_obj[&empty];
+    let order = (1..=BLOCKS).map(|block| (block, empty)).collect();
+    let start = std::time::Instant::now();
+    reader
+        .scan_batches(
+            &limits,
+            &mut budget,
+            order,
+            &Default::default(),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

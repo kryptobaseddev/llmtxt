@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Verifying, unpacking, searching and indexing a pack decode each block once, also when the content is larger than the cache. A pack of 16,000 documents verifies in 4.8 seconds instead of about 146. `for_each_object` now visits objects block by block; `unpack_all` keeps the object order. (T912)
+
 ### Added
 - Feature `crdt`: `crdt_make_text_update`, `crdt_diff_text` and `crdt_convert_text_index` for edits at a position. (T870)
 - Feature `crdt`: `crdt_make_text_update` takes an optional session identity, and merging reports different edits with the same identity. (T914)
