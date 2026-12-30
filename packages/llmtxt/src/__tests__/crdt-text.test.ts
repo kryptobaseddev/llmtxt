@@ -43,7 +43,9 @@ describe("editing session", () => {
 		session.receive(theirs);
 		assert.equal(session.text(), `AAAA ${"a".repeat(300)} BBBBBB`);
 		assert.equal(restarted.text(), session.text());
-		assert.deepEqual(crdt_state_vector(session.state()), session.stateVector());
+		// The authors in a version have no fixed order, so equal versions can differ in bytes.
+		const version = VersionVector.decode(session.stateVector());
+		assert.equal(version.compare(VersionVector.decode(crdt_state_vector(session.state()))), 0);
 		// It works together with the separate functions.
 		assert.equal(crdt_get_text(crdt_apply_update(crdt_apply_update(saved, theirs), mine)), session.text());
 		session.close();
