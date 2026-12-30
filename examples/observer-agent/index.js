@@ -18,7 +18,7 @@
  *
  * Environment variables (see .env.example):
  *   LLMTXT_API_KEY    Bearer token (required)
- *   LLMTXT_API_BASE   API base URL (default: https://api.llmtxt.my)
+ *   LLMTXT_API_BASE   API base URL (required)
  */
 
 import { createIdentity }            from 'llmtxt/identity';
@@ -58,17 +58,17 @@ Options:
 
 Environment:
   LLMTXT_API_KEY     Bearer token (required)
-  LLMTXT_API_BASE    API base URL (default: https://api.llmtxt.my)
+  LLMTXT_API_BASE    API base URL (required)
 
 Examples:
   # Observe with default settings (lenient mode, 5 min)
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc
 
   # Strict mode: exit non-zero if chain breaks detected
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --verify-mode strict
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --verify-mode strict
 
   # Watch specific sections via CRDT WebSocket
-  LLMTXT_API_KEY=sk-... node index.js --slug my-doc --sections "introduction,summary"
+  LLMTXT_API_BASE=https://api.example.test LLMTXT_API_KEY=sk-... node index.js --slug my-doc --sections "introduction,summary"
 `);
   process.exit(0);
 }
@@ -81,13 +81,18 @@ if (!values.slug) {
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 const API_KEY     = process.env.LLMTXT_API_KEY ?? '';
-const API_BASE    = (process.env.LLMTXT_API_BASE ?? 'https://api.llmtxt.my').replace(/\/$/, '');
+const API_BASE    = process.env.LLMTXT_API_BASE?.trim().replace(/\/$/, '');
 const SLUG        = values.slug;
 const TIMEOUT_MS  = Number(values.timeout);
 const STRICT_MODE = values['verify-mode'] === 'strict';
 const SECTION_IDS = values.sections
   ? values.sections.split(',').map((s) => s.trim()).filter(Boolean)
   : [];
+
+if (!API_BASE) {
+  console.error('LLMTXT_API_BASE is required.');
+  process.exit(1);
+}
 
 if (!API_KEY) {
   console.error('[observer-agent] ERROR: LLMTXT_API_KEY env var is required.');

@@ -456,7 +456,7 @@ function runContractSuite(label: string, factory: BackendFactory) {
     // ── Multi-agent semantic tests (T361) ─────────────────────────
     //
     // These tests cover critical coordination semantics added in Waves B–C.
-    // They verify that CLEO (LocalBackend) and api.llmtxt.my (PostgresBackend)
+    // They verify that LocalBackend and PostgresBackend
     // share identical multi-agent coordination behaviour.
 
     describe('Multi-agent: Lease contention', () => {

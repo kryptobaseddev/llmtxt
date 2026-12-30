@@ -438,7 +438,7 @@ async function _runInference(texts: string[]): Promise<Float32Array[]> {
 // ── EmbeddingProvider interface ────────────────────────────────────────────
 
 /**
- * Standard embedding provider interface — matches apps/backend/src/utils/embeddings.ts.
+ * Standard embedding provider interface.
  * Implemented by both the local ONNX provider and the TF-IDF fallback.
  */
 export interface EmbeddingProvider {

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "cases": [
+    { "source": "v1/mixed.lmd", "utf8": "v1/mixed.utf8.json", "utf16": "v1/mixed.utf16.json" },
+    { "source": "v1/blocks.lmd", "utf8": "v1/blocks.json", "utf16": "v1/blocks.json" }
+  ]
+}

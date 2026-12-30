@@ -1,0 +1,52 @@
+name: Verify committed WASM
+description: Rebuild the Node package from the locked Rust core and check what ships.
+runs:
+  using: composite
+  steps:
+    - name: Install wasm-pack with the core's pinned Rust toolchain
+      working-directory: crates/llmtxt-core
+      shell: bash
+      run: |
+        rustc --version
+        cargo install wasm-pack --version '=0.15.2' --locked
+
+    - name: Rebuild from a clean output directory
+      shell: bash
+      run: |
+        if [[ -d packages/llmtxt/wasm ]]; then
+          mv packages/llmtxt/wasm "$RUNNER_TEMP/committed-wasm"
+        fi
+        pnpm --filter llmtxt run build:wasm
+        git diff --exit-code -- crates/llmtxt-core/Cargo.lock
+
+    - name: Save the rebuild before checking for drift
+      uses: actions/upload-artifact@v4
+      with:
+        name: llmtxt-wasm
+        path: packages/llmtxt/wasm
+        if-no-files-found: error
+        retention-days: 7
+
+    # Not committed: the package's browser entry ships this build.
+    - name: Build the browser package
+      shell: bash
+      run: |
+        pnpm --filter llmtxt run build:wasm-web
+        git diff --exit-code -- crates/llmtxt-core/Cargo.lock
+
+    - name: Save the browser package for the SDK tests
+      uses: actions/upload-artifact@v4
+      with:
+        name: llmtxt-wasm-web
+        path: packages/llmtxt/wasm-web
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Compare committed and rebuilt exports and bytes
+      shell: bash
+      run: |
+        node scripts/wasm-exports.mjs "$RUNNER_TEMP/committed-wasm" > "$RUNNER_TEMP/committed.txt"
+        node scripts/wasm-exports.mjs > "$RUNNER_TEMP/rebuilt.txt"
+        sha256sum "$RUNNER_TEMP/committed-wasm/llmtxt_core_bg.wasm" packages/llmtxt/wasm/llmtxt_core_bg.wasm
+        diff -u "$RUNNER_TEMP/committed.txt" "$RUNNER_TEMP/rebuilt.txt"
+        diff -qr "$RUNNER_TEMP/committed-wasm" packages/llmtxt/wasm

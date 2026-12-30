@@ -2,8 +2,7 @@
  * LocalBackend — embedded SQLite implementation of the Backend interface.
  *
  * Provides the full LLMtxt feature set with zero network dependency.
- * Uses node:sqlite (synchronous) via Drizzle ORM. All business logic
- * that was previously in apps/backend/src/routes/ is implemented here.
+ * Uses node:sqlite (synchronous) via Drizzle ORM.
  *
  * IMPORTANT: node:sqlite's DatabaseSync is SYNCHRONOUS. Transaction callbacks
  * MUST NOT be async. All database calls are synchronous; async methods in this

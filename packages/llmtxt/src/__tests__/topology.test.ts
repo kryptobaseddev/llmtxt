@@ -96,13 +96,13 @@ describe('validateTopologyConfig — hub-spoke', () => {
   it('parses minimal hub-spoke config with hubUrl', () => {
     const config = validateTopologyConfig({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
     });
     assert.equal(config.topology, 'hub-spoke');
 
     if (config.topology === 'hub-spoke') {
       const c: HubSpokeConfig = config;
-      assert.equal(c.hubUrl, 'https://api.llmtxt.my');
+      assert.equal(c.hubUrl, 'https://api.example.test');
     } else {
       assert.fail('expected hub-spoke branch');
     }
@@ -111,12 +111,12 @@ describe('validateTopologyConfig — hub-spoke', () => {
   it('parses full hub-spoke config (ephemeral worker)', () => {
     const input = {
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
       apiKey: 'secret-key',
       persistLocally: false,
     };
     const config = validateTopologyConfig(input) as HubSpokeConfig;
-    assert.equal(config.hubUrl, 'https://api.llmtxt.my');
+    assert.equal(config.hubUrl, 'https://api.example.test');
     assert.equal(config.apiKey, 'secret-key');
     assert.equal(config.persistLocally, false);
   });
@@ -124,7 +124,7 @@ describe('validateTopologyConfig — hub-spoke', () => {
   it('parses hub-spoke with persistLocally=true and storagePath', () => {
     const input = {
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
       persistLocally: true,
       storagePath: '/var/agent/local.db',
     };
@@ -162,7 +162,7 @@ describe('validateTopologyConfig — hub-spoke', () => {
       () =>
         validateTopologyConfig({
           topology: 'hub-spoke',
-          hubUrl: 'https://api.llmtxt.my',
+          hubUrl: 'https://api.example.test',
           persistLocally: true,
         }),
       'MISSING_STORAGE_PATH_PERSIST',
@@ -186,7 +186,7 @@ describe('validateTopologyConfig — hub-spoke', () => {
     try {
       validateTopologyConfig({
         topology: 'hub-spoke',
-        hubUrl: 'https://api.llmtxt.my',
+        hubUrl: 'https://api.example.test',
         persistLocally: true,
       });
     } catch (e) {
@@ -348,7 +348,7 @@ describe('Zod schemas — direct parse', () => {
   it('hubSpokeConfigSchema accepts valid config', () => {
     const result = hubSpokeConfigSchema.safeParse({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
     });
     assert.ok(result.success);
   });
@@ -373,7 +373,7 @@ describe('Zod schemas — direct parse', () => {
 
     const hubSpoke = topologyConfigSchema.safeParse({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
     });
     assert.ok(hubSpoke.success);
     assert.equal(hubSpoke.data?.topology, 'hub-spoke');
@@ -409,11 +409,11 @@ describe('discriminated union — TypeScript type narrowing at runtime', () => {
   it('correctly narrows to HubSpokeConfig in hub-spoke branch', () => {
     const config: TopologyConfig = validateTopologyConfig({
       topology: 'hub-spoke',
-      hubUrl: 'https://api.llmtxt.my',
+      hubUrl: 'https://api.example.test',
     });
     if (config.topology === 'hub-spoke') {
       const _typed: HubSpokeConfig = config;
-      assert.equal(_typed.hubUrl, 'https://api.llmtxt.my');
+      assert.equal(_typed.hubUrl, 'https://api.example.test');
     } else {
       assert.fail('Should have been hub-spoke');
     }

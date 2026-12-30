@@ -13,10 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
       - name: Check formatting
         working-directory: crates/llmtxt-core
         run: cargo fmt --check
@@ -29,8 +25,88 @@ jobs:
         working-directory: crates/llmtxt-core
         run: cargo test --features crdt
 
+      - name: Clippy (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo clippy --features pack-full --lib --example ltxp --example pack_bench -- -D warnings
+
+      - name: Run pack tests (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo test --features pack-full --lib pack::tests -- --nocapture
+
+      - name: Run pack_bench tests (pack-full)
+        working-directory: crates/llmtxt-core
+        run: cargo test --features pack-full --example pack_bench
+
+      - name: Run pack tests (pack, zstd-only)
+        working-directory: crates/llmtxt-core
+        run: cargo test --no-default-features --features pack --lib pack::tests
+
+      - name: Smoke-test examples/ltxp (ratio, read latency, and exact search)
+        working-directory: crates/llmtxt-core
+        run: |
+          rm -rf /tmp/ltxp-ci-in /tmp/ltxp-ci-out /tmp/ltxp-ci.sqlite
+          mkdir -p /tmp/ltxp-ci-in /tmp/ltxp-ci-out
+          for i in $(seq 1 20); do
+            printf '# Synthetic Doc %02d\n\nShared architectural paragraph repeated across documents for lossless compression verification.\nUnique marker ci_ltxp_doc_%02d.\n' "$i" "$i" > "/tmp/ltxp-ci-in/doc-$i.md"
+          done
+          cargo run --no-default-features --features pack --example ltxp -- bench /tmp/ltxp-ci-in
+          cargo run --no-default-features --features pack --example ltxp -- pack /tmp/ltxp-ci-in /tmp/ltxp-ci.sqlite
+          cargo run --no-default-features --features pack --example ltxp -- unpack /tmp/ltxp-ci.sqlite /tmp/ltxp-ci-out
+          hits=$(cargo run --no-default-features --features pack --example ltxp -- search /tmp/ltxp-ci.sqlite ci_ltxp_doc_07)
+          test -n "$hits"
+          echo "ltxp search ci_ltxp_doc_07 -> $hits"
+
+      - name: Build WASM (default features and pack)
+        working-directory: crates/llmtxt-core
+        run: |
+          cargo build --target wasm32-unknown-unknown
+          cargo build --target wasm32-unknown-unknown --features pack
+
+  sql-index-schema:
+    name: SQL Index Schema (SQLite + Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: llmtxt_index_test
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify INDEX_SCHEMA.md DDL and all 5 SQL queries on SQLite and Postgres
+        env:
+          DATABASE_URL_PG: postgres://test:test@localhost:5432/llmtxt_index_test
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          python3 bench/compression-challenge/verify_sql_schema.py \
+            --schema-md crates/llmtxt-core/src/pack/INDEX_SCHEMA.md \
+            --postgres-url "$DATABASE_URL_PG"
+
+  wasm:
+    name: WASM drift check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/verify-wasm
+
   typescript:
     name: TypeScript (build + typecheck)
+    # The drift job saves the browser package before it compares anything.
+    needs: wasm
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -58,19 +134,21 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build WASM + TypeScript
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmtxt-wasm-web
+          path: packages/llmtxt/wasm-web
+
+      - name: Build TypeScript against committed WASM
         working-directory: packages/llmtxt
-        run: pnpm run build:all
+        run: pnpm run build:fixtures && pnpm run build
+
+      - name: Report WASM size
+        working-directory: packages/llmtxt
+        run: wc -c wasm/llmtxt_core_bg.wasm wasm-web/llmtxt_core_bg.wasm
 
       - name: Typecheck
         working-directory: packages/llmtxt
@@ -88,105 +166,6 @@ jobs:
         # DATABASE_URL_PG is set above via job-level env so both backends run.
         # LocalBackend always runs; PostgresBackend runs via the service container.
         working-directory: packages/llmtxt
-        run: pnpm run test
-
-      - name: Lint (backend)
-        working-directory: apps/backend
-        run: pnpm run lint
-
-      # CalVer guard disabled: v2026.4.0 was published in March (should have been 2026.3.x)
-      # Re-enable after April 2026 when the version aligns with the calendar again
-      # - name: Validate version (CalVer guard)
-      #   working-directory: packages/llmtxt
-      #   run: pnpm exec versionguard validate
-
-  migration-check:
-    name: Migration safety check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        working-directory: apps/backend
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint migrations (static duplicate detection)
-        working-directory: apps/backend
-        run: bash scripts/check-migrations.sh
-
-      - name: Run migrations against fresh DB (idempotency check)
-        working-directory: apps/backend
-        run: bash scripts/ci-migrate-check.sh
-
-  openapi-drift:
-    name: OpenAPI spec — drift check, validation, and artifacts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build WASM (required by llmtxt SDK)
-        working-directory: packages/llmtxt
-        run: pnpm run build:all
-
-      - name: Regenerate OpenAPI spec
-        working-directory: apps/backend
-        run: pnpm run openapi:gen
-
-      - name: Fail if OpenAPI spec is out of sync
-        # Postman collection excluded — its UUIDs regenerate nondeterministically
         run: |
-          git diff --exit-code apps/backend/openapi.json apps/docs/public/api/openapi.json || {
-            echo "ERROR: openapi.json is out of sync. Run 'pnpm --filter backend run openapi:gen' and commit."
-            exit 1
-          }
-
-      - name: Validate OpenAPI 3.1 spec (openapi-schema-validator)
-        working-directory: apps/backend
-        run: node scripts/validate-openapi.mjs openapi.json
-
-      - name: Verify TypeScript client can be generated (openapi-typescript)
-        working-directory: apps/backend
-        run: pnpm run openapi:ts-client
-
-      - name: Upload Postman collection as build artifact
-        # Upload on push and PRs so reviewers can import the collection.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: postman-collection
-          path: apps/backend/postman-collection.json
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload OpenAPI spec as build artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openapi-spec
-          path: apps/backend/openapi.json
-          retention-days: 30
-          if-no-files-found: warn
+          sha256sum wasm/llmtxt_core_bg.wasm
+          pnpm run test

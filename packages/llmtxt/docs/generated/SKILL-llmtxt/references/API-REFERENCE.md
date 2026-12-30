@@ -1349,7 +1349,7 @@ Watch a document's event stream.
 
 **Parameters:**
 
-- `baseUrl` — Base URL of the llmtxt API, e.g. `https://api.llmtxt.my`.
+- `baseUrl` — Base URL of the llmtxt API, e.g. `https://api.example.test`.
 - `slug` — Document slug.
 - `options` — Optional configuration (fromSeq, apiKey, maxReconnects, signal).
 
@@ -1883,82 +1883,6 @@ Check whether a URI is safe according to the platform allowlist.  Useful for val
 
 **Returns:** `true` if the URI matches the allowlist, `false` otherwise.
 
-### `createPgBackend`
-
-Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies all migrations (except pgvector), injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.
-
-```typescript
-() => Promise<PgBackendHandle>
-```
-
-### `buildBlobChangeset`
-
-Collect BlobRef entries for all active blobs modified since `sinceMs`.  The sync layer calls this after `getChangesSince` to augment the binary changeset with blob manifest metadata. The caller passes the combined BlobChangeset to the receiving peer.  `sinceMs = 0` returns refs for all active blobs on the document.
-
-```typescript
-(db: BetterSQLite3Database<Record<string, never>>, crsqlBytes: Uint8Array, docSlug?: string, sinceMs?: number) => BlobChangeset
-```
-
-**Parameters:**
-
-- `db` — The SQLite Drizzle instance
-- `crsqlBytes` — The binary cr-sqlite changeset to embed
-- `docSlug` — The document slug to scope blob refs to (optional)
-- `sinceMs` — Only include blobs with uploadedAt  sinceMs (0 = all)
-
-### `incomingWinsLWW`
-
-Returns true if `incoming` wins over `existing` under the LWW rule.  LWW rule per ARCH-T428 §3.4:   - newer uploadedAt wins   - tie-break: higher uploadedBy lexicographically (deterministic)   - same (uploadedAt, uploadedBy) = same record, no-op
-
-```typescript
-(incoming: BlobRef, existing: { uploadedAt: number; uploadedBy: string; }) => boolean
-```
-
-### `applyBlobChangeset`
-
-Apply incoming BlobRef entries from a received changeset.  For each ref:   1. Query the local manifest for (docSlug, blobName).   2. Apply LWW: incoming wins if uploadedAt is newer or tie-breaks higher.   3. If incoming wins: soft-delete local record (if any), insert new record.   4. If the winner's hash is NOT on disk, schedule a lazy fetch.
-
-```typescript
-(db: BetterSQLite3Database<Record<string, never>>, blobFs: BlobFsAdapter, refs: BlobRef[], pendingFetches: Set<string>, scheduleFetch?: (docSlug: string, hash: string) => void) => ApplyBlobChangesetResult
-```
-
-**Parameters:**
-
-- `db` — Drizzle SQLite instance
-- `blobFs` — The BlobFsAdapter for hash-presence check + fetch
-- `refs` — BlobRef array from the incoming changeset
-- `pendingFetches` — Mutable Set used to track in-flight pulls (dedup)
-- `scheduleFetch` — Optional callback invoked for each hash that needs                         a background pull; receives (docSlug, hash)
-
-### `makeEventStream`
-
-Create an `AsyncIterable<T>` backed by `emitter` channel `channel`.
-
-```typescript
-<T>(emitter: EmitterLike, channel: string) => AsyncIterable<T>
-```
-
-**Parameters:**
-
-- `emitter` — Any object implementing `on` / `off`.
-- `channel` — The event channel name to subscribe on.
-
-**Returns:** An `AsyncIterable<T>` that yields every event emitted on                 `channel` after the iterable is opened.
-
-### `createMeshChangesetHandler`
-
-Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Intended usage in apps/backend (Hono):
-
-```typescript
-(options: MeshChangesetRouteOptions) => (changesetBytes: Uint8Array, peerSinceXid: number) => Promise<MeshChangesetResult>
-```
-
-**Parameters:**
-
-- `options` — Route handler options.
-
-**Returns:** An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.  TODO: Wire into apps/backend/src/routes/ once adapter is fully implemented.
-
 ### `buildA2AMessage`
 
 Build and sign an A2A message.  The payload is JSON-serialized and base64-encoded. The signature covers the canonical bytes (matches Rust A2AMessage::canonical_bytes()).
@@ -1977,7 +1901,7 @@ Send an A2A message to an agent's HTTP inbox.
 
 **Parameters:**
 
-- `baseUrl` — API base URL (e.g. "https://api.llmtxt.my/api/v1")
+- `baseUrl` — API base URL (e.g. "https://api.example.test/api/v1")
 - `toAgentId` — Recipient agent identifier
 - `msg` — Signed A2A message
 - `headers` — Optional extra headers (e.g. Authorization)
@@ -2004,6 +1928,121 @@ Subscribe to direct messages via polling loop.  Polls every `pollIntervalMs` mil
 ```typescript
 (baseUrl: string, agentId: string, onMessage: (msg: InboxMessage) => void, headers?: Record<string, string>, pollIntervalMs?: number) => () => void
 ```
+
+### `createPgBackend`
+
+Create an isolated PostgresBackend instance backed by a temporary Postgres schema.  Applies the test schema, injects schema + stubs, and returns a cleanup callback to drop the schema after the test suite.  Throws if DATABASE_URL_PG is not set.
+
+```typescript
+() => Promise<PgBackendHandle>
+```
+
+### `buildBlobChangeset`
+
+Collect BlobRef entries for all active blobs modified since `sinceMs`.  The sync layer calls this after `getChangesSince` to augment the binary changeset with blob manifest metadata. The caller passes the combined BlobChangeset to the receiving peer.  `sinceMs = 0` returns refs for all active blobs on the document.
+
+```typescript
+(db: NodeSQLiteDatabase<Record<string, never>>, crsqlBytes: Uint8Array, docSlug?: string, sinceMs?: number) => BlobChangeset
+```
+
+**Parameters:**
+
+- `db` — The SQLite Drizzle instance
+- `crsqlBytes` — The binary cr-sqlite changeset to embed
+- `docSlug` — The document slug to scope blob refs to (optional)
+- `sinceMs` — Only include blobs with uploadedAt  sinceMs (0 = all)
+
+### `incomingWinsLWW`
+
+Returns true if `incoming` wins over `existing` under the LWW rule.  LWW rule per ARCH-T428 §3.4:   - newer uploadedAt wins   - tie-break: higher uploadedBy lexicographically (deterministic)   - same (uploadedAt, uploadedBy) = same record, no-op
+
+```typescript
+(incoming: BlobRef, existing: { uploadedAt: number; uploadedBy: string; }) => boolean
+```
+
+### `applyBlobChangeset`
+
+Apply incoming BlobRef entries from a received changeset.  For each ref:   1. Query the local manifest for (docSlug, blobName).   2. Apply LWW: incoming wins if uploadedAt is newer or tie-breaks higher.   3. If incoming wins: soft-delete local record (if any), insert new record.   4. If the winner's hash is NOT on disk, schedule a lazy fetch.
+
+```typescript
+(db: NodeSQLiteDatabase<Record<string, never>>, blobFs: BlobFsAdapter, refs: BlobRef[], pendingFetches: Set<string>, scheduleFetch?: (docSlug: string, hash: string) => void) => ApplyBlobChangesetResult
+```
+
+**Parameters:**
+
+- `db` — Drizzle SQLite instance
+- `blobFs` — The BlobFsAdapter for hash-presence check + fetch
+- `refs` — BlobRef array from the incoming changeset
+- `pendingFetches` — Mutable Set used to track in-flight pulls (dedup)
+- `scheduleFetch` — Optional callback invoked for each hash that needs                         a background pull; receives (docSlug, hash)
+
+### `makeEventStream`
+
+Create an `AsyncIterable<T>` backed by `emitter` channel `channel`.
+
+```typescript
+<T>(emitter: EmitterLike, channel: string) => AsyncIterable<T>
+```
+
+**Parameters:**
+
+- `emitter` — Any object implementing `on` / `off`.
+- `channel` — The event channel name to subscribe on.
+
+**Returns:** An `AsyncIterable<T>` that yields every event emitted on                 `channel` after the iterable is opened.
+
+### `utf16Span`
+
+Convert a UTF-8 span of `text` to UTF-16, to slice `text` with it.
+
+```typescript
+(text: string, span: Span) => Span
+```
+
+**Parameters:**
+
+- `text` — The exact text that the span indexes.
+- `span` — A span in UTF-8 bytes.
+
+### `createLmd`
+
+Build the typed functions over a set of bindings.
+
+```typescript
+(bindings: () => LmdBindings) => Lmd
+```
+
+**Parameters:**
+
+- `bindings` — Returns the bindings, or throws if they are not loaded yet.
+
+**Returns:** Functions that do not depend on `this`.
+
+### `init`
+
+Load the WASM. Each worker or page has to do this once.
+
+```typescript
+(source: InitSource) => Promise<void>
+```
+
+**Parameters:**
+
+- `source` — The WASM to load. There is no default.
+
+### `createMeshChangesetHandler`
+
+Create a framework-agnostic handler for the POST /mesh/changeset endpoint.  Example using Hono:
+
+```typescript
+(options: MeshChangesetRouteOptions) => (changesetBytes: Uint8Array, peerSinceXid: number) => Promise<MeshChangesetResult>
+```
+
+**Parameters:**
+
+- `options` — Route handler options.
+
+**Returns:** An async handler function `(changesetBytes, peerSinceXid) => MeshChangesetResult`.
 
 ### `bftQuorum`
 
@@ -2049,7 +2088,7 @@ Submit a signed approval to the backend.
 
 **Parameters:**
 
-- `baseUrl` — API base URL (e.g. "https://api.llmtxt.my/api/v1")
+- `baseUrl` — API base URL (e.g. "https://api.example.test/api/v1")
 - `slug` — Document slug
 - `envelope` — From `signApproval`
 - `headers` — Optional extra headers (e.g. Authorization)
@@ -2080,7 +2119,7 @@ Publish a message to a document's scratchpad.  If `identity` and `agentId` are p
 
 **Parameters:**
 
-- `baseUrl` — API base URL (e.g. "https://api.llmtxt.my/api/v1")
+- `baseUrl` — API base URL (e.g. "https://api.example.test/api/v1")
 - `slug` — Document slug
 - `opts` — Message options
 - `headers` — Optional extra headers (e.g. Authorization)
@@ -3002,14 +3041,14 @@ SubscribeSectionOptions
 
 **Members:**
 
-- `baseUrl` — Base URL of the llmtxt API. Defaults to `https://api.llmtxt.my`.
+- `baseUrl` — Base URL of the llmtxt API. Required at runtime for both section operations.
 - `token` — Bearer token for authentication. Pass your API key here (llmtxt_... format).
 - `onError` — Called when the WebSocket encounters an error.
 - `onAwareness` — Called when an AwarenessRelay (0x04) message is received. The payload is the raw awareness bytes relayed from a peer.
 
 ### `EmbeddingProvider`
 
-Standard embedding provider interface — matches apps/backend/src/utils/embeddings.ts. Implemented by both the local ONNX provider and the TF-IDF fallback.
+Standard embedding provider interface. Implemented by both the local ONNX provider and the TF-IDF fallback.
 
 ```typescript
 EmbeddingProvider
@@ -3755,7 +3794,7 @@ HubSpokeConfig
 **Members:**
 
 - `topology`
-- `hubUrl` — URL of the hub API instance (e.g. 'https://api.llmtxt.my'). REQUIRED — validation MUST fail fast if absent.
+- `hubUrl` — URL of the hub API instance (e.g. 'https://api.example.test'). REQUIRED — validation MUST fail fast if absent.
 - `apiKey` — API key for authenticating with the hub. MUST be present for write operations.
 - `identityPath` — Ed25519 private key hex for signing writes (alternative to apiKey). If both are supplied, Ed25519 signed writes take precedence.
 - `persistLocally` — When true, this spoke maintains a local cr-sqlite replica. Requires T385 (cr-sqlite) to be installed. Default: false (ephemeral swarm worker mode — no .db file).
@@ -3805,6 +3844,7 @@ BackendConfig
 - `leaseReaperIntervalMs` — Lease reaper interval in milliseconds. Defaults to 10_000. Only relevant for LocalBackend.
 - `presenceTtlMs` — Presence TTL in milliseconds. Defaults to 30_000. Only relevant for LocalBackend.
 - `crsqliteExtPath` — Absolute path to a pre-downloaded crsqlite native extension (.so / .dylib / .dll). When supplied, LocalBackend uses this path instead of resolving the extension via vlcn.io/crsqlite. Useful in air-gapped or bundled environments where the install-time binary download is not possible.  DR-P2-01: If absent, LocalBackend attempts to resolve the path from the vlcn.io/crsqlite optional peer dependency. If neither is available, LocalBackend opens without cr-sqlite (hasCRR = false, no crash).
+- `crsqliteRequired` — When true, LocalBackend.open() throws if cr-sqlite (CRR sync) is unavailable — instead of silently degrading to local-only mode. Set this in any deployment that depends on sync, so a missing / corrupted / ABI- mismatched extension surfaces loudly at open() rather than as silent total sync loss.  Defaults to false to preserve the DR-P2-01 graceful-degradation escape hatch: when the cr-sqlite extension cannot be loaded at all (not installed, or no prebuilt binary for this platform), LocalBackend opens in local-only mode (hasCRR = false) with a loud warning.  IMPORTANT: This flag only governs CLEAN ABSENCE. A cr-sqlite extension that LOADS but then fails to activate CRR (crsql_as_crr throws, or crsql_db_version() is unavailable afterward) is ALWAYS a hard error regardless of this flag — a half-activated CRR layer is never silently accepted, because it is an undetected partial loss of sync.
 - `maxBlobSizeBytes` — Maximum blob size in bytes. Defaults to 100 * 1024 * 1024 (100 MB).
 - `blobStorageMode` — Blob storage mode for PostgresBackend. 's3' uses S3/R2 object storage (default). 'pg-lo' uses PostgreSQL large objects.
 - `s3Endpoint` — S3/R2 endpoint URL (e.g. "https://s3.us-east-1.amazonaws.com").
@@ -5253,6 +5293,90 @@ ParsedImport
 { id: string; slug: string; title: string; state: string; createdBy: string; visibility: string; createdAt: number; updatedAt: number; versionCount: number; labelsJson: string; expiresAt: number | null; eventSeqCounter: number; bftF: number; requiredApprovals: number; approvalTimeoutMs: number; }
 ```
 
+### `A2AEnvelope`
+
+Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
+
+```typescript
+A2AEnvelope
+```
+
+**Members:**
+
+- `from`
+- `to`
+- `nonce`
+- `timestamp_ms`
+- `signature`
+- `content_type`
+- `payload` — Base64-encoded payload bytes.
+
+### `BuildA2AOptions`
+
+Options for building an A2A message.
+
+```typescript
+BuildA2AOptions
+```
+
+**Members:**
+
+- `from`
+- `to`
+- `payload`
+- `contentType`
+- `identity`
+- `nowMs`
+- `nonce`
+
+### `InboxDeliveryResponse`
+
+Response from POST /agents/:id/inbox.
+
+```typescript
+InboxDeliveryResponse
+```
+
+**Members:**
+
+- `delivered`
+- `to`
+- `from`
+- `nonce`
+- `sig_verified`
+- `expires_at`
+
+### `InboxMessage`
+
+Message in agent inbox response.
+
+```typescript
+InboxMessage
+```
+
+**Members:**
+
+- `id`
+- `from`
+- `to`
+- `envelope`
+- `received_at`
+- `expires_at`
+- `read`
+
+### `InboxPollResponse`
+
+Response from GET /agents/:id/inbox.
+
+```typescript
+InboxPollResponse
+```
+
+**Members:**
+
+- `messages`
+- `count`
+
 ### `PeerTransport`
 
 PeerTransport — transport abstraction for P2P mesh (P3 spec §4.1).  Implementations MUST complete Ed25519 mutual handshake before any changeset data is exchanged. Unauthenticated peers MUST be rejected.
@@ -5502,7 +5626,7 @@ EmitterLike
 
 ### `DocumentEventBusLike`
 
-Shape of the document event bus used by PostgresBackend (injected from apps/backend realtime layer).  Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
+Shape of the document event bus used by PostgresBackend (injected by the host). Uses a single `'document'` channel and emits objects shaped as `{ type, slug, documentId, timestamp, actor, data }`.
 
 ```typescript
 DocumentEventBusLike
@@ -5512,6 +5636,750 @@ DocumentEventBusLike
 
 - `on`
 - `off`
+
+### `OffsetUnit`
+
+Unit of the offsets in a `Span`. `'utf16'` offsets index JavaScript strings, so `source.slice(span.start, span.end)` returns the spanned text.
+
+```typescript
+OffsetUnit
+```
+
+### `Span`
+
+A half-open range of offsets. Each function that returns spans says which text they index. They count UTF-8 bytes unless it was asked for `'utf16'`.
+
+```typescript
+Span
+```
+
+**Members:**
+
+- `start` — Offset of the first unit.
+- `end` — Offset just past the last unit.
+
+### `Section`
+
+A section. Together, the section spans cover the entire source.
+
+```typescript
+Section
+```
+
+**Members:**
+
+- `id` — Stable identifier, for example `h-plan`. The preamble is `s0`.
+- `sha256` — SHA-256 of its UTF-8 bytes, for `Lmd.editSection`.
+- `title` — Heading text, or an empty string for the preamble.
+- `span` — The section, including its heading line and trailing newline.
+
+### `BlockKind`
+
+Syntax of a top-level `Block`.
+
+```typescript
+BlockKind
+```
+
+### `Block`
+
+A top-level block. Together, the block spans cover the entire source.
+
+```typescript
+Block
+```
+
+**Members:**
+
+- `id` — `b-` and the hash, with `~2` and so on for identical copies.
+- `kind` — Syntax of the block.
+- `span` — The block, including its line endings.
+- `sha256` — SHA-256 of its UTF-8 bytes, for the edit functions.
+
+### `Fence`
+
+A fenced code block.
+
+```typescript
+Fence
+```
+
+**Members:**
+
+- `span` — The whole fence.
+- `opening` — The opening line, including its info string and line ending.
+- `body` — The code.
+- `closing` — The closing line, or null if the fence is never closed.
+
+### `Heading`
+
+A Markdown heading.
+
+```typescript
+Heading
+```
+
+**Members:**
+
+- `title` — Heading text.
+- `level` — Heading level, from 1 to 6.
+- `sectionId` — Identifier of the enclosing `Section`.
+- `markerSpan` — The opening hashes or the Setext underline.
+- `textSpan` — The title.
+- `span` — Range of the heading.
+- `line` — Line of the heading.
+
+### `ReferenceKind`
+
+Syntax that produced a reference.
+
+```typescript
+ReferenceKind
+```
+
+### `Passage`
+
+The `~start:end:sha256` suffix of a checked citation.
+
+```typescript
+Passage
+```
+
+**Members:**
+
+- `bytes` — The cited range in the target. Always UTF-8 bytes.
+- `sha256` — SHA-256 of the cited bytes.
+- `span` — The suffix in the citing document.
+- `startSpan` — The start offset in the citing document.
+- `endSpan` — The end offset in the citing document.
+- `sha256Span` — The hash in the citing document.
+
+### `Reference`
+
+A wikilink, embed, typed relation, mention or tag.
+
+```typescript
+Reference
+```
+
+**Members:**
+
+- `kind` — Syntax that produced the reference.
+- `address` — Includes any scheme and revision, or the leading `@` or `#`.
+- `scheme` — Scheme before the colon, for example `memory`.
+- `target` — Local target without the scheme, revision or prefix.
+- `revision` — Pinned revision after `@`.
+- `passage` — Cited passage. Left out for an ordinary reference.
+- `fragment` — Heading or section, or a block id including its leading caret.
+- `label` — Display label of a link or relation.
+- `view` — Requested view of an embed, as written.
+- `relation` — Name of a typed relation, for example `supersedes`.
+- `targetSpan` — Range of `Reference.target`.
+- `fragmentSpan` — Range of `Reference.fragment`.
+- `revisionSpan` — Range of `Reference.revision`.
+- `labelSpan` — Range of `Reference.label`.
+- `viewSpan` — Range of `Reference.view`.
+- `span` — The whole reference, including its markers.
+- `line` — Line of the reference.
+
+### `BlockId`
+
+An addressable block marked with `^id`.
+
+```typescript
+BlockId
+```
+
+**Members:**
+
+- `id` — Identifier without the caret.
+- `span` — The marker, including its caret.
+- `block` — The addressed text, without the marker.
+- `line` — Line of the marker.
+
+### `Component`
+
+A `:::name` fence, a `CleoQuery` element or a `cleo-html` page.
+
+```typescript
+Component
+```
+
+**Members:**
+
+- `name` — Component name.
+- `attributes` — Attributes by name.
+- `parent` — Index of the enclosing component in `LmdDoc.components`.
+- `span` — The whole component.
+- `opening` — The opening line.
+- `body` — Its content, without the fences.
+- `closing` — The closing line, or null if there is none.
+- `line` — Line of the opening fence.
+
+### `LmdDoc`
+
+Structure of one document, as returned by `Lmd.scan`.
+
+```typescript
+LmdDoc
+```
+
+**Members:**
+
+- `frontmatter` — The YAML frontmatter, if there is any.
+- `sections` — Sections in source order.
+- `blocks` — Top-level blocks in source order.
+- `fences` — Fenced code blocks in source order.
+- `headings` — Headings in source order.
+- `references` — References in source order.
+- `blockIds` — Block identifiers in source order.
+- `components` — Components in the order of their opening fences.
+- `firstParagraph` — The first paragraph, if there is one.
+
+### `DiagnosticCode`
+
+Reason for a `Diagnostic`.
+
+```typescript
+DiagnosticCode
+```
+
+### `Diagnostic`
+
+A problem found in a document. It can name a withheld reference, so show diagnostics only to someone who may edit the document.
+
+```typescript
+Diagnostic
+```
+
+**Members:**
+
+- `code` — Reason for the diagnostic.
+- `address` — Canonical address of the embedded document it occurred in, if not the input.
+- `span` — Location in the input, or in the selected part of the document at `address`.
+- `line` — Line of the problem.
+
+### `LimitCode`
+
+Limit that made a result incomplete.
+
+```typescript
+LimitCode
+```
+
+### `ResolverRequest`
+
+The reference that a `Resolver` has to look up.
+
+```typescript
+ResolverRequest
+```
+
+### `ResolvedDocument`
+
+A document supplied by the host.
+
+```typescript
+ResolvedDocument
+```
+
+**Members:**
+
+- `text` — The entire authorized document, not only the referenced fragment.
+- `address` — Canonical address, the same for every alias of the document.
+- `hash` — Content hash. It is compared between the two checks and never delivered.
+
+### `RevisionState`
+
+Standing of a pinned revision.
+
+```typescript
+RevisionState
+```
+
+### `CitationTarget`
+
+The pinned revision that the host served for a citation.
+
+```typescript
+CitationTarget
+```
+
+**Members:**
+
+- `address` — Canonical address, the same as in `ResolvedDocument.address`.
+- `revision` — The revision actually served.
+- `text` — The entire text of that revision.
+- `state` — Standing of that revision.
+
+### `DigestTarget`
+
+The record behind a `ref:id@digest` pin. Choose the kind from its type.
+
+```typescript
+DigestTarget
+```
+
+### `Resolver`
+
+The host's access check and store. Return `null` for a target that does not exist and for one that this reader may not see.
+
+```typescript
+Resolver
+```
+
+**Members:**
+
+- `resolve` — Look up an ordinary reference.
+- `resolveCitation` — Look up a pinned revision. Without this method, checked citations are missing.
+- `resolveDigest` — Look up a digest pin. Defaults to the document from `resolveCitation`.
+
+### `DiagnosticsOptions`
+
+Options for functions that keep editor-only details out of their result.
+
+```typescript
+DiagnosticsOptions
+```
+
+**Members:**
+
+- `onDiagnostics` — Receives the diagnostics, with spans in UTF-8 bytes of the input. Convert them with `utf16Span`. For a non-null `address`, they are relative to the selected part of that document.
+
+### `View`
+
+How an embed shows its document.
+
+```typescript
+View
+```
+
+### `ExpandOptions`
+
+Options for `Lmd.expand`.
+
+```typescript
+ExpandOptions
+```
+
+**Members:**
+
+- `maxDepth` — Maximum nesting of embeds, from 0 to 255. Defaults to 3.
+- `maxBytes` — Maximum size of the expansion in UTF-8 bytes. Defaults to 5 MiB.
+- `defaultView` — View for embeds that do not name one. Defaults to `'full'`.
+
+### `Source`
+
+A document that contributed to an expansion.
+
+```typescript
+Source
+```
+
+**Members:**
+
+- `address` — Canonical address.
+- `hash` — SHA-256 of the text that this embed contributed.
+
+### `Expanded`
+
+Result of `Lmd.expand` and `Lmd.readerMap`, safe for the reader.
+
+```typescript
+Expanded
+```
+
+**Members:**
+
+- `text` — The text. `…` stands for a withheld reference, `⟨incomplete⟩` for a limit.
+- `incomplete` — The first limit that was reached. Left out if the text is complete.
+- `sources` — Unique documents used, in order of first use.
+
+### `RenderOptions`
+
+Options for `Lmd.renderHtml`.
+
+```typescript
+RenderOptions
+```
+
+**Members:**
+
+- `resolver` — Checks every reference and includes the authorized embeds. Without it the HTML shows all references unchecked, which is only for authors.
+- `embedUrlTemplate` — URL that loads an embed on reveal. `{ref}` becomes the encoded address.
+- `baseUrl` — HTTP(S) URL against which relative links and images are resolved.
+- `maxBytes` — Maximum size of the source, and of its expansion, in UTF-8 bytes. A larger source returns empty HTML and `byteLimit`. Defaults to 5 MiB.
+- `toc` — Whether to fill `Rendered.toc`. Defaults to `false`.
+
+### `TocEntry`
+
+An entry of the table of contents.
+
+```typescript
+TocEntry
+```
+
+**Members:**
+
+- `level` — Heading level, from 1 to 6.
+- `id` — HTML id of the heading.
+- `title` — Heading as plain text. Escape it before inserting it into HTML.
+
+### `Rendered`
+
+Result of `Lmd.renderHtml`, safe for the reader if a resolver was given.
+
+```typescript
+Rendered
+```
+
+**Members:**
+
+- `html` — HTML fragment with all document HTML escaped.
+- `toc` — Headings in document order, if requested.
+- `incomplete` — The first limit that was reached. Left out if the HTML is complete.
+- `frontmatter` — The frontmatter, which is not in the HTML, in UTF-8 bytes of the input. With a resolver, the bytes are those of the input after redaction.
+- `title` — Title from the frontmatter or first heading. Escape it before inserting it into HTML.
+- `summary` — Summary from the frontmatter. Escape it before inserting it into HTML.
+
+### `CorpusDocument`
+
+A document of a corpus, as a pair of unique address and source.
+
+```typescript
+CorpusDocument
+```
+
+### `Edge`
+
+One occurrence of a reference in a corpus.
+
+```typescript
+Edge
+```
+
+**Members:**
+
+- `from` — Address of the document containing the reference.
+- `to` — Address of the target, including any scheme and revision.
+- `kind` — Syntax that produced the reference.
+- `relation` — Name of a typed relation.
+- `fragment` — Referenced heading, section or block.
+- `span` — Location in the `from` document.
+
+### `LinkGraph`
+
+Result of `Lmd.graph`.
+
+```typescript
+LinkGraph
+```
+
+**Members:**
+
+- `edges` — One edge for each reference.
+- `backlinks` — Sorted addresses of the referring documents, by target.
+- `dangling` — Sorted targets that are not in the corpus, including fragments.
+- `truncated` — Whether some references could not be checked within the limits.
+
+### `CitationStatus`
+
+Outcome of checking one citation.
+
+```typescript
+CitationStatus
+```
+
+### `CheckedCitation`
+
+One citation, as returned by `Lmd.checkCitations`. For editors only.
+
+```typescript
+CheckedCitation
+```
+
+**Members:**
+
+- `address` — Address as written.
+- `span` — The citation in the source.
+- `status` — Outcome of the check.
+- `text` — The verified passage, also from an outdated revision.
+
+### `AkbPin`
+
+Pin of a complete AKB address: a revision counter or a content digest.
+
+```typescript
+AkbPin
+```
+
+### `SubjectRecord`
+
+A candidate for `Lmd.lookupSubject`.
+
+```typescript
+SubjectRecord
+```
+
+**Members:**
+
+- `subject` — Subject, compared exactly.
+- `scope` — Scope, compared exactly.
+- `address` — Address of this particular revision.
+- `target` — The revision itself.
+
+### `SubjectLookup`
+
+Result of `Lmd.lookupSubject`.
+
+```typescript
+SubjectLookup
+```
+
+### `EditConflict`
+
+Why an edit or a view was refused. Nothing was changed.
+
+```typescript
+EditConflict
+```
+
+### `Result`
+
+A value, or the conflict that prevented it.
+
+```typescript
+Result<T>
+```
+
+### `SectionEdit`
+
+A replaced section or block.
+
+```typescript
+SectionEdit
+```
+
+**Members:**
+
+- `source` — The edited document.
+- `oldSpan` — The replaced range of the original document.
+- `newSpan` — The new text in the edited document.
+
+### `SpanChange`
+
+One replacement of a `Rewrite`.
+
+```typescript
+SpanChange
+```
+
+**Members:**
+
+- `oldSpan` — Range of the original document.
+- `newSpan` — Range of the edited document.
+
+### `Rewrite`
+
+Several replacements, made at once.
+
+```typescript
+Rewrite
+```
+
+**Members:**
+
+- `source` — The edited document.
+- `changes` — The replacements in source order.
+
+### `BlockAnchor`
+
+Position and content of a block in one revision.
+
+```typescript
+BlockAnchor
+```
+
+**Members:**
+
+- `span` — Always UTF-8 bytes. Take it from a `'utf8'` scan.
+- `sha256` — SHA-256 of the block.
+
+### `BlockIdMap`
+
+The caller's own block ids for one revision. It may cover only some blocks.
+
+```typescript
+BlockIdMap
+```
+
+**Members:**
+
+- `baseSha256` — SHA-256 of the whole source.
+- `blocks` — Anchors by caller id.
+
+### `TrackedEdit`
+
+An edit that carried the caller's ids to the new revision.
+
+```typescript
+TrackedEdit<T>
+```
+
+### `ComponentManifest`
+
+Components and references of a page, with nothing resolved or executed.
+
+```typescript
+ComponentManifest
+```
+
+**Members:**
+
+- `components` — Components in the order of their opening fences.
+- `unresolvedReferences` — All references in source order.
+- `provenance` — SHA-256 and size in bytes of the source.
+
+### `JsonValue`
+
+A value that JSON can represent.
+
+```typescript
+JsonValue
+```
+
+### `LeafContent`
+
+Content of a `Leaf`: exact Markdown, or the fields of a record.
+
+```typescript
+LeafContent
+```
+
+### `Leaf`
+
+An independently addressed part of a document.
+
+```typescript
+Leaf
+```
+
+### `AgentViewInput`
+
+Input of `Lmd.agentView`. Prefer the source: JavaScript turns `1.0` into `1` and rounds large integers, and a leaf changed that way is refused.
+
+```typescript
+AgentViewInput
+```
+
+### `AgentViewOptions`
+
+Options for `Lmd.agentView`.
+
+```typescript
+AgentViewOptions
+```
+
+**Members:**
+
+- `leafIds` — Only these leaves.
+- `section` — Only the leaves of this section.
+- `cursor` — Where to resume, from the `!cut` line of the previous view.
+- `maxBytes` — Maximum size in UTF-8 bytes.
+- `maxTokens` — Maximum size at four UTF-8 bytes per token.
+
+### `RewriteOptions`
+
+Options for `Lmd.rewriteReferences`.
+
+```typescript
+RewriteOptions
+```
+
+**Members:**
+
+- `kind` — Syntax to rewrite. Defaults to `'link'`.
+- `scheme` — Scheme to rewrite. By default only references without a scheme.
+- `offsets` — Unit of the returned spans, `'utf8'` by default.
+
+### `Lmd`
+
+The Linked Markdown functions, identical in both entries.
+
+```typescript
+Lmd
+```
+
+**Members:**
+
+- `scan` — Scan a document for its structure and references.
+- `lint` — Report zero-width characters, bidirectional controls and misplaced byte order marks.
+- `componentManifest` — List the components and references of a page without resolving anything.
+- `expand` — Replace embeds with the documents they refer to, for one reader.
+- `renderHtml` — Render a document as a safe HTML fragment.
+- `checkCitations` — Check every citation and digest pin once. The result names withheld targets, so it is for editors only.
+- `cite` — Write a checked citation such as `[[key@3~0:5:sha256]]`.
+- `akbPin` — Read the pin of a complete AKB address.
+- `lookupSubject` — Find the current record for a subject. Outdated records never match.
+- `map` — List the documents and sections of a corpus with their size, hash and link counts, one tab-separated row each. Nothing is checked or withheld.
+- `readerMap` — Make the map for one reader. Withheld references affect no title, size, hash or count.
+- `graph` — Build the link graph of a corpus. Nothing is checked or withheld.
+- `readerGraph` — Build the link graph for one reader, without withheld edges and targets.
+- `read` — Read a document, section, heading or block as written. Nothing is checked.
+- `editSection` — Replace a whole section if its hash still matches.
+- `editBlock` — Replace a block if its hash still matches. Identical copies are refused as `ambiguous`. Use `Lmd.editBlockAt` to choose one.
+- `editBlockAt` — Replace the block at an exact position if its hash still matches.
+- `rewriteReferences` — Replace the local targets of references. All or none are replaced.
+- `editTrackedSection` — `Lmd.editSection`, carrying the caller's block ids over the edit.
+- `editTrackedBlock` — Replace the block that has a caller id, and carry all ids over the edit.
+- `rewriteTrackedReferences` — `Lmd.rewriteReferences`, carrying the caller's block ids over the edit.
+- `leaves` — Split a revision into leaves.
+- `recordLeaf` — Create a record leaf.
+- `humanView` — Join leaves into the Markdown document.
+- `agentView` — Emit the compact, editable view for an agent.
+- `fromAgentView` — Apply an edited agent view to the document it was made from.
+
+### `LmdBindings`
+
+The WASM exports that `createLmd` needs. Structured values are JSON.
+
+```typescript
+LmdBindings
+```
+
+**Members:**
+
+- `lmd_scan`
+- `lmd_lint`
+- `lmd_component_manifest`
+- `lmd_expand`
+- `lmd_render_html`
+- `lmd_check_citations`
+- `lmd_cite`
+- `lmd_akb_pin`
+- `lmd_lookup_subject`
+- `lmd_map`
+- `lmd_reader_map`
+- `lmd_graph`
+- `lmd_reader_graph`
+- `lmd_read`
+- `lmd_edit_section`
+- `lmd_edit_block`
+- `lmd_edit_block_at`
+- `lmd_rewrite_references`
+- `lmd_leaves`
+- `lmd_record_leaf`
+- `lmd_human_view`
+- `lmd_agent_view`
+- `lmd_from_agent_view`
+
+### `InitSource`
+
+Where `init` gets the WASM: a URL to fetch, its bytes, or a compiled module. The file is exported as `llmtxt/lmd/web.wasm`.
+
+```typescript
+InitSource
+```
 
 ### `PresenceEntry`
 
@@ -5672,90 +6540,6 @@ MeshChangesetResult
 - `status` — HTTP status code to return.
 - `body` — Response body as an object (caller serializes to JSON).
 - `delta` — Delta changeset bytes to return in the response body (bidirectional sync).
-
-### `A2AEnvelope`
-
-Canonical A2A message envelope (matches crates/llmtxt-core/src/a2a.rs).
-
-```typescript
-A2AEnvelope
-```
-
-**Members:**
-
-- `from`
-- `to`
-- `nonce`
-- `timestamp_ms`
-- `signature`
-- `content_type`
-- `payload` — Base64-encoded payload bytes.
-
-### `BuildA2AOptions`
-
-Options for building an A2A message.
-
-```typescript
-BuildA2AOptions
-```
-
-**Members:**
-
-- `from`
-- `to`
-- `payload`
-- `contentType`
-- `identity`
-- `nowMs`
-- `nonce`
-
-### `InboxDeliveryResponse`
-
-Response from POST /agents/:id/inbox.
-
-```typescript
-InboxDeliveryResponse
-```
-
-**Members:**
-
-- `delivered`
-- `to`
-- `from`
-- `nonce`
-- `sig_verified`
-- `expires_at`
-
-### `InboxMessage`
-
-Message in agent inbox response.
-
-```typescript
-InboxMessage
-```
-
-**Members:**
-
-- `id`
-- `from`
-- `to`
-- `envelope`
-- `received_at`
-- `expires_at`
-- `read`
-
-### `InboxPollResponse`
-
-Response from GET /agents/:id/inbox.
-
-```typescript
-InboxPollResponse
-```
-
-**Members:**
-
-- `messages`
-- `count`
 
 ### `BFTApprovalStatus`
 
@@ -6196,7 +6980,7 @@ typeof LocalBackend
 - `deleteApiKey`
 - `rotateApiKey`
 - `getChangesSince` — Returns all changes made to this database since `dbVersion`.  Wraps: SELECT * FROM crsql_changes WHERE db_version  ?  The changeset is serialized as a compact binary format:   [4-byte row count LE] [per-row entries...]  Each row entry:   [1-byte col count] [table name: 1-byte len + bytes]   [col values: per column — 1-byte type tag + payload]  Type tags: 0=null, 1=integer (8-byte LE), 2=real (8-byte IEEE 754),            3=text (4-byte len LE + UTF-8 bytes), 4=blob (4-byte len LE + bytes)  DR-P2-03: Binary wire format to minimize size. Callers needing HTTP transport MUST base64-encode the returned Uint8Array.  dbVersion=0 returns the full history. Returns empty Uint8Array (not null) when no changes exist.
-- `applyChanges` — Applies a changeset received from a peer.  Steps (all in a single better-sqlite3 transaction — synchronous):  1. Deserialize the changeset from Uint8Array wire format.  2. INSERT each row into crsql_changes (cr-sqlite applies LWW for all     relational columns).  3. Post-process rows where the table is `section_crdt_states` and the     column is `crdt_state`: fetch local blob, merge via crdt_merge_updates,     write merged result back. (DR-P2-04 MANDATORY — not LWW.)  4. Recompute documents.version_count for any document_id seen in the     changeset (spec §6 of P2-crr-column-strategy.md).  5. Return SELECT crsql_db_version() as bigint.  Idempotent: cr-sqlite guarantees idempotency for relational columns; the Loro merge is also idempotent (CRDT property).  Invalid crdt_state blob in the changeset: logs a warning and retains the local blob rather than corrupting the transaction.
+- `applyChanges` — Applies a changeset received from a peer.  Steps (all in a single synchronous transaction via BEGIN/COMMIT):  1. Deserialize the changeset from Uint8Array wire format.  2. INSERT each row into crsql_changes (cr-sqlite applies LWW for all     relational columns).  3. Post-process rows where the table is `section_crdt_states` and the     column is `crdt_state`: fetch local blob, merge via crdt_merge_updates,     write merged result back. (DR-P2-04 MANDATORY — not LWW.)  4. Recompute documents.version_count for any document_id seen in the     changeset (spec §6 of P2-crr-column-strategy.md).  5. Return SELECT crsql_db_version() as bigint.  Idempotent: cr-sqlite guarantees idempotency for relational columns; the Loro merge is also idempotent (CRDT property).  Invalid crdt_state blob in the changeset: logs a warning and retains the local blob rather than corrupting the transaction.
 - `attachBlob`
 - `getBlob`
 - `listBlobs`
@@ -6301,7 +7085,7 @@ typeof RemoteBackend
 - `exportDocument` — Export a document from the remote backend to a local file.  Content retrieval: calls `GET /v1/documents/:slug/versions/:n` and extracts the `content` field. Then serializes and writes locally using writeExportFile.
 - `exportAll` — Export all documents from the remote backend to a directory.  Iterates via listDocuments (cursor-based pagination). Individual document failures are collected in skipped, not thrown.
 - `importDocument` — Import a document from a file on disk into the remote backend.  Parses the file locally (same logic as LocalBackend), then uses the remote API to create or update the document.
-- `getChangesSince` — Not supported by RemoteBackend — cr-sqlite sync is a LocalBackend feature. The remote api.llmtxt.my endpoint for changeset exchange is planned in P3.
+- `getChangesSince` — Not supported by RemoteBackend — cr-sqlite sync is a LocalBackend feature. The remote endpoint for changeset exchange is planned in P3.
 - `applyChanges`
 
 ### `MeshNotImplementedError`
@@ -6541,6 +7325,20 @@ typeof MeshBackend
 - `getChangesSince`
 - `applyChanges`
 
+### `A2AMessage`
+
+Signed A2A message envelope with builder API.  Construct via `buildA2AMessage` factory.
+
+```typescript
+typeof A2AMessage
+```
+
+**Members:**
+
+- `envelope`
+- `verify` — Verify this message's signature against a public key (32-byte hex or Uint8Array).
+- `toJSON` — Serialize to JSON string.
+
 ### `HandshakeFailedError`
 
 Thrown when the Ed25519 mutual handshake fails.
@@ -6696,7 +7494,7 @@ typeof MeshMessenger
 
 ### `PostgresBackend`
 
-PostgresBackend — Backend implementation using drizzle-orm/postgres-js.  Registers as `fastify.backendCore` via apps/backend/src/plugins/postgres-backend-plugin.ts. All route handlers call `fastify.backendCore.*` instead of querying Drizzle directly.
+PostgresBackend — Backend implementation using drizzle-orm/postgres-js.
 
 ```typescript
 typeof PostgresBackend
@@ -6723,9 +7521,9 @@ typeof PostgresBackend
 - `_blobAdapter`
 - `open` — Open the PostgreSQL connection pool. MUST be called before any other method. MUST be idempotent — calling open twice MUST NOT error.
 - `setSchema`
-- `setWaveBDeps` — Inject Wave B event-log and CRDT dependencies. Called by postgres-backend-plugin.ts after open().  These dependencies live in apps/backend and cannot be statically imported from this package (monorepo boundary). Injecting them at plugin registration time keeps this class free of cross-package imports.
+- `setWaveBDeps` — Inject Wave B event-log and CRDT dependencies.
 - `setBlobAdapter`
-- `setWaveCDeps` — Inject Wave C presence + scratchpad dependencies. Called by postgres-backend-plugin.ts after open().  Presence is in-memory only (no PG persistence) — we delegate to the shared presenceRegistry singleton. Scratchpad uses Redis Streams with an in-process EventEmitter fallback.
+- `setWaveCDeps` — Inject Wave C presence + scratchpad dependencies.  Presence is in-memory only (no PG persistence) — we delegate to the shared presenceRegistry singleton. Scratchpad uses Redis Streams with an in-process EventEmitter fallback.
 - `close` — Close the PostgreSQL connection pool. MUST stop all active connections. MUST be safe to call multiple times.
 - `_assertOpen`
 - `createDocument`
@@ -6822,6 +7620,7 @@ const backend = new PostgresBackend({
   connectionString: process.env.DATABASE_URL,
 });
 await backend.open();
+backend.setSchema(schema);
 const doc = await backend.createDocument({ title: 'My Doc', createdBy: 'agent-1' });
 await backend.close();
 ```
@@ -6965,7 +7764,7 @@ typeof EventBus
 
 ### `ExternalBusAdapter`
 
-Adapts a `DocumentEventBusLike` (single `'document'` channel, slug-filtered) into an `EventSubscriber` that filters by `documentId` slug.  `ExternalBusAdapter` does NOT implement `EventPublisher` — publishing on the external bus is owned by the backend service layer (apps/backend), not by the SDK.  Usage in PostgresBackend:
+Adapts a `DocumentEventBusLike` (single `'document'` channel, slug-filtered) into an `EventSubscriber` that filters by `documentId` slug.  `ExternalBusAdapter` does NOT implement `EventPublisher` — publishing on the external bus is owned by the backend service layer, not by the SDK.  Usage in PostgresBackend:
 
 ```typescript
 typeof ExternalBusAdapter
@@ -7056,7 +7855,7 @@ typeof AgentSession
 
 ### `PostgresChangesetAdapter`
 
-PostgresChangesetAdapter — bridges PostgresBackend and the cr-sqlite mesh.  This adapter translates between:   - cr-sqlite binary changesets (used by LocalBackend for P2P sync), and   - Postgres row operations (used by PostgresBackend for persistence).  It is used by the optional POST /mesh/changeset route in apps/backend to allow api.llmtxt.my to participate as a mesh peer.  ## Usage (when fully implemented)
+PostgresChangesetAdapter — bridges PostgresBackend and the cr-sqlite mesh.  This adapter translates between:   - cr-sqlite binary changesets (used by LocalBackend for P2P sync), and   - Postgres row operations (used by PostgresBackend for persistence).  A server can expose the adapter through POST /mesh/changeset.  ## Usage (when fully implemented)
 
 ```typescript
 typeof PostgresChangesetAdapter
@@ -7069,20 +7868,6 @@ typeof PostgresChangesetAdapter
 - `_applyRowChange` — Apply a single row change to Postgres.  For INSERT/UPDATE: use ON CONFLICT DO UPDATE (upsert) for idempotency. For DELETE: soft-delete via a `deleted_at` timestamp if the schema supports it; hard-delete otherwise.  TODO: Implement per-table upsert logic.
 - `getChangesSince` — Serialize Postgres row changes since `sinceXid` into a cr-sqlite-compatible changeset binary for delivery to LocalBackend mesh peers.  Steps (full implementation):   1. Query all changed rows with txid  sinceXid from a Postgres audit/CDC table      (or use Postgres logical replication + pg_logical_emit_message).   2. Translate each Postgres row to a cr-sqlite changeset row entry.   3. Serialize to binary cr-sqlite changeset format.   4. Sign the changeset bytes (for SyncEngine signature verification).
 - `isReady` — Returns true if the adapter has been configured with a valid Postgres connection and is ready to accept inbound changesets.  In the stub implementation, always returns false (adapter not functional). Full implementation should ping the database.
-
-### `A2AMessage`
-
-Signed A2A message envelope with builder API.  Construct via `buildA2AMessage` factory.
-
-```typescript
-typeof A2AMessage
-```
-
-**Members:**
-
-- `envelope`
-- `verify` — Verify this message's signature against a public key (32-byte hex or Uint8Array).
-- `toJSON` — Serialize to JSON string.
 
 ## Constants
 
@@ -7363,7 +8148,7 @@ import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "documents"; sc
 Versions table. Each row represents one version of a document. Incremental patches are stored alongside full content snapshots. Large content ( 10 KB) is written to the filesystem; content_ref stores the relative path.
 
 ```typescript
-import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "versions"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
+import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "versions"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
 ```
 
 ### `stateTransitions`
@@ -7381,13 +8166,13 @@ import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "approvals"; sc
 ### `sectionCrdtStates`
 
 ```typescript
-import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_crdt_states"; schema: undefined; columns: { documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; clock: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; updatedAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; crdtState: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
+import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_crdt_states"; schema: undefined; columns: { documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; clock: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; updatedAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; crdtState: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_states"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
 ```
 
 ### `sectionCrdtUpdates`
 
 ```typescript
-import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_crdt_updates"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; updateBlob: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; clientId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; seq: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
+import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_crdt_updates"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; updateBlob: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; clientId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; seq: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_crdt_updates"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
 ```
 
 ### `documentEvents`
@@ -7431,7 +8216,7 @@ import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "scratchpad_ent
 Semantic embedding vectors for documents.  Unlike Postgres (which uses pgvector), LocalBackend stores vectors as raw Float32Array serialized to Buffers. Cosine similarity is computed in-memory via llmtxt-core WASM (similarity.rs). Acceptable for corpora up to ~10 000 documents.
 
 ```typescript
-import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_embeddings"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; embeddingBlob: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; dimensions: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; modelId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
+import("drizzle-orm/sqlite-core").SQLiteTableWithColumns<{ name: "section_embeddings"; schema: undefined; columns: { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; sectionKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; embeddingBlob: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; dimensions: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; modelId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "section_embeddings"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }; dialect: "sqlite"; }>
 ```
 
 ### `blobAttachments`
@@ -7457,13 +8242,13 @@ import("drizzle-orm/zod").BuildSchema<"select", { id: import("drizzle-orm/sqlite
 ### `insertVersionSchema`
 
 ```typescript
-import("drizzle-orm/zod").BuildSchema<"insert", { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }, undefined, undefined>
+import("drizzle-orm/zod").BuildSchema<"insert", { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }, undefined, undefined>
 ```
 
 ### `selectVersionSchema`
 
 ```typescript
-import("drizzle-orm/zod").BuildSchema<"select", { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer<ArrayBufferLike>; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }, undefined, undefined>
+import("drizzle-orm/zod").BuildSchema<"select", { id: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: true; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; documentId: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; versionNumber: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; compressedData: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "object json"; data: unknown; driverParam: Buffer; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; contentHash: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; tokenCount: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdAt: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: true; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; createdBy: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; changelog: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; patchText: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; baseVersion: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "number int53"; data: number; driverParam: number; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: undefined; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageType: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: true; hasDefault: true; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; storageKey: import("drizzle-orm/sqlite-core").SQLiteColumn<{ name: string; tableName: "versions"; dataType: "string"; data: string; driverParam: string; notNull: false; hasDefault: false; isPrimaryKey: false; isAutoincrement: false; hasRuntimeDefault: false; enumValues: [string, ...string[]]; baseColumn: never; identity: undefined; generated: undefined; }, {}>; }, undefined, undefined>
 ```
 
 ### `insertApprovalSchema`
@@ -7617,6 +8402,64 @@ Peer TTL in milliseconds. Peer files older than this and whose host is unreachab
 ```typescript
 number
 ```
+
+### `{
+  scan,
+  lint,
+  componentManifest,
+  expand,
+  renderHtml,
+  checkCitations,
+  cite,
+  akbPin,
+  lookupSubject,
+  map,
+  readerMap,
+  graph,
+  readerGraph,
+  read,
+  editSection,
+  editBlock,
+  editBlockAt,
+  rewriteReferences,
+  editTrackedSection,
+  editTrackedBlock,
+  rewriteTrackedReferences,
+  leaves,
+  recordLeaf,
+  humanView,
+  agentView,
+  fromAgentView,
+}`
+
+### `{
+  scan,
+  lint,
+  componentManifest,
+  expand,
+  renderHtml,
+  checkCitations,
+  cite,
+  akbPin,
+  lookupSubject,
+  map,
+  readerMap,
+  graph,
+  readerGraph,
+  read,
+  editSection,
+  editBlock,
+  editBlockAt,
+  rewriteReferences,
+  editTrackedSection,
+  editTrackedBlock,
+  rewriteTrackedReferences,
+  leaves,
+  recordLeaf,
+  humanView,
+  agentView,
+  fromAgentView,
+}`
 
 ### `AgentSessionState`
 

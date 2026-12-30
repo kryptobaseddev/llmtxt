@@ -15,8 +15,7 @@ use flate2::Compression;
 use flate2::read::{ZlibDecoder, ZlibEncoder};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use uuid::Uuid;
 
 #[cfg(feature = "wasm")]
@@ -110,7 +109,6 @@ pub use similarity::{
     jaccard_similarity, jaccard_similarity_wasm, min_hash_fingerprint, min_hash_fingerprint_wasm,
     rank_by_similarity, rank_by_similarity_wasm, simple_hash, text_similarity_jaccard,
 };
-
 pub mod disclosure;
 pub use disclosure::code::parse_code_sections;
 pub use disclosure::json::{extract_json_keys, parse_json_sections};
@@ -122,6 +120,7 @@ pub use disclosure::{
     detect_document_format, generate_overview, get_line_range, get_section, query_json_path,
 };
 pub mod classify; // Wave-2: multi-modal document classification (T821)
+pub mod lmd;
 pub mod tfidf;
 pub use tfidf::{fnv1a_hash, tfidf_embed};
 
@@ -138,6 +137,9 @@ pub use a2a::A2AMessage;
 
 #[cfg(feature = "crdt")]
 pub mod crdt;
+
+#[cfg(feature = "pack")]
+pub mod pack;
 
 pub mod canonical;
 pub use canonical::{FrontmatterMeta, canonical_frontmatter, canonical_frontmatter_wasm};

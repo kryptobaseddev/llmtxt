@@ -1,0 +1,128 @@
+[
+  {
+    "source": "🍎 @张三 #日本/東京-２ /@no ()#tag @a/b-c @_ #9 ٣@x a#tag .@bad +#bad -#bad _@bad foo@example.com https://x/#anchor",
+    "spans": [
+      [
+        5,
+        12
+      ],
+      [
+        13,
+        31
+      ],
+      [
+        39,
+        43
+      ],
+      [
+        44,
+        50
+      ],
+      [
+        51,
+        53
+      ],
+      [
+        54,
+        56
+      ]
+    ]
+  },
+  {
+    "source": "α @name! #issue-34 @/bad #-bad [#ok] (@OK) 😄@𐐀 ͅ#ok @aͅb @é #ℵⅫ",
+    "spans": [
+      [
+        3,
+        8
+      ],
+      [
+        10,
+        19
+      ],
+      [
+        33,
+        36
+      ],
+      [
+        39,
+        42
+      ],
+      [
+        48,
+        53
+      ],
+      [
+        56,
+        59
+      ],
+      [
+        60,
+        62
+      ],
+      [
+        66,
+        69
+      ],
+      [
+        70,
+        77
+      ]
+    ]
+  },
+  {
+    "source": "[[slug]] [[projectID/slug]] [[memory:ID]] [[project:space/key@3]] [[doc#heading|@label #tag]]",
+    "spans": [
+      [
+        0,
+        8
+      ],
+      [
+        9,
+        27
+      ],
+      [
+        28,
+        41
+      ],
+      [
+        42,
+        65
+      ],
+      [
+        66,
+        93
+      ]
+    ]
+  },
+  {
+    "source": "bad [[newline\nhere]] [[foo]bar]] and [[ä#^x|two words]]",
+    "spans": [
+      [
+        37,
+        56
+      ]
+    ]
+  },
+  {
+    "source": "@𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀 #aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spans": [
+      [
+        0,
+        385
+      ],
+      [
+        390,
+        487
+      ]
+    ]
+  },
+  {
+    "source": "[[𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀𐐀]] [[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]]",
+    "spans": [
+      [
+        0,
+        1028
+      ]
+    ]
+  }
+]

@@ -16,6 +16,9 @@ clawmsgr-agent.json
 crates/*/target/
 # WASM build output — the .gitignore inside wasm/ is managed by wasm-pack
 # The wasm/ directory IS committed (needed for npm package consumers)
+# The web build and the fixture copy are made by build:all for the npm package
+packages/llmtxt/wasm-web/
+packages/llmtxt/fixtures/
 .gitnexus
 .claude/worktrees/
 
@@ -31,6 +34,5 @@ tarpaulin-report.json
 claudedocs/
 
 # CLEO runtime state and per-machine agent definitions
-apps/backend/.cleo/
 .claude/agents/
 .opencode/

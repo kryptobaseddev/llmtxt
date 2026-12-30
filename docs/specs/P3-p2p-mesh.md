@@ -19,7 +19,7 @@
 
 Phase 2 gives each LLMtxt agent a local cr-sqlite database. Phase 3 connects
 these databases into a peer-to-peer mesh — agents collaborate without
-api.llmtxt.my acting as coordinator.
+a central server acting as coordinator.
 
 **Guiding Star** (from D003): *Never lose work, never duplicate work, never act
 on stale information.* The P2P mesh MUST satisfy all three properties:
@@ -80,11 +80,11 @@ key hash.
 | Static config | `~/.llmtxt/mesh.json` | Air-gapped, reproducible dev environments |
 | File-based shared directory | `$LLMTXT_MESH_DIR/*.peer` | Same machine or NFS share |
 | mDNS/DNS-SD | `_llmtxt._tcp.local` | Local network auto-discovery |
-| HTTP rendezvous (optional) | `GET /api/mesh/peers` on api.llmtxt.my | Cross-network discovery |
+| HTTP rendezvous (optional) | `GET /api/mesh/peers` on `https://your-server.example` | Cross-network discovery |
 
 **Decision record DR-P3-02**: Static config and file-based discovery MUST be
 implemented in Phase 3 core. mDNS MAY be added as a plugin. HTTP rendezvous is
-opt-in (requires api.llmtxt.my connectivity) and MUST NOT be required for local
+opt-in (requires a reachable server) and MUST NOT be required for local
 mesh operation.
 
 ### 3.2 Peer Registration File
@@ -292,7 +292,7 @@ seconds if no refresh is received. No central store is required.
 ### 7.1 Routing
 
 A2A messages (task assignments, approvals, notifications) MUST be delivered via
-the mesh transport, not via api.llmtxt.my's HTTP inbox.
+the mesh transport. They MUST bypass the server's HTTP inbox.
 
 Message structure:
 
@@ -337,7 +337,7 @@ llmtxt mesh sync   [--peer <agentId>]      # manual sync (one-shot)
 
 ## 9. Server-as-Peer (Hybrid Mode)
 
-`api.llmtxt.my` MAY be configured as a mesh peer. When configured:
+An HTTP server such as `https://your-server.example` MAY be configured as a mesh peer. When configured:
 - The server joins the mesh as any other peer, using HTTP transport.
 - Changesets received from local agents are applied to the PostgresBackend.
 - The PostgresBackend translates Postgres rows to/from cr-sqlite changeset

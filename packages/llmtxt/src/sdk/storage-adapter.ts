@@ -1,7 +1,7 @@
 /**
  * Storage adapter interface for platform-specific persistence.
  *
- * Platforms (SignalDock, llmtxt.my, etc.) implement this interface
+ * Platforms implement this interface
  * to provide the backing store for LlmtxtDocument operations.
  * The SDK never touches storage directly -- all I/O goes through this adapter.
  */

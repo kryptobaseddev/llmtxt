@@ -124,7 +124,7 @@ export async function signApproval(
 /**
  * Submit a signed approval to the backend.
  *
- * @param baseUrl  - API base URL (e.g. "https://api.llmtxt.my/api/v1")
+ * @param baseUrl  - API base URL (e.g. "https://api.example.test/api/v1")
  * @param slug     - Document slug
  * @param envelope - From {@link signApproval}
  * @param headers  - Optional extra headers (e.g. Authorization)
