@@ -21,7 +21,7 @@ use crate::pack::ids::IdentifierRow;
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::reader::PackReader;
 use crate::pack::stage::{Source, StageRegistry};
-use crate::pack::tables::PackTables;
+use crate::pack::tables::{ObjectRow, PackTables};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -594,11 +594,11 @@ impl IndexWeb {
         }
 
         let mut budget = AllocBudget::new(limits.max_decode_bytes);
-        // Read block by block, then put the rows back in object order.
-        let mut order: Vec<usize> = (0..tables.objects.len()).collect();
-        order.sort_by_key(|&oi| tables.objects[oi].block);
-        for oi in order {
-            let obj = &tables.objects[oi];
+        let wanted =
+            |sha256: &[u8; 32]| options.profile == IndexProfile::Full || head_shas.contains(sha256);
+        let keep = |_: &PackReader, row: &ObjectRow| wanted(&row.sha256);
+        // Blocks decide the reading order. The rows go back in object order below.
+        reader.scan_objects(limits, &mut budget, keep, |reader, _, obj, budget| {
             let is_head = head_shas.contains(&obj.sha256);
             let include_comp_for_obj = match options.profile {
                 IndexProfile::Minimal => false,
@@ -616,7 +616,7 @@ impl IndexWeb {
                         let prefix = if let Some(&p) = chunk_sha4.get(&cid) {
                             p
                         } else {
-                            let dec = reader.get_decoded_chunk_bounded(cid, limits, &mut budget)?;
+                            let dec = reader.get_decoded_chunk_bounded(cid, limits, budget)?;
                             let full = sha256_bytes(&dec);
                             let p = [full[0], full[1], full[2], full[3]];
                             chunk_sha4.insert(cid, p);
@@ -648,7 +648,7 @@ impl IndexWeb {
                 IndexProfile::Full => true,
             };
             if scan_idents_for_obj {
-                match reader.reconstruct_object_bounded(oi, source, limits, &mut budget) {
+                match reader.reconstruct_row_bounded(&obj, source, limits, budget) {
                     Ok(bytes) => {
                         let (doc_id, version_uid) = sha_to_doc_ver
                             .get(&obj.sha256)
@@ -674,7 +674,8 @@ impl IndexWeb {
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         let ordinal: HashMap<[u8; 32], usize> = tables
             .objects
             .iter()
