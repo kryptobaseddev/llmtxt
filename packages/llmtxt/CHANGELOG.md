@@ -10,14 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
 - **Behaviour change in `llmtxt/crdt-primitives`:** `crdt_apply_update` and `crdt_merge_updates` now throw an `Error` when an update is corrupt or depends on edits that are missing. Before, those edits were silently lost. Pass the shared snapshot as the new `base` argument of `crdt_merge_updates` when updates build on earlier edits. A section already damaged by the old merge throws when a dependent update arrives. (T856, #17)
+- `decompressSnapshot`, `decompressSessionData` and the PostgreSQL export refuse content that expands beyond 128 MiB. The first two take a `maxLen` argument to change that. (T862)
 
 ### Fixed
+- `decompress` reports an error for legacy zlib data that was cut off. Before, it returned the readable part as if it were the whole document. (T862)
 - Concurrent edits to one section are no longer dropped when they are merged without their base. `LocalBackend` applies replicated changes in one transaction, and mesh peers advance only after a matching signed receipt. (T856, #17)
 
 ### Added
 - `llmtxt/lmd` (experimental): scanning, checked inclusion, safe HTML, citations, guarded edits, agent views, maps and graphs for Linked Markdown. (T857)
 - `llmtxt/lmd/web` (experimental): the same functions for browsers and workers, loaded by an explicit `init`. `llmtxt/fixtures/lmd` holds versioned scan fixtures. (T857)
 - `llmtxt/pack` and `llmtxt/pack/web` (experimental): build, list, read, search and verify lossless packs. (T857)
+- `decompressBounded` and `zstdDecompressBytesBounded`: decompress with a maximum output size, so a small hostile input cannot fill memory. (T862)
 - `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
 
 ## [2026.5.15] - 2026-05-29

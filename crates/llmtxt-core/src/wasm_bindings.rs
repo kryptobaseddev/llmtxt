@@ -102,6 +102,14 @@ pub fn zstd_decompress_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     crate::zstd_decompress(data)
 }
 
+/// WASM binding: decompress zstd bytes with a maximum output size.
+///
+/// Accepts a `Uint8Array` from JavaScript and rejects output above `max_len`.
+#[wasm_bindgen]
+pub fn zstd_decompress_bytes_bounded(data: &[u8], max_len: usize) -> Result<Vec<u8>, String> {
+    crate::zstd_decompress_bounded(data, max_len)
+}
+
 // ── Similarity (WASM shims — delegate to similarity module) ────────
 
 /// Compute character-level n-gram Jaccard similarity between two texts.

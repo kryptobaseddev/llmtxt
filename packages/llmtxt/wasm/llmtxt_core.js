@@ -1001,9 +1001,6 @@ exports.decode_base62 = decode_base62;
  * - `0xFD 0x2F 0xB5 0x28` → zstd (RFC 8478)
  * - `0x78 __` (zlib CMF byte) → zlib/deflate (RFC 1950, legacy)
  *
- * This guarantees backward compatibility: all rows written before the zstd
- * migration continue to decode correctly without a schema change.
- *
  * # Errors
  * Returns an error string if decompression or UTF-8 conversion fails.
  * @param {Uint8Array} data
@@ -1030,6 +1027,38 @@ function decompress(data) {
     }
 }
 exports.decompress = decompress;
+
+/**
+ * Decompress bytes to UTF-8, rejecting output larger than `max_len`.
+ *
+ * # Errors
+ * Returns an error if the output exceeds `max_len`, decompression fails, or
+ * the output is not UTF-8.
+ * @param {Uint8Array} data
+ * @param {number} max_len
+ * @returns {string}
+ */
+function decompress_bounded(data, max_len) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.decompress_bounded(ptr0, len0, max_len);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+exports.decompress_bounded = decompress_bounded;
 
 /**
  * WASM-exposed default max content bytes.
@@ -3497,6 +3526,27 @@ function zstd_decompress_bytes(data) {
     return v2;
 }
 exports.zstd_decompress_bytes = zstd_decompress_bytes;
+
+/**
+ * WASM binding: decompress zstd bytes with a maximum output size.
+ *
+ * Accepts a `Uint8Array` from JavaScript and rejects output above `max_len`.
+ * @param {Uint8Array} data
+ * @param {number} max_len
+ * @returns {Uint8Array}
+ */
+function zstd_decompress_bytes_bounded(data, max_len) {
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.zstd_decompress_bytes_bounded(ptr0, len0, max_len);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+exports.zstd_decompress_bytes_bounded = zstd_decompress_bytes_bounded;
 
 function __wbg_get_imports() {
     const import0 = {
