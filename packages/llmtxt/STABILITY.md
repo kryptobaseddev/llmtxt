@@ -207,6 +207,8 @@ UTF-8 bytes, it returns `"too_large"` before running Myers. Retain the edit
 and supply positional editor operations directly. Otherwise, pass the
 returned array to `crdt_make_text_update(base, ops)`.
 The shortest script counts whole graphemes and preserves unchanged runs.
+One update takes at most 10,000 operations. Split a larger edit into several
+updates, each made against the state after the previous one.
 Apply the resulting update to the same base or a descendant. Missing history
 raises an error, so retain the update until its dependencies are available.
 

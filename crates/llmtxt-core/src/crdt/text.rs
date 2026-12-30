@@ -99,15 +99,23 @@ pub fn crdt_diff_text(before: &str, after: &str) -> Result<Vec<CrdtTextOp>, Crdt
     Ok(ops)
 }
 
+/// Applying operations one by one gets slow for large batches: 10,000 spread over a
+/// section take under a second, 100,000 about a minute.
+const MAX_TEXT_OPS: usize = 10_000;
+
 /// Export only the edits to the base snapshot's `content` text. At the same
 /// offset, delete first and insert in input order. An empty base starts a section.
 ///
 /// # Errors
 /// Rejects invalid or incomplete history, invalid boundaries, overlapping deletes,
-/// and inserts strictly inside a deleted range. No partial update is returned.
+/// inserts strictly inside a deleted range, and more than 10,000 operations.
+/// No partial update is returned.
 pub fn crdt_make_text_update(state: &[u8], ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
     use CrdtTextOp::{Delete, Insert};
 
+    if ops.len() > MAX_TEXT_OPS {
+        return Err("Too many text operations in one update (limit 10,000)".into());
+    }
     let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
     let before = doc.oplog_vv();
     let text = doc.get_text("content");
@@ -227,6 +235,16 @@ mod tests {
         let text = crdt_get_text(&merged).unwrap();
         assert!(matches!(text.as_str(), "leftright" | "rightleft"));
         assert_convergence(&state, &a, &b, &text);
+    }
+
+    #[test]
+    fn one_update_takes_a_bounded_number_of_operations() {
+        let mut ops = vec![insert(0, "a"); MAX_TEXT_OPS];
+        let update = crdt_make_text_update(&[], &ops).unwrap();
+        let state = crdt_apply_update(&[], &update).unwrap();
+        assert_eq!(crdt_get_text(&state).unwrap().len(), MAX_TEXT_OPS);
+        ops.push(insert(0, "a"));
+        assert!(crdt_make_text_update(&[], &ops).is_err());
     }
 
     #[test]

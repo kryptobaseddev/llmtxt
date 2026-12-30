@@ -345,11 +345,17 @@ export async function getSectionText(
 	// Import into a fresh Loro Doc and extract the "content" LoroText root.
 	const { Loro } = await import("loro-crdt");
 	const doc = new Loro();
-	doc.getText("content");
-	if (stateBytes.length > 0) {
-		doc.import(stateBytes);
+	const text = doc.getText("content");
+	try {
+		if (stateBytes.length > 0) {
+			doc.import(stateBytes);
+		}
+		return text.toString();
+	} finally {
+		// Both hold WASM memory until they are freed.
+		text.free();
+		doc.free();
 	}
-	return doc.getText("content").toString();
 }
 
 // ── Internal: VersionVector encoding ─────────────────────────────────────────

@@ -6,6 +6,7 @@ import {
 	crdt_convert_text_index,
 	crdt_diff_text,
 	crdt_get_text,
+	crdt_make_incremental_update,
 	crdt_make_state,
 	crdt_make_text_update,
 	crdt_merge_updates,
@@ -22,6 +23,19 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 }
 
 describe("positional section updates through WASM", () => {
+	it("releases every document, so a loop does not run out of memory", () => {
+		const state = crdt_make_state("x".repeat(2_000_000));
+		const before = process.memoryUsage().rss;
+		for (let i = 0; i < 40; i++) {
+			crdt_get_text(state);
+			crdt_make_incremental_update(state, "a");
+			crdt_make_state("y".repeat(2_000_000));
+		}
+		// Without free() each round keeps about 30 MB.
+		const grown = (process.memoryUsage().rss - before) / 1e6;
+		assert.ok(grown < 500, `memory grew by ${Math.round(grown)} MB`);
+	});
+
 	it("keeps both peers' initial text in deterministic order", () => {
 		const base = Buffer.alloc(0);
 		const first = (text: string) => crdt_make_text_update(base, [{ op: "insert", index: 0, text }]);
