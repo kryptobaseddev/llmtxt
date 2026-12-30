@@ -1,6 +1,17 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class CrdtTextSession {
+    free(): void;
+    [Symbol.dispose](): void;
+    edit(operations: string): Uint8Array;
+    constructor(state: Uint8Array);
+    receive(update: Uint8Array): void;
+    state(): Uint8Array;
+    state_vector(): Uint8Array;
+    text(): string;
+}
+
 /**
  * Result of computing a line-based diff between two texts.
  */
@@ -354,7 +365,7 @@ export function crdt_diff_update(state: Uint8Array, remote_sv: Uint8Array): Uint
  */
 export function crdt_encode_state_as_update(state: Uint8Array): Uint8Array;
 
-export function crdt_make_text_update(state: Uint8Array, operations: string, session?: bigint | null): Uint8Array;
+export function crdt_make_text_update(state: Uint8Array, operations: string): Uint8Array;
 
 /**
  * WASM-exported variant of [`crdt_merge_updates`].
