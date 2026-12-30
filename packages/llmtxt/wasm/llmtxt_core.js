@@ -941,14 +941,15 @@ exports.crdt_encode_state_as_update = crdt_encode_state_as_update;
 /**
  * @param {Uint8Array} state
  * @param {string} operations
+ * @param {bigint | null} [session]
  * @returns {Uint8Array}
  */
-function crdt_make_text_update(state, operations) {
+function crdt_make_text_update(state, operations, session) {
     const ptr0 = passArray8ToWasm0(state, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(operations, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.crdt_make_text_update(ptr0, len0, ptr1, len1);
+    const ret = wasm.crdt_make_text_update(ptr0, len0, ptr1, len1, !isLikeNone(session), isLikeNone(session) ? BigInt(0) : session);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }

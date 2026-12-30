@@ -354,7 +354,7 @@ export function crdt_diff_update(state: Uint8Array, remote_sv: Uint8Array): Uint
  */
 export function crdt_encode_state_as_update(state: Uint8Array): Uint8Array;
 
-export function crdt_make_text_update(state: Uint8Array, operations: string): Uint8Array;
+export function crdt_make_text_update(state: Uint8Array, operations: string, session?: bigint | null): Uint8Array;
 
 /**
  * WASM-exported variant of [`crdt_merge_updates`].
