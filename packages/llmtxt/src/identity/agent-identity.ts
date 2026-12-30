@@ -8,13 +8,6 @@
  * WARNING: Private keys are security-sensitive. Never log them.
  */
 
-import * as ed from '@noble/ed25519';
-import { sha512 } from '@noble/hashes/sha2.js';
-
-// Noble ed25519 v3 requires setting the hash function for sync methods in Node.js.
-// We only use async methods but this is defensive for environments without WebCrypto SHA-512.
-ed.hashes.sha512 = sha512;
-
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /** HTTP headers produced by {@link AgentIdentity.buildSignatureHeaders} / {@link signRequest}. */
@@ -77,9 +70,9 @@ interface PersistedKey {
 }
 
 async function saveKeyNode(sk: Uint8Array, pk: Uint8Array): Promise<void> {
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const { promises: fs, constants } = await import('node:fs');
+  const os = process.getBuiltinModule('os');
+  const path = process.getBuiltinModule('path');
+  const { promises: fs, constants } = process.getBuiltinModule('fs');
   const dir = path.join(os.homedir(), '.llmtxt');
   await fs.mkdir(dir, { recursive: true });
   const file = path.join(dir, 'identity.key');
@@ -93,9 +86,9 @@ async function saveKeyNode(sk: Uint8Array, pk: Uint8Array): Promise<void> {
 }
 
 async function loadKeyNode(): Promise<PersistedKey | null> {
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const { promises: fs } = await import('node:fs');
+  const os = process.getBuiltinModule('os');
+  const path = process.getBuiltinModule('path');
+  const { promises: fs } = process.getBuiltinModule('fs');
   const file = path.join(os.homedir(), '.llmtxt', 'identity.key');
   try {
     const raw = await fs.readFile(file, 'utf-8');
@@ -120,12 +113,12 @@ function loadKeyBrowser(): PersistedKey | null {
   }
 }
 
-const isBrowser =
+const isBrowser = () =>
   typeof globalThis.window !== 'undefined' &&
   typeof globalThis.localStorage !== 'undefined';
 
 async function persistKey(sk: Uint8Array, pk: Uint8Array): Promise<void> {
-  if (isBrowser) {
+  if (isBrowser()) {
     await saveKeyBrowser(sk, pk);
   } else {
     await saveKeyNode(sk, pk);
@@ -133,7 +126,7 @@ async function persistKey(sk: Uint8Array, pk: Uint8Array): Promise<void> {
 }
 
 async function loadPersistedKey(): Promise<PersistedKey | null> {
-  if (isBrowser) {
+  if (isBrowser()) {
     return loadKeyBrowser();
   }
   return loadKeyNode();
@@ -230,6 +223,7 @@ export class AgentIdentity {
    * `localStorage['llmtxt_identity_sk']` (browser).
    */
   static async generate(): Promise<AgentIdentity> {
+    const ed = await import('@noble/ed25519');
     const sk = ed.utils.randomSecretKey();
     const pk = await ed.getPublicKeyAsync(sk);
     await persistKey(sk, pk);
@@ -253,6 +247,7 @@ export class AgentIdentity {
    * Useful for tests and CLI scenarios where the seed is provided externally.
    */
   static async fromSeed(seed: Uint8Array): Promise<AgentIdentity> {
+    const ed = await import('@noble/ed25519');
     const pk = await ed.getPublicKeyAsync(seed);
     return new AgentIdentity(seed, pk);
   }
@@ -262,6 +257,7 @@ export class AgentIdentity {
    * Returns the 64-byte raw Ed25519 signature.
    */
   async sign(message: Uint8Array): Promise<Uint8Array> {
+    const ed = await import('@noble/ed25519');
     return ed.signAsync(message, this.sk);
   }
 
@@ -270,6 +266,7 @@ export class AgentIdentity {
    */
   async verify(message: Uint8Array, signature: Uint8Array): Promise<boolean> {
     try {
+      const ed = await import('@noble/ed25519');
       return await ed.verifyAsync(signature, message, this.pk);
     } catch {
       return false;
@@ -385,6 +382,7 @@ export async function verifySignature(
     const sig = fromHex(sigHex);
     const pk = fromHex(pubkeyHex);
     if (sig.length !== 64 || pk.length !== 32) return false;
+    const ed = await import('@noble/ed25519');
     return await ed.verifyAsync(sig, payload, pk);
   } catch {
     return false;

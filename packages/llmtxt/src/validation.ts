@@ -7,7 +7,7 @@
  * Zod-based schema validators (validateJson, validateText, validateContent, autoValidate)
  * remain in TypeScript because they depend on the Zod library which cannot run in Rust.
  */
-import { ZodError } from 'zod';
+import type { ZodError } from 'zod';
 import {
   jsonFormatSchema,
   textFormatSchema,

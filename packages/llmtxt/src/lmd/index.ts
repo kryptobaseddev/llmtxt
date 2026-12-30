@@ -12,12 +12,12 @@
  * `expand`, `renderHtml` with a resolver, `readerMap` and `readerGraph` return
  * only what the resolver allows. All other functions show the whole source.
  *
- * This entry loads its WASM on import and needs Node. Browsers use
+ * This entry loads its WASM on the first call and needs Node. Browsers use
  * `llmtxt/lmd/web`, which has the same functions.
  *
  * @module lmd
  */
-import * as wasmModule from '../../wasm/llmtxt_core.js';
+import { core } from '../runtime.js';
 import { createLmd } from './api.js';
 
 export type * from './types.js';
@@ -50,4 +50,4 @@ export const {
   humanView,
   agentView,
   fromAgentView,
-} = createLmd(() => wasmModule);
+} = createLmd(core);

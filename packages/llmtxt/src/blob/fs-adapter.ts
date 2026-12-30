@@ -6,7 +6,7 @@
  * attachment manifest in SQLite (blob_attachments table). Enforces LWW semantics
  * per (docSlug, blobName): the newest upload wins.
  *
- * Uses crates/llmtxt-core WASM primitives via the blob/primitives module:
+ * Uses the portable hash helper and the core validator:
  *   - hashBlob(bytes: Uint8Array) → hex string (64 chars)
  *   - validateBlobName(name: string) → void or throws BlobNameInvalidError
  *
@@ -21,17 +21,16 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, isNull } from "drizzle-orm";
+import { blobTable } from "../runtime.js";
 import type { NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { nanoid } from "nanoid";
-import * as wasmModule from "../../wasm/llmtxt_core.js";
+import { hashBlob } from "../hash.js";
 import type {
 	AttachBlobParams,
 	BlobAttachment,
 	BlobData,
 } from "../core/backend.js";
 import { BlobCorruptError, BlobTooLargeError } from "../core/errors.js";
-import { blobAttachments } from "../local/schema-local.js";
 import { validateBlobName } from "./primitives.js";
 
 // ── Re-exports ──────────────────────────────────────────────────────
@@ -56,14 +55,9 @@ function newId(): string {
 	return nanoid(21);
 }
 
-/** Hash blob bytes using the WASM SHA-256 primitive. */
-function hashBlobBytes(bytes: Uint8Array): string {
-	return wasmModule.hashBlob(bytes);
-}
-
 /** Convert a row from blob_attachments to a BlobAttachment record. */
 function rowToAttachment(
-	row: typeof blobAttachments.$inferSelect,
+	row: typeof import("./table.js").blobAttachments.$inferSelect,
 ): BlobAttachment {
 	return {
 		id: row.id,
@@ -119,13 +113,14 @@ export class BlobFsAdapter {
 	 *
 	 * - Validates the blob name via WASM blobNameValidate.
 	 * - Enforces maxBlobSizeBytes.
-	 * - Computes SHA-256 hash via WASM hashBlob.
+	 * - Computes SHA-256 with hashBlob.
 	 * - Writes bytes atomically to `<blobsDir>/<hash>` if not already present.
 	 * - Applies LWW: soft-deletes any existing active record for (docSlug, blobName)
 	 *   if it exists, then inserts the new record.
 	 * - Returns the new BlobAttachment record.
 	 */
 	attachBlob(params: AttachBlobParams): BlobAttachment {
+		const { and, eq, isNull, blobAttachments } = blobTable();
 		// 1. Validate name
 		validateBlobName(params.name);
 
@@ -144,7 +139,7 @@ export class BlobFsAdapter {
 		}
 
 		// 3. Compute hash
-		const hash = hashBlobBytes(bytes);
+		const hash = hashBlob(bytes);
 
 		// 4. Ensure blobs directory exists
 		this.ensureBlobsDir();
@@ -234,6 +229,7 @@ export class BlobFsAdapter {
 		blobName: string,
 		opts: { includeData?: boolean } = {},
 	): BlobData | null {
+		const { and, eq, isNull, blobAttachments } = blobTable();
 		// Validate name before any query
 		validateBlobName(blobName);
 
@@ -268,7 +264,7 @@ export class BlobFsAdapter {
 		}
 
 		// Verify hash
-		const actualHash = hashBlobBytes(
+		const actualHash = hashBlob(
 			new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength),
 		);
 		if (actualHash !== row.hash) {
@@ -290,6 +286,7 @@ export class BlobFsAdapter {
 	 * Returns metadata only — no bytes.
 	 */
 	listBlobs(docSlug: string): BlobAttachment[] {
+		const { and, eq, isNull, blobAttachments } = blobTable();
 		const rows = this.db
 			.select()
 			.from(blobAttachments)
@@ -312,6 +309,7 @@ export class BlobFsAdapter {
 	 * Returns false if no active attachment exists.
 	 */
 	detachBlob(docSlug: string, blobName: string, _detachedBy: string): boolean {
+		const { and, eq, isNull, blobAttachments } = blobTable();
 		// Validate name before any query
 		validateBlobName(blobName);
 
@@ -363,7 +361,7 @@ export class BlobFsAdapter {
 		}
 
 		// Verify hash
-		const actualHash = hashBlobBytes(
+		const actualHash = hashBlob(
 			new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength),
 		);
 		if (actualHash !== hash) {

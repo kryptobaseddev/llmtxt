@@ -17,13 +17,9 @@
  */
 
 import * as ed from '@noble/ed25519';
-import { sha512 } from '@noble/hashes/sha2.js';
 import { EventEmitter } from 'node:events';
 import * as http from 'node:http';
 import * as net from 'node:net';
-
-// Noble ed25519 v3 requires setting the hash function.
-ed.hashes.sha512 = sha512;
 
 // ── Constants ──────────────────────────────────────────────────────
 

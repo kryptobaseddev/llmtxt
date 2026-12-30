@@ -23,11 +23,8 @@
  * All six functions are synchronous and pure (no side effects).
  */
 
-import loro from "loro-crdt";
-import * as wasmModule from "../wasm/llmtxt_core.js";
+import { core, loro } from "./runtime.js";
 import { withError } from "./wasm-error.js";
-
-const { decodeImportBlobMeta, Loro } = loro;
 
 // ── Internal helper ────────────────────────────────────────────────────────────
 
@@ -59,6 +56,7 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 // snapshot whose peer counters omit any operation, even if the blob decodes.
 function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
 	if (!bytes.length) throw new Error("Empty Loro merge result");
+	const { decodeImportBlobMeta } = loro();
 	const actual = decodeImportBlobMeta(bytes, true).partialEndVersionVector;
 	for (const input of inputs) {
 		const required = decodeImportBlobMeta(input, true).partialEndVersionVector;
@@ -82,7 +80,7 @@ function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
  * The magic header bytes are 0x6c 0x6f 0x72 0x6f ("loro").
  */
 export function crdt_new_doc(): Buffer {
-	return Buffer.from(wasmModule.crdt_new_doc());
+	return Buffer.from(core().crdt_new_doc());
 }
 
 // ── 2. crdt_encode_state_as_update ──────────────────────────────────────────
@@ -101,7 +99,7 @@ export function crdt_new_doc(): Buffer {
  */
 export function crdt_encode_state_as_update(state: Buffer): Buffer {
 	return Buffer.from(
-		wasmModule.crdt_encode_state_as_update(new Uint8Array(state)),
+		core().crdt_encode_state_as_update(new Uint8Array(state)),
 	);
 }
 
@@ -124,7 +122,7 @@ export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
 	if (!update.length) return state;
 	return checkedSnapshot(
 		withError(() =>
-			wasmModule.crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
+			core().crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
 		),
 		state.length ? [state, update] : [update],
 	);
@@ -151,7 +149,7 @@ export function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer {
 		return crdt_new_doc();
 	}
 	return checkedSnapshot(
-		withError(() => wasmModule.crdt_merge_updates_wasm(packUpdates(inputs))),
+		withError(() => core().crdt_merge_updates_wasm(packUpdates(inputs))),
 		inputs,
 	);
 }
@@ -173,7 +171,7 @@ export function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer {
  *   Empty state gives the VersionVector of an empty Loro Doc.
  */
 export function crdt_state_vector(state: Buffer): Buffer {
-	return Buffer.from(wasmModule.crdt_state_vector(new Uint8Array(state)));
+	return Buffer.from(core().crdt_state_vector(new Uint8Array(state)));
 }
 
 // ── 6. crdt_diff_update ─────────────────────────────────────────────────────
@@ -192,7 +190,7 @@ export function crdt_state_vector(state: Buffer): Buffer {
  */
 export function crdt_diff_update(state: Buffer, remoteSv: Buffer): Buffer {
 	return Buffer.from(
-		wasmModule.crdt_diff_update(
+		core().crdt_diff_update(
 			new Uint8Array(state),
 			new Uint8Array(remoteSv),
 		),
@@ -215,6 +213,7 @@ export function crdt_get_text(state: Buffer): string {
 	if (state.length === 0) {
 		return "";
 	}
+	const { Loro } = loro();
 	const doc = new Loro();
 	doc.import(new Uint8Array(state));
 	return doc.getText("content").toString();
@@ -230,6 +229,7 @@ export function crdt_get_text(state: Buffer): string {
  * importing `loro-crdt` directly.
  */
 export function crdt_make_state(content: string): Buffer {
+	const { Loro } = loro();
 	const doc = new Loro();
 	const text = doc.getText("content");
 	text.insert(0, content);
@@ -252,6 +252,7 @@ export function crdt_make_incremental_update(
 	state: Buffer,
 	content: string,
 ): Buffer {
+	const { Loro } = loro();
 	const doc = new Loro();
 	if (state.length > 0) {
 		doc.import(new Uint8Array(state));

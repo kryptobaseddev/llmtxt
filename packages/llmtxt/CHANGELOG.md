@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Package imports defer WebAssembly, Loro, Zod and database drivers until first use. The existing Node.js 24.16 minimum supports `process.getBuiltinModule` and synchronous access to the same ESM dependencies used by dynamic imports.
+- Identity, similarity and the new `llmtxt/hash` subpath work with WebAssembly disabled.
 - `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
 - **Behaviour change in `llmtxt/crdt-primitives`:** `crdt_apply_update` and `crdt_merge_updates` now throw an `Error` when an update is corrupt or depends on edits that are missing. Before, those edits were silently lost. Pass the shared snapshot as the new `base` argument of `crdt_merge_updates` when updates build on earlier edits. A section already damaged by the old merge throws when a dependent update arrives. (T856, #17)
 - `decompressSnapshot`, `decompressSessionData` and the PostgreSQL export refuse content that expands beyond 128 MiB. The first two take a `maxLen` argument to change that. (T862)

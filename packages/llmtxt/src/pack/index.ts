@@ -17,8 +17,8 @@
  *
  * @module pack
  */
-import * as wasmModule from '../../wasm/llmtxt_core.js';
+import { core } from '../runtime.js';
 import { createPack } from './api.js';
 
 export type * from './api.js';
-export const { build, open } = createPack(() => wasmModule);
+export const { build, open } = createPack(core);

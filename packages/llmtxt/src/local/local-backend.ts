@@ -36,9 +36,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { nanoid } from 'nanoid';
-import { DatabaseSync } from 'node:sqlite';
-import { drizzle } from 'drizzle-orm/node-sqlite';
-import { migrate } from 'drizzle-orm/node-sqlite/migrator';
+import type { DatabaseSync } from 'node:sqlite';
+import type { drizzle } from 'drizzle-orm/node-sqlite';
 import { eq, and, gt, asc, desc, lt, sql } from 'drizzle-orm';
 
 import type {
@@ -278,6 +277,9 @@ export class LocalBackend implements Backend {
     // node:sqlite refuses enableLoadExtension(true) unless the database was
     // opened with allowExtension:true. cr-sqlite is loaded as a SQLite extension
     // below, so allowExtension MUST be set at open time.
+    const { DatabaseSync } = await import('node:sqlite');
+    const { drizzle } = await import('drizzle-orm/node-sqlite');
+    const { migrate } = await import('drizzle-orm/node-sqlite/migrator');
     this.rawDb = new DatabaseSync(dbPath, { allowExtension: true });
 
     // Pragma SSoT (match cleocode specs/sqlite-pragmas.json):

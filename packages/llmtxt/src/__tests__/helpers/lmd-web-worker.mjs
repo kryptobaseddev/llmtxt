@@ -51,6 +51,7 @@ if (input === undefined) {
 } else {
   // Node loads its own fetch classes on first use, and they need Buffer.
   await new Response(new Uint8Array(1)).arrayBuffer();
+  const { process, Buffer } = globalThis;
   delete globalThis.process;
   delete globalThis.Buffer;
   const activity = [];
@@ -78,6 +79,8 @@ if (input === undefined) {
   const results = sources.map((source) => exercise(web, source));
   const loaded = [...imported];
 
+  // The Node entry loads its WASM on the first call and needs Node for that.
+  Object.assign(globalThis, { process, Buffer });
   const node = await import(nodeEntry);
   parentPort.postMessage({
     onImport,

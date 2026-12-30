@@ -37,6 +37,10 @@
       "types": "./dist/similarity.d.ts",
       "import": "./dist/similarity.js"
     },
+    "./hash": {
+      "types": "./dist/hash.d.ts",
+      "import": "./dist/hash.js"
+    },
     "./graph": {
       "types": "./dist/graph.d.ts",
       "import": "./dist/graph.js"
@@ -103,6 +107,7 @@
     "wasm-web",
     "fixtures",
     "README.md",
+    "ENTRY-POINTS.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
@@ -176,7 +181,8 @@
     "@types/node": "^24.0.0",
     "drizzle-kit": "1.0.0-rc.3",
     "tsx": "^4.21.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vite": "7.3.1"
   },
   "engines": {
     "node": ">=24.16"
