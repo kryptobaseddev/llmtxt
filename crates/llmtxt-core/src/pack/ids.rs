@@ -449,55 +449,6 @@ impl IdentDict {
         Ok(out)
     }
 
-    /// Zero-vocab exact search fast-path: if `literal` contains a full SHA-256, SHA-1, or UUID,
-    /// returns `Some(block_mask)` directly from the dictionary (or `Some(0)` if absent!).
-    pub fn query_block_mask(&self, literal: &[u8]) -> Option<u64> {
-        let mut combined: Option<u64> = None;
-        let mut i = 0usize;
-        while i < literal.len() {
-            if is_lower_hex(literal[i]) && (i == 0 || !is_lower_hex(literal[i - 1])) {
-                if let Some(s64) = parse_hex_at::<32>(literal, i) {
-                    let m_obj = self
-                        .obj_sha_map
-                        .get(&s64)
-                        .and_then(|&id| self.obj_sha_blocks.get(id as usize).copied())
-                        .unwrap_or(0);
-                    let m_ext = self
-                        .extra_sha_map
-                        .get(&s64)
-                        .and_then(|&id| self.extra_sha_blocks.get(id as usize).copied())
-                        .unwrap_or(0);
-                    let mask = m_obj | m_ext;
-                    combined = Some(combined.map_or(mask, |c| c & mask));
-                    i += 64;
-                    continue;
-                }
-                if let Some(s40) = parse_hex_at::<20>(literal, i) {
-                    let mask = self
-                        .sha1_map
-                        .get(&s40)
-                        .and_then(|&id| self.sha1_blocks.get(id as usize).copied())
-                        .unwrap_or(0);
-                    combined = Some(combined.map_or(mask, |c| c & mask));
-                    i += 40;
-                    continue;
-                }
-                if let Some(u) = parse_uuid_at(literal, i) {
-                    let mask = self
-                        .uuid_map
-                        .get(&u)
-                        .and_then(|&id| self.uuid_blocks.get(id as usize).copied())
-                        .unwrap_or(0);
-                    combined = Some(combined.map_or(mask, |c| c & mask));
-                    i += 36;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        combined
-    }
-
     /// Export as SQL-friendly [`IdentifierRow`] records (for `PackTables` and flat serialization).
     pub fn to_rows(&self, num_blocks: usize) -> Vec<IdentifierRow> {
         let mw = if num_blocks == 0 || num_blocks > 64 {

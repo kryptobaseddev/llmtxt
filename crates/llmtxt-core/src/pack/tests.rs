@@ -705,3 +705,15 @@ fn explicit_independent_restore_failure() {
         Err(PackError::ExternalSourceError(SourceError::Unreachable(_)))
     ));
 }
+
+#[test]
+#[cfg(any(feature = "pack-zlib", feature = "pack-preflate"))]
+fn a_small_pack_with_an_archive_keeps_the_search_index() {
+    let text = "a file that a search would have to unpack\n".repeat(40);
+    let zip = B64.encode(build_synthetic_zip(&[("notes.txt", text.as_bytes())]));
+    let mut builder = PackBuilder::new(PackOptions::live());
+    builder.add_object(format!("{{\"archiveBase64\":\"{zip}\"}}").into_bytes());
+    let (tables, _) = builder.build_tables().expect("build tables");
+    assert!(tables.objects[0].unwrap_tree.is_some());
+    assert!(!tables.search_index.is_empty());
+}

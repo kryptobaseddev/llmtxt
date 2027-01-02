@@ -701,6 +701,26 @@ fn many_versions_or_borrowed_text_keep_the_search_index() {
 }
 
 #[test]
+fn a_small_pack_of_several_blocks_keeps_its_word_dictionary() {
+    let base = String::from_utf8(unique_lines(20_000)).unwrap();
+    let words = "release calendar meeting notes about the harbour road\n".repeat(40);
+    let size = |wrt: bool| {
+        let mut options = PackOptions::live();
+        options.block_target_bytes = 4096;
+        options.enable_wrt = wrt;
+        let mut builder = PackBuilder::new(options);
+        for i in 0..20 {
+            builder.add_object(format!("{base}{words}save {i}\n").into_bytes());
+        }
+        let (tables, _) = builder.build_tables().expect("build tables");
+        assert!(tables.blocks.len() > 1);
+        tables.meta.iter().any(|(key, _)| key == "wrt_dict")
+    };
+    assert!(size(true));
+    assert!(!size(false));
+}
+
+#[test]
 fn a_codec_that_refuses_large_input_still_builds_a_small_pack() {
     struct Picky;
     impl BlockCodec for Picky {
@@ -876,4 +896,73 @@ fn optional_rebuildable_index_tables_and_restart_restore() {
             kind: "sha256".into(),
         }]
     );
+}
+
+#[test]
+fn indexed_search_finds_everything_a_plain_scan_finds() {
+    let mut state = 7u64;
+    let mut random = |limit: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % limit
+    };
+    let words: Vec<String> = (0..300)
+        .map(|_| {
+            let length = 1 + random(10);
+            (0..length)
+                .map(|_| (b'a' + random(26) as u8) as char)
+                .collect()
+        })
+        .collect();
+    for _ in 0..12 {
+        let mut options = PackOptions::live();
+        options.block_target_bytes = 4096 << random(4);
+        let mut builder = PackBuilder::new(options);
+        let mut files = Vec::new();
+        for i in 0..30 {
+            let mut text = String::new();
+            let size = 10 + random(3_000);
+            while text.len() < size {
+                text += &words[random(words.len())];
+                text += [" ", " ", "-", "\n", "Ab"][random(5)];
+            }
+            // A value of its own, one inside a longer value, and one joined to other digits.
+            let value = hex::encode(sha256_bytes(&[i / 2]));
+            text += &format!("\n{value}\nff{} {}\n", &value[..40], &value[24..]);
+            builder.add_object(text.clone().into_bytes());
+            files.push(text);
+        }
+        // Packs this small carry no index of their own, so build it from the pack.
+        let (mut tables, _) = builder.build_tables().expect("build");
+        tables.search_index = PackReader::from_tables(tables.clone())
+            .expect("open")
+            .rebuild_search_index(
+                SearchIndexConfig::default(),
+                SearchIndexConfig::compact(),
+                None,
+            )
+            .expect("index");
+        assert_eq!(tables.search_index.len(), tables.blocks.len());
+        let mut reader = PackReader::from_tables(tables).expect("open");
+        for length in (1..40).chain([40, 64]) {
+            let file = &files[random(files.len())];
+            let from = random(file.len() - length);
+            let value = file.len() - 66 - 64 - 2 + 1;
+            for start in [from, value.min(file.len() - length)] {
+                let literal = &file.as_bytes()[start..start + length];
+                let found = reader.search(literal, None).expect("search");
+                let wanted = files
+                    .iter()
+                    .filter(|file| file.as_bytes().windows(length).any(|part| part == literal));
+                let wanted: std::collections::BTreeSet<_> =
+                    wanted.map(|file| sha256_bytes(file.as_bytes())).collect();
+                let literal = String::from_utf8_lossy(literal);
+                assert!(
+                    found.iter().eq(wanted.iter()),
+                    "{length} bytes: {literal:?}"
+                );
+            }
+        }
+    }
 }

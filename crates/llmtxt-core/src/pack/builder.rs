@@ -622,7 +622,9 @@ impl PackBuilder {
                         }
                     }
                     let text: usize = raw_chunk_lens.iter().map(|&len| len as usize).sum();
-                    if text >= SMALL_PACK_BYTES || self.pays_off(&wrt, &pre_wrt_chunks, &out_c) {
+                    // The trial joins all text, so it tells nothing about a pack of several blocks.
+                    let one_block = text < SMALL_PACK_BYTES.min(self.options.block_target_bytes);
+                    if !one_block || self.pays_off(&wrt, &pre_wrt_chunks, &out_c) {
                         (Some(wrt), out_c)
                     } else {
                         (None, pre_wrt_chunks)
@@ -703,9 +705,11 @@ impl PackBuilder {
 
         // The index tells which blocks to skip. Without it a scan visits every object, so all
         // versions count here, not only their different parts. Objects that borrow from an
-        // external source keep it, because only the index can skip them without the source.
+        // external source keep it, because only the index can skip them without the source. So do
+        // archives, which a scan would have to unpack.
         let scanned: usize = pack_objs.iter().map(|object| object.bytes.len()).sum();
-        let small = scanned < SMALL_PACK_BYTES && borrowed_chunks == 0;
+        let unpacks = per_pack_unwrap.iter().any(Option::is_some);
+        let small = scanned < SMALL_PACK_BYTES && borrowed_chunks == 0 && !unpacks;
         let mut pack_sidx = if num_blocks > 0 && !small && !self.options.pack_search.is_empty() {
             Some(VocabFreeHybridIndex::new(
                 num_blocks as u32,
