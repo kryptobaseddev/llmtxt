@@ -74,17 +74,20 @@ describe('LocalBackend.hasCRR — package absent or no extPath', () => {
     await cleanupBackend(backend, dir);
   });
 
-  it('opens without a word when the optional package is missing, unless it is required', () => {
-    // The package may be installed here, so a process of its own cannot find it.
+  /**
+   * Opens two stores in a process of its own, where the optional package is this module or,
+   * without one, cannot be found. It may be installed here.
+   */
+  function openWith(module?: string) {
     const script = `
       import { registerHooks } from 'node:module';
+      const [source, module, ...dirs] = process.argv.slice(1);
       registerHooks({ resolve(name, context, next) {
-        if (name === '@vlcn.io/crsqlite') {
-          throw Object.assign(new Error('Cannot find package'), { code: 'ERR_MODULE_NOT_FOUND' });
-        }
-        return next(name, context);
+        if (name !== '@vlcn.io/crsqlite') return next(name, context);
+        if (module) return { url: 'data:text/javascript,' + module, shortCircuit: true };
+        return next('@vlcn.io/crsqlite', { ...context, parentURL: 'file:///nowhere/a.mjs' });
       } });
-      const { LocalBackend } = await import(process.argv[1]);
+      const { LocalBackend } = await import(source);
       const open = async (storagePath, more) => {
         const backend = new LocalBackend({ storagePath, wal: false, leaseReaperIntervalMs: 0, ...more });
         await backend.open();
@@ -92,17 +95,27 @@ describe('LocalBackend.hasCRR — package absent or no extPath', () => {
         await backend.close();
         return hasCRR;
       };
-      const quiet = await open(process.argv[2]);
-      const required = await open(process.argv[3], { crsqliteRequired: true }).catch((e) => e.name);
+      const quiet = await open(dirs[0]);
+      const required = await open(dirs[1], { crsqliteRequired: true }).catch((e) => e.name);
       console.log(JSON.stringify([quiet, required]));
     `;
     const source = new URL('../local/local-backend.ts', import.meta.url).href;
     const dirs = [tmpDir(), tmpDir()];
-    const args = ['--import', 'tsx/esm', '--input-type=module', '-e', script, source, ...dirs];
+    const args = ['--import', 'tsx/esm', '--input-type=module', '-e', script, source, module ?? '', ...dirs];
     const { stdout, stderr } = spawnSync(process.execPath, args, { encoding: 'utf8' });
     for (const one of dirs) fs.rmSync(one, { recursive: true, force: true });
     assert.equal(stdout, '[false,"CrSqliteNotLoadedError"]\n', stderr);
-    assert.doesNotMatch(stderr, /LocalBackend|crsqlite/i);
+    return stderr;
+  }
+
+  it('opens without a word when the optional package is missing, unless it is required', () => {
+    assert.doesNotMatch(openWith(), /LocalBackend|crsqlite/i);
+  });
+
+  it('warns when the optional package is there but broken', () => {
+    assert.match(openWith('throw new Error("bad build")'), /cannot be loaded: bad build/);
+    assert.match(openWith('import "not-there-at-all"'), /cannot be loaded/);
+    assert.match(openWith('export const extensionPath = ""'), /names no extension file/);
   });
 
   it('hasCRR is a boolean', () => {

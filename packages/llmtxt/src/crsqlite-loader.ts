@@ -38,7 +38,7 @@ export class CrSqliteNotLoadedError extends Error {
  * SQLite extension path.
  *
  * @returns The absolute path to the crsqlite native extension (.so / .dylib /
- *   .dll), or null if the package is not installed.
+ *   .dll), or null if the package is not installed, or, with a warning, if it is broken.
  */
 export async function loadCrSqliteExtensionPath(): Promise<string | null> {
   try {
@@ -47,12 +47,16 @@ export async function loadCrSqliteExtensionPath(): Promise<string | null> {
     const mod = await import('@vlcn.io/crsqlite');
     const extPath: string = mod.extensionPath;
     if (typeof extPath !== 'string' || extPath.length === 0) {
+      console.warn('[crsqlite-loader] @vlcn.io/crsqlite is installed but names no extension file');
       return null;
     }
     return extPath;
-  } catch {
-    // Package not installed or failed to resolve binary — return null so
-    // callers can throw CrSqliteNotLoadedError at the appropriate layer.
+  } catch (error) {
+    // Callers can throw CrSqliteNotLoadedError at the appropriate layer. Not installed is the
+    // normal case. Anything else is a broken installation, and somebody should know.
+    const { code, message } = error as NodeJS.ErrnoException;
+    const missing = code === 'ERR_MODULE_NOT_FOUND' && message.includes("'@vlcn.io/crsqlite'");
+    if (!missing) console.warn('[crsqlite-loader] @vlcn.io/crsqlite cannot be loaded:', message);
     return null;
   }
 }
