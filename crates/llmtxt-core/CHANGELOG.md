@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Performance
-- Building a pack compresses its blocks on up to eight threads, with the same bytes as before. It took 1.4 to 3.8 times less time in our measurements, depending on the content and the machine: most for new text, least when most of the content repeats. Memory use while building is higher, up to about 100 MB per thread. (T917)
+- A pack whose objects are smaller than 1 MiB in all no longer carries a search index, unless they borrow from an external source or hold archives that a search has to unpack. Below 1 MiB of different text a pack of one block carries a word dictionary only if it saves more than it takes. 136 small records take 18 KB instead of 25, and real text up to that size takes 5 to 36 percent less. Building such a pack takes up to three and a half times as long. Searches give the same answers; one without the index reads every object, 1 MiB at most. Packs written before still open, and earlier versions read the new ones. (T919)
+- Building a pack compresses its blocks on up to eight threads, with the same bytes as before. It took 1.2 to 3.8 times less time in our measurements, depending on the content and the machine: most for new text, least when most of the content repeats. Memory use while building is higher, up to about 100 MB per thread. (T917)
 - Verifying, unpacking, searching and indexing a pack decode each block once, also when the content is larger than the cache. A pack of 16,000 documents verifies in 4.8 seconds instead of about 146. `for_each_object` now visits objects block by block; `unpack_all` keeps the object order. (T912)
 
 ### Added
@@ -18,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Searching a pack for a text of exactly 13 bytes found nothing in longer files, and searching for a SHA-256, SHA-1 or UUID value missed files where it is part of a longer value. The index now only skips blocks that cannot match. Packs written before are searched correctly too. (T928)
+- A pack built with `enable_wrt` but neither `enable_ids` nor `enable_objref` could not be read back when it held characters outside ASCII and too few words for a dictionary. Reading reported a digest error. The default options were not affected. (T919)
 - Legacy zlib data that was cut off is an error in every decompression function, not a shorter result. (T862)
 
 ### Changed

@@ -12,7 +12,7 @@ use crate::pack::chunk::{
 use crate::pack::codec::{BlockCodec, CODEC_ZSTD_1, CodecRegistry};
 use crate::pack::error::{Limits, PackError, SharedStr, sha256_bytes};
 use crate::pack::history::plan_history_layout;
-use crate::pack::ids::{IdentDict, escape_high_bytes};
+use crate::pack::ids::{IdentDict, escape_high_bytes, unescape_high_bytes};
 use crate::pack::index_web::{INDEX_WEB_META_KEY, IndexBuildOptions, IndexProfile, IndexWeb};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
@@ -24,6 +24,11 @@ use crate::pack::tables::{BlockRow, ChunkLoc, ObjectRow, PackTables, ReferenceRo
 use crate::pack::unwrap::{flatten_unwrap_layer, unwrap_recursive};
 use crate::pack::wrt::WrtDict;
 use std::collections::BTreeMap;
+
+/// A pack whose objects are smaller than this in all carries no literal-search index. Below
+/// this much different text it carries a word dictionary only if that saves more than it takes.
+/// On real text the dictionary paid from 5 MB, not at 0.9 MB.
+const SMALL_PACK_BYTES: usize = 1 << 20;
 
 /// Target pack profile matching LTXP v2 spec §3.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +60,8 @@ pub struct PackOptions {
     pub enable_ids: bool,
     /// Enable `wrt/1` High-Bit Word-Replacement Transform stage.
     pub enable_wrt: bool,
-    /// Search index configuration for packed solid blocks.
+    /// Search index configuration for packed solid blocks. A pack whose objects are
+    /// smaller than 1 MiB in all gets no index, unless they borrow from an external source. `rebuild_search_index` still makes one.
     pub pack_search: SearchIndexConfig,
     /// Number of similarity-clustered search groups for external objects.
     pub external_groups: usize,
@@ -314,6 +320,21 @@ impl PackBuilder {
     #[cfg(test)]
     pub(crate) fn remove_meta(&mut self, key: &str) {
         self.extra_meta.remove(key);
+    }
+
+    /// Whether a word dictionary saves more than it takes. Also true when the codecs cannot
+    /// tell, because one may refuse all the text in one piece.
+    fn pays_off(&self, dictionary: &WrtDict, plain: &[Vec<u8>], encoded: &[Vec<u8>]) -> bool {
+        let size = |codec: &str, raw: &[u8]| -> Option<usize> {
+            let packed = self.codecs.get(codec).ok()?.compress(raw).ok()?;
+            Some(packed.len())
+        };
+        let sizes = || {
+            let with = size(&self.options.block_codec, &encoded.concat())?
+                + size(&self.options.meta_codec, &dictionary.serialize())?;
+            Some((with, size(&self.options.block_codec, &plain.concat())?))
+        };
+        sizes().is_none_or(|(with, without)| with < without)
     }
 
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
@@ -600,10 +621,27 @@ impl PackBuilder {
                             _ => out_c.push(raw_e.clone()),
                         }
                     }
-                    (Some(wrt), out_c)
+                    let text: usize = raw_chunk_lens.iter().map(|&len| len as usize).sum();
+                    // The trial joins all text, so it tells nothing about a pack of several blocks.
+                    let one_block = text < SMALL_PACK_BYTES.min(self.options.block_target_bytes);
+                    if !one_block || self.pays_off(&wrt, &pre_wrt_chunks, &out_c) {
+                        (Some(wrt), out_c)
+                    } else {
+                        (None, pre_wrt_chunks)
+                    }
                 }
             } else {
                 (None, pre_wrt_chunks)
+            };
+        // Readers undo the escape only for a pack with identifiers or a word dictionary.
+        let encoded_chunks =
+            if self.options.enable_wrt && !use_ident_layer && wrt_dict_opt.is_none() {
+                encoded_chunks
+                    .iter()
+                    .map(|chunk| unescape_high_bytes(chunk, &self.options.limits))
+                    .collect::<Result<_, _>>()?
+            } else {
+                encoded_chunks
             };
 
         let local_unique_chunks = encoded_chunks.len();
@@ -665,7 +703,14 @@ impl PackBuilder {
         let mut objects_rows: Vec<ObjectRow> = Vec::with_capacity(total_objects);
         let mut chunk_group_masks = vec![0u64; local_unique_chunks];
 
-        let mut pack_sidx = if num_blocks > 0 && !self.options.pack_search.is_empty() {
+        // The index tells which blocks to skip. Without it a scan visits every object, so all
+        // versions count here, not only their different parts. Objects that borrow from an
+        // external source keep it, because only the index can skip them without the source. So do
+        // archives, which a scan would have to unpack.
+        let scanned: usize = pack_objs.iter().map(|object| object.bytes.len()).sum();
+        let unpacks = per_pack_unwrap.iter().any(Option::is_some);
+        let small = scanned < SMALL_PACK_BYTES && borrowed_chunks == 0 && !unpacks;
+        let mut pack_sidx = if num_blocks > 0 && !small && !self.options.pack_search.is_empty() {
             Some(VocabFreeHybridIndex::new(
                 num_blocks as u32,
                 self.options.pack_search,

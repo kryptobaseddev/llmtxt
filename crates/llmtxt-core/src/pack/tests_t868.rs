@@ -650,6 +650,160 @@ fn cleodoc1_readonly_importer_valid_and_rejections() {
     ));
 }
 
+/// Numbers that do not repeat, so that no chunk is stored twice.
+fn unique_lines(size: usize) -> Vec<u8> {
+    let mut out = String::new();
+    let mut state = 1u64;
+    while out.len() < size {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        out.push_str(&format!("{state:x}\n"));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn a_small_pack_is_searched_without_an_index() {
+    for (size, indexed) in [(1_000, false), (2 << 20, true)] {
+        let mut builder = PackBuilder::new(PackOptions::live());
+        let needle = builder.add_object(b"# Note\n\nfind-this-phrase here\n".to_vec());
+        builder.add_object(unique_lines(size));
+        let (tables, _) = builder.build_tables().expect("build tables");
+        assert_eq!(!tables.search_index.is_empty(), indexed, "{size}");
+        let mut reader = PackReader::from_tables(tables).expect("open");
+        assert_eq!(reader.search(b"find-this-phrase", None).unwrap(), [needle]);
+        assert!(reader.search(b"not in any file", None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn many_versions_or_borrowed_text_keep_the_search_index() {
+    let base = String::from_utf8(unique_lines(60_000)).unwrap();
+    let mut versions = PackBuilder::new(PackOptions::live());
+    for i in 0..40 {
+        versions.add_object(format!("{base}save {i}\n").into_bytes());
+    }
+    let (tables, _) = versions.build_tables().expect("build versions");
+    let different: u32 = tables.chunks.iter().map(|chunk| chunk.decoded_len).sum();
+    assert!(different < 1 << 20, "{different}");
+    assert!(!tables.search_index.is_empty());
+    let mut reader = PackReader::from_tables(tables).expect("open");
+    assert!(reader.search(b"not in any file", None).unwrap().is_empty());
+    assert_eq!(reader.search(b"save 39", None).unwrap().len(), 1);
+
+    let mut borrowing = PackBuilder::new(PackOptions::live());
+    borrowing.add_external_object("blob", b"1".to_vec(), base.clone().into_bytes());
+    borrowing.add_object(format!("{base}own text\n").into_bytes());
+    let (tables, stats) = borrowing.build_tables().expect("build borrowing");
+    assert!(stats.borrowed_external_chunks > 0);
+    assert!(tables.search_index.iter().any(|row| row.scope == "pack"));
+}
+
+#[test]
+fn a_small_pack_of_several_blocks_keeps_its_word_dictionary() {
+    let base = String::from_utf8(unique_lines(20_000)).unwrap();
+    let words = "release calendar meeting notes about the harbour road\n".repeat(40);
+    let size = |wrt: bool| {
+        let mut options = PackOptions::live();
+        options.block_target_bytes = 4096;
+        options.enable_wrt = wrt;
+        let mut builder = PackBuilder::new(options);
+        for i in 0..20 {
+            builder.add_object(format!("{base}{words}save {i}\n").into_bytes());
+        }
+        let (tables, _) = builder.build_tables().expect("build tables");
+        assert!(tables.blocks.len() > 1);
+        tables.meta.iter().any(|(key, _)| key == "wrt_dict")
+    };
+    assert!(size(true));
+    assert!(!size(false));
+}
+
+#[test]
+fn a_codec_that_refuses_large_input_still_builds_a_small_pack() {
+    struct Picky;
+    impl BlockCodec for Picky {
+        fn id(&self) -> &str {
+            "picky/1"
+        }
+        fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, PackError> {
+            if raw.len() > 64 << 10 {
+                return Err(PackError::CorruptData("too large for this codec".into()));
+            }
+            Ok(raw.to_vec())
+        }
+        fn decompress(&self, data: &[u8], _: usize, _: &Limits) -> Result<Vec<u8>, PackError> {
+            Ok(data.to_vec())
+        }
+    }
+    let mut codecs = CodecRegistry::default();
+    codecs.register(Box::new(Picky));
+    let mut options = PackOptions::live();
+    options.block_codec = "picky/1".to_string();
+    options.block_target_bytes = 32 << 10;
+    let mut builder = PackBuilder::with_codecs(options, codecs);
+    for i in 0..40 {
+        let words = "release calendar meeting notes ".repeat(200);
+        builder.add_object(format!("{i} {words}{}", "x".repeat(i)).into_bytes());
+        builder.add_object(unique_lines(4_000 + i));
+    }
+    builder.build_tables().expect("build with a picky codec");
+}
+
+#[test]
+fn a_small_pack_carries_a_word_dictionary_only_if_it_pays() {
+    let pack = |wrt: bool, files: &[Vec<u8>]| {
+        let mut options = PackOptions::live();
+        options.enable_wrt = wrt;
+        let mut builder = PackBuilder::new(options);
+        for file in files {
+            builder.add_object(file.clone());
+        }
+        let (tables, _) = builder.build_tables().expect("build tables");
+        let dictionary = tables.meta.iter().any(|(key, _)| key == "wrt_dict");
+        (
+            dictionary,
+            builder.build_flat().expect("build flat").0.len(),
+        )
+    };
+    let note = |i: usize| format!("meeting {i} about the release calendar and the release notes\n");
+    let few: Vec<Vec<u8>> = (0..40).map(|i| note(i).into_bytes()).collect();
+    let (dictionary, size) = pack(true, &few);
+    assert!(!dictionary);
+    assert!(size <= pack(false, &few).1);
+}
+
+#[test]
+fn every_mix_of_stages_restores_text_with_high_bytes() {
+    let files = [
+        "caf\u{e9} \u{1f600}\n",
+        "release calendar r\u{e9}sum\u{e9} release calendar\n",
+    ];
+    for stages in 0..16 {
+        let mut options = PackOptions::live();
+        options.enable_chunk = stages & 1 != 0;
+        options.enable_objref = stages & 2 != 0;
+        options.enable_ids = stages & 4 != 0;
+        options.enable_wrt = stages & 8 != 0;
+        let mut builder = PackBuilder::new(options);
+        let sent: Vec<_> = files
+            .iter()
+            .map(|text| (builder.add_object(text.as_bytes().to_vec()), *text))
+            .collect();
+        let (flat, _) = builder.build_flat().expect("build flat");
+        let mut reader = PackReader::from_flat(&flat).expect("open");
+        for (sha, text) in sent {
+            let read = reader.read(&sha, None, &Limits::default());
+            assert_eq!(
+                read,
+                ReadOutcome::Found(text.as_bytes().to_vec()),
+                "{stages}"
+            );
+        }
+    }
+}
+
 #[test]
 fn optional_rebuildable_index_tables_and_restart_restore() {
     let doc_a =
@@ -659,6 +813,7 @@ fn optional_rebuildable_index_tables_and_restart_restore() {
     opts.enable_ids = false; // make identifiers optional at chunk decode too so we can drop & rebuild all 3!
     opts.enable_objref = false;
     let mut builder = PackBuilder::new(opts);
+    builder.add_object(unique_lines(2 << 20)); // enough text for a search index
     let sha_a = builder.add_version("T868", "root", "v1", None, "text/markdown", doc_a.clone());
     let doc_b = format!(
         "# Child Note\n\nPulls in parent digest {}.\nunique-search-phrase-beta\n",
