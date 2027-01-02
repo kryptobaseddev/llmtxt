@@ -127,14 +127,86 @@ it('refuses xz/1 at open even with a valid index digest', () => {
   assert.throws(() => pack.open(unsupported), /unknown LTXP block codec id: xz\/1/);
 });
 
+const LIVE_DIGEST = '11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19';
+const ARCHIVE_DIGEST = 'a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992';
+
 it('rejects duplicate keys and oversized or ill-typed versions before building', () => {
   const v = versions[0];
-  assert.throws(() => pack.build(Array<PackVersion>(16_385)), /too many/);
+  assert.throws(() => pack.build(Array<PackVersion>(262_145)), /too many/);
   assert.throws(() => pack.build([v, v]), /duplicate pack version/);
   assert.throws(() => pack.build([{ ...v, versionUid: 'é'.repeat(257) }]), /too long/);
   assert.throws(() => pack.build([{ ...v, bytes: new Uint8Array((16 << 20) + 1) }]), /byte limit/);
+  const bytes = new Uint8Array(2_000);
+  const names = [v.task, v.slug, v.versionUid, v.parentVersionUid ?? '', v.mime].join('');
+  const maxBytes = 2_000 + Buffer.byteLength(names);
+  assert.throws(() => pack.build([{ ...v, bytes }], { maxBytes: maxBytes - 1 }), /byte limit/);
+  pack.build([{ ...v, bytes }], { maxBytes });
+  assert.throws(() => pack.build([{ ...v, bytes: new Uint8Array() }], { maxBytes: 0 }), /byte limit/);
+  for (const maxBytes of [-1, 1.5, NaN, 512 * 2 ** 20 + 1]) {
+    assert.throws(() => pack.build([v], { maxBytes }), /maxBytes/);
+  }
+  // @ts-expect-error The options are an object.
+  assert.throws(() => pack.build([v], 'archive'), /expected options/);
+  // @ts-expect-error There are two profiles.
+  assert.throws(() => pack.build([v], { profile: 'tiny' }), /unknown pack profile/);
   // @ts-expect-error JavaScript callers can pass text in place of a byte view.
   assert.throws(() => pack.build([{ ...v, bytes: 'not bytes' }]), /Uint8Array/);
+});
+
+/** The same versions as in the Rust test `fixed_input_gives_fixed_bytes`. */
+function fixedInput(): PackVersion[] {
+  let state = 1n;
+  const word = () => {
+    state = BigInt.asUintN(64, state * 6_364_136_223_846_793_005n + 1n);
+    return (state >> 48n).toString(16);
+  };
+  const rows: PackVersion[] = [];
+  for (let document = 0; document < 8; document++) {
+    const lines = Array.from({ length: 300 }, () => `${word()} ${word()} é\n`);
+    for (let version = 0; version < 5; version++) {
+      lines[version * 7] = `changed ${word()}\n`;
+      rows.push({
+        task: 't', slug: `d${document}`, versionUid: `${version}`,
+        parentVersionUid: version ? `${version - 1}` : null,
+        mime: 'text/plain', bytes: encode(lines.join('')),
+      });
+    }
+  }
+  return rows;
+}
+
+it('gives the same bytes as the native engine, in any order', () => {
+  const rows = fixedInput();
+  for (const [profile, digest] of [['live', LIVE_DIGEST], ['archive', ARCHIVE_DIGEST]] as const) {
+    for (const input of [rows, [...rows].reverse()]) {
+      const data = pack.build(input, { profile });
+      assert.equal(createHash('sha256').update(data).digest('hex'), digest, profile);
+      const archive = pack.open(data);
+      archive.verify();
+      archive.close();
+    }
+  }
+});
+
+it('refuses names that could not be listed again, before it builds', () => {
+  const slug = '\u0001'.repeat(1_024); // Six times as long in JSON.
+  const rows = Array.from({ length: 12_000 }, (_, i): PackVersion => ({
+    ...versions[0], slug, versionUid: `${i}`, parentVersionUid: null, bytes: new Uint8Array(),
+  }));
+  const before = performance.now();
+  assert.throws(() => pack.build(rows, { maxBytes: 64 * 2 ** 20 }), /listing/);
+  assert.ok(performance.now() - before < 5_000);
+});
+
+it('builds and reads more than the default limit when asked to', () => {
+  const big = { ...versions[0], bytes: Buffer.alloc(20 * 2 ** 20, 'twenty MiB of text that repeats ') };
+  assert.throws(() => pack.build([big]), /byte limit/);
+  const archive = pack.open(pack.build([big], { maxBytes: 32 * 2 ** 20 }));
+  try {
+    assert.deepEqual(Buffer.from(archive.read(big)), big.bytes);
+  } finally {
+    archive.close();
+  }
 });
 
 function checkBadCalls(api: PackApi, scan: typeof lmd.scan) {

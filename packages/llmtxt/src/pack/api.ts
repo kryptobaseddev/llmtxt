@@ -50,15 +50,40 @@ export interface Pack {
   close(): void;
 }
 
+/** How to build a pack. */
+export interface PackBuildOptions {
+  /**
+   * `'live'` (default) puts the newest version of every document into blocks of their own,
+   * of 4 MiB. `'archive'` keeps all versions of a document together in blocks of 16 MiB,
+   * which is smaller and slower to read from.
+   */
+  profile?: 'live' | 'archive';
+  /**
+   * Most bytes to accept, bodies and names together, before deduplication. 16 MiB by
+   * default, 512 MiB at most. The call blocks JavaScript and needs several times the
+   * content as memory, which the process keeps afterwards. Raise it for your own content
+   * only.
+   */
+  maxBytes?: number;
+}
+
+const DEFAULT_BUILD_BYTES = 16 * 2 ** 20;
+const MAX_BUILD_BYTES = 512 * 2 ** 20;
+const MAX_VERSIONS = 262_144;
+
 /** The synchronous API shared by Node and browser builds. */
 export interface PackApi {
   /**
-   * Build a zstd/1 pack with up to 16,384 versions and 16 MiB of total body
-   * bytes before deduplication. Duplicate (task, slug, versionUid) keys throw.
+   * Build a zstd/1 pack with up to 262,144 versions and, unless `maxBytes` says otherwise,
+   * 16 MiB of bodies and names. What it returns can be opened and listed: it throws when the
+   * pack would exceed 128 MiB or the listing 64 MiB. Duplicate (task, slug, versionUid) keys throw. The same versions
+   * and options give the same bytes, in any order.
+   *
+   * @throws RangeError for more versions, or a `maxBytes` that is no whole number up to 512 MiB.
    */
-  build(versions: readonly PackVersion[]): Uint8Array;
+  build(versions: readonly PackVersion[], options?: PackBuildOptions): Uint8Array;
   /**
-   * Copy and open a flat pack of at most 128 MiB and 16,384 versions.
+   * Copy and open a flat pack of at most 128 MiB and 262,144 versions.
    * Validates the directory up front. Use verify() to check all payloads.
    * Supports raw/1 and zstd/1. Native xz and DEFLATE recipes are unavailable.
    *
@@ -94,14 +119,21 @@ function byteView(value: Uint8Array): Uint8Array {
 /** Wrap the selected WASM instance without loading either target here. */
 export function createPack(wasm: () => Bindings): PackApi {
   return {
-    build(versions) {
+    build(versions, options = {}) {
       const { pack_build } = wasm();
+      if (typeof options !== 'object' || options === null) throw new TypeError('expected options');
+      const { profile = 'live', maxBytes = DEFAULT_BUILD_BYTES } = options;
       if (!Array.isArray(versions)) throw new TypeError('expected an array of pack versions');
       // Bound the temporary array before mapping the input for Rust.
-      if (versions.length > 16_384) throw new RangeError('too many pack versions');
-      return pack_build(versions.map(({ task, slug, versionUid, parentVersionUid, mime, bytes }) => ({
+      if (versions.length > MAX_VERSIONS) throw new RangeError('too many pack versions');
+      if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BUILD_BYTES) {
+        throw new RangeError('maxBytes must be a whole number up to 512 MiB');
+      }
+      if (profile !== 'live' && profile !== 'archive') throw new TypeError('unknown pack profile');
+      const rows = versions.map(({ task, slug, versionUid, parentVersionUid, mime, bytes }) => ({
         task, slug, versionUid, parentVersionUid, mime, bytes: byteView(bytes),
-      })));
+      }));
+      return pack_build(rows, maxBytes, profile === 'archive');
     },
     open(data) {
       const { PackArchive } = wasm();

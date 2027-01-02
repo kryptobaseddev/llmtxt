@@ -1008,3 +1008,53 @@ fn families_keep_the_versions_of_a_document_together() {
     assert_eq!(PackOptions::live().layout, PackLayout::HeadsFirst);
     assert_eq!(PackOptions::archive().layout, PackLayout::Families);
 }
+
+/// The same versions as in the JavaScript test `gives the same bytes as the native engine`.
+#[test]
+fn fixed_input_gives_fixed_bytes() {
+    let mut state = 1u64;
+    let mut word = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        format!("{:x}", state >> 48)
+    };
+    let mut rows = Vec::new();
+    for document in 0..8 {
+        let mut lines: Vec<String> = (0..300)
+            .map(|_| format!("{} {} é\n", word(), word()))
+            .collect();
+        for version in 0..5usize {
+            lines[version * 7] = format!("changed {}\n", word());
+            let parent = version.checked_sub(1).map(|v| v.to_string());
+            rows.push((
+                format!("d{document}"),
+                version.to_string(),
+                parent,
+                lines.concat(),
+            ));
+        }
+    }
+    for (mut options, digest) in [
+        (
+            PackOptions::live(),
+            "11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19",
+        ),
+        (
+            PackOptions::archive(),
+            "a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992",
+        ),
+    ] {
+        // As in the WASM build: no archives are unpacked, and zstd is the only codec.
+        options.enable_unwrap = false;
+        options.block_codec = CODEC_ZSTD_1.to_string();
+        options.meta_codec = CODEC_ZSTD_1.to_string();
+        let mut builder = PackBuilder::new(options);
+        for (slug, version, parent, text) in &rows {
+            let bytes = text.clone().into_bytes();
+            builder.add_version("t", slug, version, parent.clone(), "text/plain", bytes);
+        }
+        let (flat, _) = builder.build_flat().expect("build");
+        assert_eq!(hex::encode(sha256_bytes(&flat)), digest);
+    }
+}
