@@ -24,6 +24,7 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,9 +74,59 @@ describe('LocalBackend.hasCRR — package absent or no extPath', () => {
     await cleanupBackend(backend, dir);
   });
 
-  it('open() does not throw when cr-sqlite is unavailable', () => {
-    // If we reached here, open() succeeded — test passes by virtue of no throw.
-    assert.ok(true);
+  /**
+   * Opens two stores in a process of its own, where the optional package is this module or,
+   * without one, cannot be found, in the words of Node or of `notFound`. It may be installed here.
+   */
+  function openWith(module = '', notFound = '') {
+    const script = `
+      import { registerHooks } from 'node:module';
+      const [source, module, notFound, ...dirs] = process.argv.slice(1);
+      registerHooks({ resolve(name, context, next) {
+        if (name !== '@vlcn.io/crsqlite') return next(name, context);
+        if (module) return { url: 'data:text/javascript,' + module, shortCircuit: true };
+        if (notFound) throw Object.assign(new Error(notFound), { code: 'MODULE_NOT_FOUND' });
+        return next('@vlcn.io/crsqlite', { ...context, parentURL: 'file:///nowhere/a.mjs' });
+      } });
+      const { LocalBackend } = await import(source);
+      const open = async (storagePath, more) => {
+        const backend = new LocalBackend({ storagePath, wal: false, leaseReaperIntervalMs: 0, ...more });
+        await backend.open();
+        const { hasCRR } = backend;
+        await backend.close();
+        return hasCRR;
+      };
+      const quiet = await open(dirs[0]);
+      const required = await open(dirs[1], { crsqliteRequired: true }).catch((e) => e.name);
+      console.log(JSON.stringify([quiet, required]));
+    `;
+    const source = new URL('../local/local-backend.ts', import.meta.url).href;
+    const dirs = [tmpDir(), tmpDir()];
+    const args = ['--import', 'tsx/esm', '--input-type=module', '-e', script, source, module, notFound, ...dirs];
+    const { stdout, stderr } = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    for (const one of dirs) fs.rmSync(one, { recursive: true, force: true });
+    assert.equal(stdout, '[false,"CrSqliteNotLoadedError"]\n', stderr);
+    return stderr;
+  }
+
+  it('opens without a word when the optional package is missing, unless it is required', () => {
+    for (const notFound of [
+      '',
+      "Cannot find module '@vlcn.io/crsqlite'",
+      "llmtxt tried to access @vlcn.io/crsqlite (a peer dependency) but it isn't provided by your application",
+      "Your application tried to access @vlcn.io/crsqlite, but it isn't declared in your dependencies",
+    ]) {
+      assert.doesNotMatch(openWith('', notFound), /LocalBackend|crsqlite/i);
+    }
+  });
+
+  it('warns when the optional package is there but broken', () => {
+    assert.match(openWith('throw new Error("bad build")'), /cannot be loaded: bad build/);
+    assert.match(openWith('throw null'), /cannot be loaded: null/);
+    assert.match(openWith('import "not-there-at-all"'), /cannot be loaded/);
+    const own = "@vlcn.io/crsqlite tried to access other, but it isn't declared in its dependencies";
+    assert.match(openWith('', own), /cannot be loaded/);
+    assert.match(openWith('export const extensionPath = ""'), /names no extension file/);
   });
 
   it('hasCRR is a boolean', () => {

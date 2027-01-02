@@ -19,7 +19,7 @@ This document specifies the exact on-wire byte layout, portable SQL table layout
 +-------------------------------------------------------------------+
 | Blocks Section (variable, starts at offset 12)                    |
 |   block[0].data || block[1].data || ... || block[B-1].data        |
-|   (Tier 0: Head Blocks 0..H; Tier 1: Family History Blocks H..B)  |
+|   (in the order the writer chose, see section 3)                  |
 +-------------------------------------------------------------------+
 | Tables Section (variable, at tables_off)                          |
 |   compressed_tables_blob (coded with tables_codec_id)             |
@@ -173,7 +173,7 @@ The builder takes the smallest `n` from 4 on for which all objects of the pack d
 
 ## 3. History Layout & Pure `repack`
 
-The order of the objects is free: a reader needs no knowledge of it. Our writer has three orders. `HeadsFirst` (live profile) is described in 1 and 2. `Families` (archive profile) has no head tier: standalone objects come first, then all versions of each document, newest to oldest, document by document. It is smaller, and reading the newest version costs as much as reading any other. `Sequence` takes the versions as the host added their rows, whatever their document, after the standalone objects. It is meant for many short records that follow each other, and repacking keeps the order.
+The order of the objects is free: a reader needs no knowledge of it. Our writer has three orders. `HeadsFirst` (live profile) is described in 1 and 2. `Families` (archive profile) has no head tier: standalone objects come first, then all versions of each document, document by document in the order of their names. Versions go from newest to oldest along their parents; without parents they go by ascending version id. It is smaller for documents with many versions, and reading the newest version costs as much as reading any other. When texts that are alike have unrelated names, for example when every text is its own document named by a hash, it can be up to 9 percent larger than `HeadsFirst`. `Sequence` takes the versions as the host added their rows, whatever their document, after the standalone objects. It is meant for many short records that follow each other, and repacking keeps the order.
 
 When documents are added with `(task, slug, version_uid, parent_version_uid)`:
 1. **Tier 0 — Head Blocks (`0..H`)**: All chunks referenced by any current HEAD version (a version with no child in its `(task, slug)` family) or standalone unmanifested object are interned and packed first, ending on a clean block boundary. Reading a current version therefore decodes `O(ceil(doc_size / block_target_bytes))` blocks — strictly bounded and independent of history length (1 block for a 100 KB document after 1, 100, or 1,000 saves).

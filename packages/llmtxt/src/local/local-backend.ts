@@ -412,12 +412,8 @@ export class LocalBackend implements Backend {
       throw new CrSqliteNotLoadedError();
     } else {
       // DR-P2-01 documented escape hatch: cr-sqlite is simply not installed, and
-      // the caller has not required it. Degrade gracefully to local-only mode.
-      console.warn(
-        '[LocalBackend] @vlcn.io/crsqlite not installed and no crsqliteExtPath ' +
-        'provided — opening in local-only mode (hasCRR=false). ' +
-        'Install @vlcn.io/crsqlite (or set crsqliteRequired) to enable cr-sqlite sync.'
-      );
+      // the caller has not required it. Local-only mode is the normal case, so it says
+      // nothing. `hasCRR` tells, and `crsqliteRequired` turns it into an error.
       this.hasCRR = false;
     }
     // ── end cr-sqlite extension load ─────────────────────────────────────────
