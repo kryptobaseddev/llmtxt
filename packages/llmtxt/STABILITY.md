@@ -213,7 +213,10 @@ for local changes and `receive` for updates from others, save `state()`, and clo
 All its edits share one identity, which keeps the history small. The identity is random
 and cannot be set or reused, so open a new session after a restart and one per editor.
 `receive` throws when earlier edits are missing. The session keeps that update and
-applies it when they arrive.
+applies it when they arrive. It keeps at most 16 MiB of such updates.
+When damaged data crashes the engine, every open session throws from then on, `state()`
+included. Open a new one from the last saved state; edits that were neither saved nor
+sent are lost. Save or send updates as they are made.
 One update takes at most 10,000 operations. Split a larger edit into several
 updates, each made against the state after the previous one.
 Apply the resulting update to the same base or a descendant. Missing history
