@@ -54,8 +54,11 @@ export async function loadCrSqliteExtensionPath(): Promise<string | null> {
   } catch (error) {
     // Callers can throw CrSqliteNotLoadedError at the appropriate layer. Not installed is the
     // normal case. Anything else is a broken installation, and somebody should know.
-    const { code, message } = error as NodeJS.ErrnoException;
-    const missing = code === 'ERR_MODULE_NOT_FOUND' && message.includes("'@vlcn.io/crsqlite'");
+    const { code, message = String(error) } = (error ?? {}) as Partial<NodeJS.ErrnoException>;
+    // Node quotes the name, Yarn Plug'n'Play writes "… tried to access @vlcn.io/crsqlite".
+    const missing =
+      (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') &&
+      /'@vlcn\.io\/crsqlite'|access @vlcn\.io\/crsqlite/.test(message);
     if (!missing) console.warn('[crsqlite-loader] @vlcn.io/crsqlite cannot be loaded:', message);
     return null;
   }
