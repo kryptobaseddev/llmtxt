@@ -93,6 +93,10 @@ path = "examples/ltxp.rs"
 required-features = ["pack"]
 
 [[example]]
+name = "measure_store"
+required-features = ["pack"]
+
+[[example]]
 name = "pack_bench"
 path = "examples/pack_bench.rs"
 required-features = ["pack"]
