@@ -59,9 +59,10 @@ export interface PackBuildOptions {
    */
   profile?: 'live' | 'archive';
   /**
-   * Most body bytes to accept, before deduplication. 16 MiB by default, 512 MiB at most.
-   * The call blocks JavaScript and needs several times the content as memory, so raise
-   * it for your own content only.
+   * Most bytes to accept, bodies and names together, before deduplication. 16 MiB by
+   * default, 512 MiB at most. The call blocks JavaScript and needs several times the
+   * content as memory, which the process keeps afterwards. Raise it for your own content
+   * only.
    */
   maxBytes?: number;
 }
@@ -74,7 +75,8 @@ const MAX_VERSIONS = 262_144;
 export interface PackApi {
   /**
    * Build a zstd/1 pack with up to 262,144 versions and, unless `maxBytes` says otherwise,
-   * 16 MiB of body bytes. Duplicate (task, slug, versionUid) keys throw. The same versions
+   * 16 MiB of bodies and names. What it returns can be opened and listed: it throws when the
+   * pack would exceed 128 MiB or the listing 64 MiB. Duplicate (task, slug, versionUid) keys throw. The same versions
    * and options give the same bytes, in any order.
    *
    * @throws RangeError for more versions, or a `maxBytes` that is no whole number up to 512 MiB.
@@ -117,8 +119,10 @@ function byteView(value: Uint8Array): Uint8Array {
 /** Wrap the selected WASM instance without loading either target here. */
 export function createPack(wasm: () => Bindings): PackApi {
   return {
-    build(versions, { profile = 'live', maxBytes = DEFAULT_BUILD_BYTES } = {}) {
+    build(versions, options = {}) {
       const { pack_build } = wasm();
+      if (typeof options !== 'object' || options === null) throw new TypeError('expected options');
+      const { profile = 'live', maxBytes = DEFAULT_BUILD_BYTES } = options;
       if (!Array.isArray(versions)) throw new TypeError('expected an array of pack versions');
       // Bound the temporary array before mapping the input for Rust.
       if (versions.length > MAX_VERSIONS) throw new RangeError('too many pack versions');

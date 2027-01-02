@@ -137,11 +137,16 @@ it('rejects duplicate keys and oversized or ill-typed versions before building',
   assert.throws(() => pack.build([{ ...v, versionUid: 'é'.repeat(257) }]), /too long/);
   assert.throws(() => pack.build([{ ...v, bytes: new Uint8Array((16 << 20) + 1) }]), /byte limit/);
   const bytes = new Uint8Array(2_000);
-  assert.throws(() => pack.build([{ ...v, bytes }], { maxBytes: 1_999 }), /byte limit/);
-  pack.build([{ ...v, bytes }], { maxBytes: 2_000 });
+  const names = [v.task, v.slug, v.versionUid, v.parentVersionUid ?? '', v.mime].join('');
+  const maxBytes = 2_000 + Buffer.byteLength(names);
+  assert.throws(() => pack.build([{ ...v, bytes }], { maxBytes: maxBytes - 1 }), /byte limit/);
+  pack.build([{ ...v, bytes }], { maxBytes });
+  assert.throws(() => pack.build([{ ...v, bytes: new Uint8Array() }], { maxBytes: 0 }), /byte limit/);
   for (const maxBytes of [-1, 1.5, NaN, 512 * 2 ** 20 + 1]) {
     assert.throws(() => pack.build([v], { maxBytes }), /maxBytes/);
   }
+  // @ts-expect-error The options are an object.
+  assert.throws(() => pack.build([v], 'archive'), /expected options/);
   // @ts-expect-error There are two profiles.
   assert.throws(() => pack.build([v], { profile: 'tiny' }), /unknown pack profile/);
   // @ts-expect-error JavaScript callers can pass text in place of a byte view.
@@ -181,6 +186,16 @@ it('gives the same bytes as the native engine, in any order', () => {
       archive.close();
     }
   }
+});
+
+it('refuses names that could not be listed again, before it builds', () => {
+  const slug = '\u0001'.repeat(1_024); // Six times as long in JSON.
+  const rows = Array.from({ length: 12_000 }, (_, i): PackVersion => ({
+    ...versions[0], slug, versionUid: `${i}`, parentVersionUid: null, bytes: new Uint8Array(),
+  }));
+  const before = performance.now();
+  assert.throws(() => pack.build(rows, { maxBytes: 64 * 2 ** 20 }), /listing/);
+  assert.ok(performance.now() - before < 5_000);
 });
 
 it('builds and reads more than the default limit when asked to', () => {
