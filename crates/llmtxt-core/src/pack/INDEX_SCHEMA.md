@@ -6,7 +6,7 @@ Column types use `TEXT`, `INTEGER`, `BIGINT`, and `BLOB` (replace `BLOB` with `B
 
 Three index profiles are supported:
 - **`IndexProfile::Minimal`**: omits `composition` and `version_changes` (rebuilt on demand from pack object recipes).
-- **`IndexProfile::Default`** *(recommended)*: indexes HEAD (latest) versions in `composition` and `ident_refs` plus `version_changes` chunk deltas and Tier-0 `search_index` (`lookup`, `entry`, `outline`, and `backlinks` unchanged; literal search over old versions decodes historical blocks on demand).
+- **`IndexProfile::Default`** *(recommended)*: indexes HEAD (latest) versions in `composition` and `ident_refs` plus `version_changes` chunk deltas and the `search_index` of the blocks that hold HEAD versions (`lookup`, `entry`, `outline`, and `backlinks` unchanged; literal search over old versions decodes historical blocks on demand).
 - **`IndexProfile::Full`**: materializes every historical version in `composition`, `ident_refs`, and `search_index`.
 
 ---

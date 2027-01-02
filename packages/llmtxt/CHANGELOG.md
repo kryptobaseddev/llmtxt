@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `LocalBackend` no longer prints a warning when the optional `@vlcn.io/crsqlite` is not installed. `hasCRR` still tells whether sync is on, and `crsqliteRequired` still makes a missing extension an error. (T925)
 - Package imports defer WebAssembly, Loro, Zod and database drivers until first use. The existing Node.js 24.16 minimum supports `process.getBuiltinModule` and synchronous access to the same ESM dependencies used by dynamic imports.
 - Identity, similarity and the new `llmtxt/hash` subpath work with WebAssembly disabled. In Node, `hashContent` and `hashBlob` use the built-in crypto module, about nine times faster for 1 MB. (T913)
 - `subscribeSection` and `getSectionText` now require an explicit `options.baseUrl` at runtime. A missing or blank address fails before any network request. The hosted service has closed.
