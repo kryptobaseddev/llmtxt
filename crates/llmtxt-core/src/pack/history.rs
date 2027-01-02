@@ -318,8 +318,7 @@ fn repack_from_reader(
 }
 
 /// Pure consolidation function: combines an existing pack (`PackTables`) plus zero or more
-/// [`LooseObject`]s into a newly consolidated [`PackTables`] with heads laid out together
-/// and history grouped by document family.
+/// [`LooseObject`]s into a newly consolidated [`PackTables`], in the layout of `options`.
 ///
 /// Preserves all existing objects, logical manifest aliases, reference graph edges, and
 /// non-internal host metadata. Duplicate bodies and duplicate aliases are stored once.

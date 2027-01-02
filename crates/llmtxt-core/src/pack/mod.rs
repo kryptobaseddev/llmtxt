@@ -9,9 +9,10 @@
 //! - **Pluggable by versioned ASCII id**:
 //!   - Stages: `b64/1`, `zip/1`, `deflate/1`, `chunk/1`, `objref/1`, `ids/1`, `wrt/1`, `derive/1`.
 //!   - Codecs: `zstd/1` (default), `raw/1`, `xz/1` (optional `pack-xz`).
-//! - **History-first layout & pure `repack`**: heads are laid out together in Tier 0 blocks so
-//!   current-version reads decode a bounded number of blocks independent of history length;
-//!   history is grouped by document family in Tier 1 blocks.
+//! - **Two layouts & pure `repack`**: with [`PackLayout::HeadsFirst`] the newest versions lie
+//!   together in Tier 0 blocks, so reading one decodes a bounded number of blocks whatever its
+//!   history, and older versions are grouped by document in Tier 1 blocks. With
+//!   [`PackLayout::Families`] all versions of a document lie together, which is smaller.
 //! - **SQL-portable row model**: [`PackTables`] exposes `blocks`, `objects`, `manifest`,
 //!   `identifiers`, `ref_graph`, `search_index`, `references`, and `meta` for SQLite or Postgres.
 //! - **Read-only `CLEODOC1` importer**: imports Cleo task packs without ever writing that format.

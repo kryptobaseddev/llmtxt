@@ -45,8 +45,8 @@ pub enum PackLayout {
     /// The newest versions of all documents come first, in blocks of their own. Reading one
     /// takes as few blocks as the document is long, whatever its history.
     HeadsFirst,
-    /// All versions of a document lie together. In three public histories the archive was 11
-    /// to 18 percent smaller. The newest version may share its block with old ones, so the
+    /// All versions of a document lie together. In public histories of files with many versions the
+    /// archive was 10 to 18 percent smaller. The newest version may share its block with old ones, so the
     /// first read of it can take longer.
     Families,
 }
