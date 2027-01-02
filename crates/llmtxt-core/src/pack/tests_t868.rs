@@ -966,3 +966,45 @@ fn indexed_search_finds_everything_a_plain_scan_finds() {
         }
     }
 }
+
+#[test]
+fn families_keep_the_versions_of_a_document_together() {
+    let pack = |layout: PackLayout| {
+        let mut options = PackOptions::live();
+        options.layout = layout;
+        options.block_target_bytes = 16 << 10;
+        let mut builder = PackBuilder::new(options);
+        let mut newest = Vec::new();
+        for document in 0..6u8 {
+            let text = unique_lines(9_000 + usize::from(document));
+            let mut parent = None;
+            for version in 0..8u8 {
+                let mut bytes = format!("{document}\n").into_bytes();
+                bytes.extend_from_slice(&text);
+                // Different text in each version, so that it cannot be stored once.
+                bytes.rotate_left(1_000 * usize::from(version) + usize::from(document));
+                let name = version.to_string();
+                let slug = document.to_string();
+                let sha =
+                    builder.add_version("t", slug, &name, parent.replace(name.clone()), "a", bytes);
+                if version == 7 {
+                    newest.push(sha);
+                }
+            }
+        }
+        let (flat, _) = builder.build_flat().expect("build");
+        let mut reader = PackReader::from_flat(&flat).expect("open");
+        let blocks = newest
+            .iter()
+            .map(|sha| reader.object_row(sha).unwrap().block);
+        let last = blocks.max().unwrap();
+        let count = reader.unpack_all(None).expect("exact").len();
+        (last, count, reader.block_count())
+    };
+    let (heads, count, _) = pack(PackLayout::HeadsFirst);
+    let (families, same, blocks) = pack(PackLayout::Families);
+    assert_eq!((count, same), (48, 48));
+    assert!(heads < families, "{heads} {families} of {blocks}");
+    assert_eq!(PackOptions::live().layout, PackLayout::HeadsFirst);
+    assert_eq!(PackOptions::archive().layout, PackLayout::Families);
+}
