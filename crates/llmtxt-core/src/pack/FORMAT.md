@@ -15,7 +15,7 @@ This document specifies the exact on-wire byte layout, portable SQL table layout
 +-------------------------------------------------------------------+
 | Header (12 bytes)                                                 |
 |   magic:   [u8; 8] = "LTXPACK2"                                   |
-|   version: u32 LE  = 2                                            |
+|   version: u32 LE  = 2, or 3 with short addresses (section 2.1)   |
 +-------------------------------------------------------------------+
 | Blocks Section (variable, starts at offset 12)                    |
 |   block[0].data || block[1].data || ... || block[B-1].data        |
@@ -66,7 +66,7 @@ CREATE TABLE blocks (
 
 CREATE TABLE objects (
     id      INTEGER PRIMARY KEY,
-    sha256  BLOB    NOT NULL UNIQUE, -- 32-byte SHA-256 of original object bytes (deduplicated)
+    sha256  BLOB    NOT NULL UNIQUE, -- 32-byte SHA-256 of original object bytes (deduplicated; short in 2.1)
     raw_len INTEGER NOT NULL,
     block   INTEGER NOT NULL,        -- primary block ordinal (0 for external objects)
     start   INTEGER NOT NULL,        -- start offset in block if contiguous single-chunk, else 0
@@ -155,11 +155,25 @@ CREATE TABLE ext_references (
 8. **Reference graph**: kind dictionary + `varint(E)` rows of `(lstr(from_id), lstr(to_id), varint(kind_idx))`.
 9. **Search index**: `varint(G)` rows of `(lstr(scope), varint(group_id), varint(tok_buckets), varint(bg_buckets), varint(q_buckets), u8(q), u8(win), lbytes(tok_plane), lbytes(bg_plane), lbytes(q_plane))`.
 
+### 2.1 Format version 3: short addresses
+
+`PackOptions::short_addresses` writes version 3. Without it every pack is version 2, as above. A reader that knows only version 2 refuses version 3 with `UnsupportedVersion`. Blocks, index and footer are the same. The tables blob differs:
+
+1. It starts with `FF FF FF FF 0F` and one byte `n`, the address length, 4 to 31. In version 2 these bytes would announce 4,294,967,295 chunks, so a version 2 decoder refuses the blob also without the file header. Header and blob have to agree. Then the chunks and the stage dictionary follow as in version 2.
+2. **Objects**: `varint(N)`, the first `n` bytes of each SHA-256 x `N`, all different. Then the different stage lists once, `varint(L)`, `(varint(k), varint(stage_dict_idx) x k)` x `L`, and `varint(list)` x `N`. There are no columns for `raw_len`, `block`, `start` and `len`.
+3. **Chunk recipes**: `0` is an object of one chunk, the one after the last chunk of the object before (the first object: chunk 0). An object without chunks does not count. Anything else is the number of slices and one, then the slices as in version 2.
+4. **Unwrap trees**: `varint(raw_len)` stands between the object number and the tree.
+5. Everything after that is as in version 2. `ext_references` is empty, and a chunk holds no `objref/1`. A manifest row whose body is not in the pack keeps its full SHA-256.
+
+A reader fills in what is missing: `block` is the block of the first chunk, or 0. `start` and `len` are those of the chunk for an object of exactly one chunk that is not unwrapped, else 0. `raw_len` is the sum of `decoded_len`, unless it is stored with an unwrap tree.
+
+The builder takes the smallest `n` from 4 on for which all objects of the pack differ. Rows, lists and search hits then carry the short address with zeros behind it (`PackTables::address_len` tells `n`, and a host that stores the rows itself has to keep it). A read takes the full SHA-256, looks up its first `n` bytes, restores the object and compares the full SHA-256. If that differs, the object asked for is not in the pack. `PackReader::get_listed` takes a listed address and gives the full one with the bytes. A scan compares the `n` stored bytes of each object. Every block and the tables still have their own full SHA-256, so damage is found as in version 2.
+
 ---
 
 ## 3. History Layout & Pure `repack`
 
-The order of the objects is free: a reader needs no knowledge of it. Our writer has two orders. `HeadsFirst` (live profile) is described in 1 and 2. `Families` (archive profile) has no head tier: standalone objects come first, then all versions of each document, newest to oldest, document by document. It is smaller, and reading the newest version costs as much as reading any other.
+The order of the objects is free: a reader needs no knowledge of it. Our writer has three orders. `HeadsFirst` (live profile) is described in 1 and 2. `Families` (archive profile) has no head tier: standalone objects come first, then all versions of each document, newest to oldest, document by document. It is smaller, and reading the newest version costs as much as reading any other. `Sequence` takes the versions as the host added their rows, whatever their document, after the standalone objects. It is meant for many short records that follow each other, and repacking keeps the order.
 
 When documents are added with `(task, slug, version_uid, parent_version_uid)`:
 1. **Tier 0 — Head Blocks (`0..H`)**: All chunks referenced by any current HEAD version (a version with no child in its `(task, slug)` family) or standalone unmanifested object are interned and packed first, ending on a clean block boundary. Reading a current version therefore decodes `O(ceil(doc_size / block_target_bytes))` blocks — strictly bounded and independent of history length (1 block for a 100 KB document after 1, 100, or 1,000 saves).
@@ -177,7 +191,7 @@ When documents are added with `(task, slug, version_uid, parent_version_uid)`:
 - `ReadOutcome::Incomplete(String)`: unknown stage id, unknown codec id, or truncated input.
 - `ReadOutcome::ExternalNeeded { kind, reason }`: object (or borrowed chunk) requires an external `Source` that was not provided or could not supply the blob.
 
-`read_range(sha256, start, len, source, limits)` skips non-overlapping chunks via `ChunkLoc.decoded_len` without decompressing untouched blocks, verifying the SHA-256 of every touched block.
+`read_range(sha256, start, len, source, limits)` skips non-overlapping chunks via `ChunkLoc.decoded_len` without decompressing untouched blocks, verifying the SHA-256 of every touched block. In a pack with short addresses it restores the whole object, because only that confirms the address.
 
 ---
 

@@ -129,6 +129,7 @@ it('refuses xz/1 at open even with a valid index digest', () => {
 
 const LIVE_DIGEST = '11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19';
 const ARCHIVE_DIGEST = 'a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992';
+const SHORT_DIGEST = 'd5dc45bffcdedb79cdd0d44e045322743b553604f8303f51dd52976ee7614c13';
 
 it('rejects duplicate keys and oversized or ill-typed versions before building', () => {
   const v = versions[0];
@@ -149,6 +150,13 @@ it('rejects duplicate keys and oversized or ill-typed versions before building',
   assert.throws(() => pack.build([v], 'archive'), /expected options/);
   // @ts-expect-error There are two profiles.
   assert.throws(() => pack.build([v], { profile: 'tiny' }), /unknown pack profile/);
+  // @ts-expect-error There are two orders.
+  assert.throws(() => pack.build([v], { order: 'random' }), /unknown pack order/);
+  // @ts-expect-error JavaScript callers can pass any value.
+  assert.throws(() => pack.build([v], { shortAddresses: 1 }), /shortAddresses/);
+  for (const blockBytes of [0, 4_095, 4_096.5, NaN, 16 * 2 ** 20 + 1]) {
+    assert.throws(() => pack.build([v], { blockBytes }), /blockBytes/);
+  }
   // @ts-expect-error JavaScript callers can pass text in place of a byte view.
   assert.throws(() => pack.build([{ ...v, bytes: 'not bytes' }]), /Uint8Array/);
 });
@@ -184,6 +192,50 @@ it('gives the same bytes as the native engine, in any order', () => {
       const archive = pack.open(data);
       archive.verify();
       archive.close();
+    }
+  }
+});
+
+it('gives the same bytes as the native engine with all other options', () => {
+  const options = { shortAddresses: true, order: 'sequence', blockBytes: 64 * 2 ** 10 } as const;
+  const rows = fixedInput();
+  const data = pack.build(rows, options);
+  assert.equal(createHash('sha256').update(data).digest('hex'), SHORT_DIGEST);
+  assert.notDeepEqual(pack.build([...rows].reverse(), options), data);
+});
+
+it('lists, reads, searches and verifies a pack with short addresses', async () => {
+  await web.init(readFileSync(new URL(import.meta.resolve('llmtxt/pack/web.wasm'))));
+  for (const [writer, reader] of [[pack, web], [web, pack]] as const) {
+    const data = writer.build(versions, { shortAddresses: true });
+    assert.ok(data.length < writer.build(versions).length);
+    const full = reader.open(writer.build(versions));
+    const short = reader.open(data);
+    try {
+      short.verify();
+      const entries = full.list();
+      const unknown = entries.map(entry => ({ ...entry, sha256: null }));
+      assert.deepEqual(full.list({ fullAddresses: true }), entries);
+      assert.deepEqual(short.list(), unknown);
+      assert.deepEqual(short.list({ fullAddresses: true }), entries);
+      assert.deepEqual(short.search(new Uint8Array()), unknown);
+      assert.deepEqual(
+        short.search(encode('東京 🌊')),
+        full.search(encode('東京 🌊')).map(entry => ({ ...entry, sha256: null })),
+      );
+      for (const version of versions) assert.deepEqual(short.read(version), version.bytes);
+      assert.throws(() => short.read({ ...doc, versionUid: 'missing' }), /version not found/);
+    } finally {
+      full.close();
+      short.close();
+    }
+    data[12] ^= 1; // First compressed block.
+    const damaged = reader.open(data);
+    try {
+      assert.throws(() => damaged.verify(), /codec failed|digest mismatch/);
+      assert.throws(() => damaged.list({ fullAddresses: true }), /codec failed|digest mismatch/);
+    } finally {
+      damaged.close();
     }
   }
 });

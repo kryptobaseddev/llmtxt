@@ -26,19 +26,27 @@ export interface PackEntry extends VersionKey {
   mime: string;
   /** Uncompressed length in bytes. */
   byteSize: number;
-  /** Lowercase hex digest of the original bytes. */
-  sha256: string;
+  /**
+   * Lowercase hex digest of the original bytes, all 64 digits. Null in a pack with short
+   * addresses, which does not hold it: see `list({ fullAddresses: true })`.
+   */
+  sha256: string | null;
   /** Whether the version is archived. */
   cold: boolean;
 }
 
-/** An open, read-only LTXP v2 pack. Call close() when finished. */
+/** An open, read-only LTXP pack. Call close() when finished. */
 export interface Pack {
-  /** List all versions, including archived ones, without decoding blocks. */
-  list(): PackEntry[];
+  /**
+   * List all versions, including archived ones, without decoding blocks.
+   *
+   * With `fullAddresses` no `sha256` is null. In a pack with short addresses that restores
+   * every object once, at the cost and with the limits of verify().
+   */
+  list(options?: { fullAddresses?: boolean }): PackEntry[];
   /** Restore one exact version. Throws for missing versions or failed integrity checks. */
   read(version: VersionKey): Uint8Array;
-  /** Indexed, case-sensitive byte substring search. Up to 64 KiB. Empty matches every version. */
+  /** Indexed, case-sensitive byte substring search. Up to 64 KiB. Empty matches every version. `sha256` is null in a pack with short addresses. */
   search(literal: Uint8Array): PackEntry[];
   /** Verify every object one at a time. Throws on corruption or a missing external source. */
   verify(): void;
@@ -59,6 +67,27 @@ export interface PackBuildOptions {
    */
   profile?: 'live' | 'archive';
   /**
+   * `'history'` (default) groups the versions of each document, as `profile` says.
+   * `'sequence'` keeps them in the order of the array, whatever their document. That is
+   * smaller for many short records that follow each other, such as mail or logs, and another
+   * order of the array then gives other bytes.
+   */
+  order?: 'history' | 'sequence';
+  /**
+   * Store only the first bytes of each SHA-256, as many as tell the objects of the pack
+   * apart. Saves about 30 bytes for each different body. list() and search() then give
+   * `sha256: null`. Every object is still checked when it is read: the blocks by their full
+   * SHA-256, the object by the stored bytes. Readers from before this option refuse such a
+   * pack. Default false.
+   */
+  shortAddresses?: boolean;
+  /**
+   * Most bytes of one block before compression, 4 KiB to 16 MiB. A read decompresses whole
+   * blocks, so smaller ones read faster and compress less. The default follows `profile`.
+   * A build throws when one version would need more than 64 blocks.
+   */
+  blockBytes?: number;
+  /**
    * Most bytes to accept, bodies and names together, before deduplication. 16 MiB by
    * default, 512 MiB at most. The call blocks JavaScript and needs several times the
    * content as memory, which the process keeps afterwards. Raise it for your own content
@@ -70,6 +99,8 @@ export interface PackBuildOptions {
 const DEFAULT_BUILD_BYTES = 16 * 2 ** 20;
 const MAX_BUILD_BYTES = 512 * 2 ** 20;
 const MAX_VERSIONS = 262_144;
+const MIN_BLOCK_BYTES = 4 * 2 ** 10;
+const MAX_BLOCK_BYTES = 16 * 2 ** 20;
 
 /** The synchronous API shared by Node and browser builds. */
 export interface PackApi {
@@ -77,9 +108,9 @@ export interface PackApi {
    * Build a zstd/1 pack with up to 262,144 versions and, unless `maxBytes` says otherwise,
    * 16 MiB of bodies and names. What it returns can be opened and listed: it throws when the
    * pack would exceed 128 MiB or the listing 64 MiB. Duplicate (task, slug, versionUid) keys throw. The same versions
-   * and options give the same bytes, in any order.
+   * and options give the same bytes, in any order unless `order` is `'sequence'`.
    *
-   * @throws RangeError for more versions, or a `maxBytes` that is no whole number up to 512 MiB.
+   * @throws RangeError for more versions, or a `maxBytes` or `blockBytes` out of range.
    */
   build(versions: readonly PackVersion[], options?: PackBuildOptions): Uint8Array;
   /**
@@ -122,7 +153,10 @@ export function createPack(wasm: () => Bindings): PackApi {
     build(versions, options = {}) {
       const { pack_build } = wasm();
       if (typeof options !== 'object' || options === null) throw new TypeError('expected options');
-      const { profile = 'live', maxBytes = DEFAULT_BUILD_BYTES } = options;
+      const {
+        profile = 'live', order = 'history', shortAddresses = false,
+        maxBytes = DEFAULT_BUILD_BYTES, blockBytes,
+      } = options;
       if (!Array.isArray(versions)) throw new TypeError('expected an array of pack versions');
       // Bound the temporary array before mapping the input for Rust.
       if (versions.length > MAX_VERSIONS) throw new RangeError('too many pack versions');
@@ -130,10 +164,18 @@ export function createPack(wasm: () => Bindings): PackApi {
         throw new RangeError('maxBytes must be a whole number up to 512 MiB');
       }
       if (profile !== 'live' && profile !== 'archive') throw new TypeError('unknown pack profile');
+      if (order !== 'history' && order !== 'sequence') throw new TypeError('unknown pack order');
+      if (typeof shortAddresses !== 'boolean') throw new TypeError('shortAddresses must be a boolean');
+      if (blockBytes !== undefined
+        && (!Number.isInteger(blockBytes) || blockBytes < MIN_BLOCK_BYTES || blockBytes > MAX_BLOCK_BYTES)) {
+        throw new RangeError('blockBytes must be a whole number from 4 KiB to 16 MiB');
+      }
       const rows = versions.map(({ task, slug, versionUid, parentVersionUid, mime, bytes }) => ({
         task, slug, versionUid, parentVersionUid, mime, bytes: byteView(bytes),
       }));
-      return pack_build(rows, maxBytes, profile === 'archive');
+      return pack_build(
+        rows, maxBytes, profile === 'archive', order === 'sequence', shortAddresses, blockBytes,
+      );
     },
     open(data) {
       const { PackArchive } = wasm();
@@ -143,7 +185,8 @@ export function createPack(wasm: () => Bindings): PackApi {
         return reader;
       }
       return {
-        list: () => JSON.parse(current().list()) as PackEntry[],
+        list: ({ fullAddresses = false } = {}) =>
+          JSON.parse(current().list(fullAddresses)) as PackEntry[],
         read: (version) => current().read(version),
         search: (literal) => JSON.parse(current().search(byteView(literal))) as PackEntry[],
         verify: () => current().verify(),

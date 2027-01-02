@@ -49,6 +49,10 @@ pub enum PackLayout {
     /// to 18 percent smaller. The newest version may share its block with old ones, so the
     /// first read of it can take longer.
     Families,
+    /// The versions lie in the order in which their manifest rows were added, whatever their
+    /// document, after the objects without a row. For many short records that follow each
+    /// other, such as mail or logs. Unlike the other two it depends on the order of the input.
+    Sequence,
 }
 
 /// Configuration options for [`PackBuilder`].
@@ -84,6 +88,16 @@ pub struct PackOptions {
     /// Optionally build and embed a pack-digest-bound compact [`IndexWeb`] under
     /// `meta["index_web/1"]` at build time (default: `None`).
     pub embed_index_web: Option<IndexProfile>,
+    /// Store only as many bytes of each address (SHA-256) as tell the objects of this pack
+    /// apart, 4 at least, and no place that follows from another table (default: `false`).
+    /// For many short records, where the addresses take a large part of the pack.
+    ///
+    /// Every read still compares the full SHA-256 that the caller asks for. Lists, manifest
+    /// rows and search hits then carry short addresses, see
+    /// [`crate::pack::PackReader::get_listed`]. Earlier readers refuse such a pack with
+    /// [`PackError::UnsupportedVersion`]. `enable_objref` has no effect with it, and external
+    /// objects and `embed_index_web` give [`PackError::Unsupported`].
+    pub short_addresses: bool,
     /// Safety limits enforced during pack-time verification.
     pub limits: Limits,
 }
@@ -112,6 +126,7 @@ impl PackOptions {
             external_groups: 32,
             external_search: SearchIndexConfig::compact(),
             embed_index_web: None,
+            short_addresses: false,
             limits: Limits::default(),
         }
     }
@@ -137,6 +152,7 @@ impl PackOptions {
             external_groups: 32,
             external_search: SearchIndexConfig::compact(),
             embed_index_web: None,
+            short_addresses: false,
             limits: Limits::default(),
         }
     }
@@ -387,6 +403,15 @@ impl PackBuilder {
             }
         }
 
+        let short = self.options.short_addresses;
+        if short && (!ext_objs.is_empty() || self.options.embed_index_web.is_some()) {
+            return Err(PackError::Unsupported(
+                "short addresses with external objects or an index web",
+            ));
+        }
+        // Decoding a back-reference needs the full address of the other object.
+        let enable_objref = self.options.enable_objref && !short;
+
         // Canonicalize manifest & ref_graph deterministically
         let mut manifest = self.manifest.clone();
         manifest.sort();
@@ -399,6 +424,7 @@ impl PackBuilder {
         // - heads first: newest versions and standalone objects, then the older versions of
         //   each document, newest to oldest
         // - families: standalone objects, then all versions of each document
+        // - sequence: standalone objects, then the versions as their rows were added
         // - Table order: families contiguous newest-to-oldest for compact slice_chunks encoding
         let raw_pack_shas: Vec<[u8; 32]> = raw_pack_objs.iter().map(|o| o.sha256).collect();
         let raw_pack_bodies: Vec<&[u8]> =
@@ -406,7 +432,10 @@ impl PackBuilder {
         let history_plan = plan_history_layout(
             &raw_pack_shas,
             &raw_pack_bodies,
-            &manifest,
+            match self.options.layout {
+                PackLayout::Sequence => &self.manifest,
+                PackLayout::HeadsFirst | PackLayout::Families => &manifest,
+            },
             self.options.layout,
         );
 
@@ -587,12 +616,12 @@ impl PackBuilder {
         let raw_chunk_lens: Vec<u32> = dedup.chunks.iter().map(|c| c.len() as u32).collect();
 
         // 4. Stage 3 & 4 (`objref/1` + `ids/1`) + Stage 5 (`wrt/1`) with pack-time inverse verification!
-        let use_ident_layer = self.options.enable_ids || self.options.enable_objref;
+        let use_ident_layer = self.options.enable_ids || enable_objref;
         let mut ident_dict = if use_ident_layer {
             Some(IdentDict::build(
                 &all_shas,
                 &dedup.chunks,
-                self.options.enable_objref,
+                enable_objref,
                 self.options.enable_ids,
             ))
         } else {
@@ -606,7 +635,7 @@ impl PackBuilder {
         if let Some(ref idict) = ident_dict {
             for (cid, raw_c) in dedup.chunks.iter().enumerate() {
                 let (enc, uo, ui) =
-                    idict.encode_chunk(raw_c, self.options.enable_objref, self.options.enable_ids);
+                    idict.encode_chunk(raw_c, enable_objref, self.options.enable_ids);
                 // Pack-time self-verification invariant!
                 match idict.decode_chunk(&enc, &self.options.limits) {
                     Ok(dec) if dec == *raw_c => {
@@ -900,7 +929,8 @@ impl PackBuilder {
 
         // Assemble meta key-value pairs
         let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
-        meta.push(("format".to_string(), b"ltxp/2".to_vec()));
+        let format = if short { b"ltxp/3" } else { b"ltxp/2" };
+        meta.push(("format".to_string(), format.to_vec()));
         meta.push((
             "meta_codec".to_string(),
             self.options.meta_codec.as_bytes().to_vec(),
@@ -940,7 +970,11 @@ impl PackBuilder {
             search_index,
             references,
             meta,
+            address_len: 32,
         };
+        if short {
+            tables.shorten_addresses();
+        }
         if let Some(profile) = self.options.embed_index_web {
             let web = IndexWeb::rebuild_with_options(
                 &tables,

@@ -8,14 +8,16 @@ use crate::pack::chunk::ChunkRef;
 use crate::pack::error::{AllocBudget, Limits, PackError, ReadOutcome, sha256_bytes};
 use crate::pack::ids::{IdentDict, IdentifierRow};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
-use crate::pack::reader::PackReader;
+use crate::pack::reader::{PackReader, VerifiedObject};
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
 use crate::pack::stage::Source;
 use crate::pack::tables::ObjectRow;
 use std::collections::HashSet;
 
 impl PackReader {
-    /// Return all logical manifest rows without decompressing any block.
+    /// Return all logical manifest rows without decompressing any block. In a pack with
+    /// [short addresses](Self::has_short_addresses) their `sha256` is one, as in
+    /// [`Self::find_manifest`] and [`Self::find_version`]. [`Self::get_listed`] reads such a row.
     pub fn list_manifest(&self) -> &[ManifestRow] {
         &self.manifest
     }
@@ -60,12 +62,12 @@ impl PackReader {
         source: Option<&dyn Source>,
         limits: &Limits,
     ) -> ReadOutcome {
-        let Some(&idx) = self.sha_to_obj.get(sha256) else {
+        let Some(idx) = self.find(sha256) else {
             return ReadOutcome::Absent;
         };
         let mut budget =
             AllocBudget::new(self.limits.max_decode_bytes.min(limits.max_decode_bytes));
-        match self.reconstruct_object_bounded(idx, source, limits, &mut budget) {
+        match self.restore_asked(idx, sha256, source, limits, &mut budget) {
             Ok(bytes) => ReadOutcome::Found(bytes),
             Err(e) => ReadOutcome::from_error(e),
         }
@@ -75,7 +77,8 @@ impl PackReader {
     ///
     /// For chunked objects without an unwrap tree, skips all chunks outside `[start..end)`
     /// using `ChunkLoc.decoded_len` so untouched blocks are NEVER decompressed. Every touched
-    /// block is SHA-256 verified before slicing.
+    /// block is SHA-256 verified before slicing. In a pack with short addresses the whole object
+    /// is restored, because only that confirms the address.
     pub fn read_range(
         &mut self,
         sha256: &[u8; 32],
@@ -87,11 +90,20 @@ impl PackReader {
         if len > limits.max_object_len {
             return ReadOutcome::Corrupt("requested range exceeds max_object_len".to_string());
         }
-        let Some(&idx) = self.sha_to_obj.get(sha256) else {
+        let Some(idx) = self.find(sha256) else {
             return ReadOutcome::Absent;
         };
         let mut budget =
             AllocBudget::new(self.limits.max_decode_bytes.min(limits.max_decode_bytes));
+        if self.has_short_addresses() {
+            return match self.restore_asked(idx, sha256, source, limits, &mut budget) {
+                Ok(full) => {
+                    let end = start.saturating_add(len).min(full.len());
+                    ReadOutcome::Found(full[start.min(end)..end].to_vec())
+                }
+                Err(e) => ReadOutcome::from_error(e),
+            };
+        }
         match self.read_range_inner(idx, start, len, source, limits, &mut budget) {
             Ok(bytes) => ReadOutcome::Found(bytes),
             Err(e) => ReadOutcome::from_error(e),
@@ -239,6 +251,24 @@ impl PackReader {
         self.reconstruct_row_bounded(&obj, source, limits, budget)
     }
 
+    /// Restore an object and compare the full SHA-256 that was asked for. With short addresses
+    /// another object can share the stored bytes of it, and then the one asked for is not here.
+    pub(crate) fn restore_asked(
+        &mut self,
+        idx: usize,
+        sha256: &[u8; 32],
+        source: Option<&dyn Source>,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<u8>, PackError> {
+        let obj = self.load_object_row(idx, limits, budget)?;
+        let (actual, bytes) = self.restore_row(&obj, source, limits, budget)?;
+        if actual != *sha256 {
+            return Err(PackError::ObjectNotFound(*sha256));
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn reconstruct_row_bounded(
         &mut self,
         obj: &ObjectRow,
@@ -246,6 +276,18 @@ impl PackReader {
         limits: &Limits,
         budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, PackError> {
+        self.restore_row(obj, source, limits, budget)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Restore an object with its full SHA-256, after comparing that with the stored address.
+    pub(crate) fn restore_row(
+        &mut self,
+        obj: &ObjectRow,
+        source: Option<&dyn Source>,
+        limits: &Limits,
+        budget: &mut AllocBudget,
+    ) -> Result<VerifiedObject, PackError> {
         if (obj.raw_len as usize) > limits.max_object_len {
             return Err(PackError::AllocationLimitExceeded("object raw_len"));
         }
@@ -267,7 +309,7 @@ impl PackReader {
                     actual,
                 });
             }
-            return Ok(bytes);
+            return Ok((actual, bytes));
         }
 
         let mut needed_ext = Vec::new();
@@ -346,13 +388,13 @@ impl PackReader {
         };
 
         let actual = sha256_bytes(&restored);
-        if actual != obj.sha256 {
+        if self.listed(&actual) != obj.sha256 {
             return Err(PackError::ObjectDigestMismatch {
                 expected: obj.sha256,
                 actual,
             });
         }
-        Ok(restored)
+        Ok((actual, restored))
     }
 
     /// Rebuild the optional `search_index` SQL table rows directly from this pack.
@@ -426,10 +468,12 @@ impl PackReader {
             },
         )?;
 
-        let mut dict = IdentDict::build(&all_shas, &docs, true, true);
+        // As in the builder: no back-references in a pack with short addresses.
+        let objref = !self.has_short_addresses();
+        let mut dict = IdentDict::build(&all_shas, &docs, objref, true);
         let mut encoded = Vec::with_capacity(docs.len());
         for d in &docs {
-            let (enc, _, _) = dict.encode_chunk(d, true, true);
+            let (enc, _, _) = dict.encode_chunk(d, objref, true);
             encoded.push(enc);
         }
         dict.record_block_masks(&encoded, &doc_masks);
@@ -456,11 +500,20 @@ impl PackReader {
     }
 
     /// Built-in reference graph rebuilder extracting cross-object 64-hex SHA-256 mentions.
+    /// With short addresses it reads the pack twice, first for the full ones.
     pub fn rebuild_sha256_ref_graph(
         &mut self,
         source: Option<&dyn Source>,
     ) -> Result<Vec<RefEdgeRow>, PackError> {
-        let known: HashSet<[u8; 32]> = self.list_objects().into_iter().collect();
+        let mut known: HashSet<[u8; 32]> = HashSet::new();
+        if self.has_short_addresses() {
+            self.for_each_object(source, |sha, _| {
+                known.insert(sha);
+                Ok(())
+            })?;
+        } else {
+            known.extend(self.list_objects());
+        }
         self.rebuild_ref_graph(source, |from_sha, bytes| {
             let mut out = Vec::new();
             let from_hex = hex::encode(from_sha);

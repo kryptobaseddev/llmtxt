@@ -17,8 +17,8 @@ use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::VocabFreeHybridIndex;
 use crate::pack::stage::{STAGE_DERIVE_1, Source, StageRegistry};
 use crate::pack::tables::{
-    BlockMeta, BlockRow, ChunkLoc, OBJECT_PAGE_SIZE, ObjectRow, PackByteSource, PackTables,
-    PagedObjectTable, ReferenceRow, parse_flat_source,
+    BlockMeta, BlockRow, ChunkLoc, FULL_ADDRESS_LEN, OBJECT_PAGE_SIZE, ObjectRow, PackByteSource,
+    PackTables, PagedObjectTable, ReferenceRow, parse_flat_source, shorten,
 };
 use crate::pack::wrt::WrtDict;
 use memchr::memmem::Finder;
@@ -145,7 +145,10 @@ pub struct PackReader {
     pub(crate) codecs: CodecRegistry,
     pub(crate) stages: StageRegistry,
     pub(crate) limits: Limits,
+    /// By the address as listed, see `listed`.
     pub(crate) sha_to_obj: HashMap<[u8; 32], usize>,
+    /// Stored bytes of each address, 32 unless the pack has short ones.
+    pub(crate) address_len: usize,
     pub(crate) obj_to_ref: HashMap<u32, usize>,
     pub(crate) ext_groups: Vec<Vec<usize>>,
     pub(crate) ident_dict: Option<IdentDict>,
@@ -235,8 +238,10 @@ impl PackReader {
             source,
             metas: parsed.blocks,
         };
+        let address_len = parsed.objects.address_len;
         let objects = ObjectTableBackend::Paged(parsed.objects);
         Self::assemble(
+            address_len,
             parsed.pack_digest,
             blocks,
             parsed.chunks,
@@ -296,13 +301,25 @@ impl PackReader {
             }
         }
 
+        let short = tables.short_len();
+        let address_len = short.unwrap_or(FULL_ADDRESS_LEN);
+        if short.is_some() && !tables.references.is_empty() {
+            return Err(PackError::CorruptData(
+                "external objects in a pack with short addresses".into(),
+            ));
+        }
         let num_blocks = tables.blocks.len().max(1);
         let mut sha_to_obj = HashMap::with_capacity(tables.objects.len());
         for (i, o) in tables.objects.iter().enumerate() {
             if o.slice_chunks.len() > limits.max_slices_per_object {
                 return Err(PackError::AllocationLimitExceeded("slices per object"));
             }
-            sha_to_obj.insert(o.sha256, i);
+            let double = sha_to_obj.insert(o.sha256, i).is_some();
+            if short.is_some() && (double || shorten(&o.sha256, address_len) != o.sha256) {
+                return Err(PackError::CorruptData(
+                    "address is not short or not unique".into(),
+                ));
+            }
             if !o.stages.iter().any(|s| s == STAGE_DERIVE_1) && (o.block as usize) >= num_blocks {
                 return Err(PackError::OutOfRangeOrdinal("object primary block"));
             }
@@ -328,6 +345,7 @@ impl PackReader {
 
         let pack_digest = crate::pack::index_web::pack_digest(&tables);
         Self::assemble(
+            address_len,
             pack_digest,
             BlockBackend::InMemory(tables.blocks),
             tables.chunks,
@@ -347,6 +365,7 @@ impl PackReader {
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(
+        address_len: usize,
         pack_digest: [u8; 32],
         blocks: BlockBackend,
         chunks: Vec<ChunkLoc>,
@@ -395,7 +414,12 @@ impl PackReader {
         };
 
         let ident_dict = if has_ident_encoding || !identifiers.is_empty() {
-            let all_shas = objects.list_shas();
+            // A back-reference (`objref/1`) needs full addresses. Without them it is an error.
+            let all_shas = if address_len < FULL_ADDRESS_LEN {
+                Vec::new()
+            } else {
+                objects.list_shas()
+            };
             Some(IdentDict::from_rows(&identifiers, &all_shas, &limits)?)
         } else {
             None
@@ -448,6 +472,7 @@ impl PackReader {
             stages,
             limits,
             sha_to_obj,
+            address_len,
             obj_to_ref,
             ext_groups,
             ident_dict,
@@ -481,7 +506,31 @@ impl PackReader {
         self.blocks.len()
     }
 
-    /// Return the metadata/recipe [`ObjectRow`] for `sha256` (paged on demand for flat packs).
+    /// Whether this pack stores short addresses ([`crate::pack::PackOptions::short_addresses`]).
+    ///
+    /// Then [`Self::list_objects`], the manifest rows, [`Self::search`] and [`Self::object_row`]
+    /// carry the *listed* address: the first bytes of the SHA-256, then zeros. It names an object
+    /// of this pack only and is no SHA-256. [`Self::get_listed`] takes it and gives the full one.
+    /// Everything else takes and gives full addresses, which `get`, `get_many`, `read` and
+    /// `read_range` compare in full: a listed address is not found there.
+    pub fn has_short_addresses(&self) -> bool {
+        self.address_len < FULL_ADDRESS_LEN
+    }
+
+    /// The address of this SHA-256 as this pack lists it.
+    pub(crate) fn listed(&self, sha256: &[u8; 32]) -> [u8; 32] {
+        shorten(sha256, self.address_len)
+    }
+
+    /// The object whose stored address fits this SHA-256. With short addresses it can be
+    /// another one, so the caller has to compare the restored object.
+    pub(crate) fn find(&self, sha256: &[u8; 32]) -> Option<usize> {
+        self.sha_to_obj.get(&self.listed(sha256)).copied()
+    }
+
+    /// Return the metadata/recipe [`ObjectRow`] for an address as this pack lists it (paged on
+    /// demand for flat packs). In a pack with short addresses a full one is not found here,
+    /// because only restoring the object could confirm it.
     pub fn object_row(&mut self, sha256: &[u8; 32]) -> Result<ObjectRow, PackError> {
         let idx = *self
             .sha_to_obj
@@ -491,7 +540,8 @@ impl PackReader {
         self.load_object_row(idx, &lim, &mut AllocBudget::new(lim.max_decode_bytes))
     }
 
-    /// Return all object SHA-256 digests in deterministic ordinal order.
+    /// Return the addresses of all objects in deterministic ordinal order: their SHA-256, or
+    /// short addresses if the pack [has them](Self::has_short_addresses).
     pub fn list_objects(&self) -> Vec<[u8; 32]> {
         self.objects.list_shas()
     }
@@ -595,7 +645,7 @@ impl PackReader {
             return Ok(Arc::clone(rows));
         }
         let (rows_vec, est_bytes) = match &self.objects {
-            ObjectTableBackend::Paged(paged) => paged.decode_page(page_id, limits)?,
+            ObjectTableBackend::Paged(paged) => paged.decode_page(page_id, &self.chunks, limits)?,
             ObjectTableBackend::InMemory(_) => {
                 return Err(PackError::OutOfRangeOrdinal("object page"));
             }
@@ -619,13 +669,30 @@ impl PackReader {
         sha256: &[u8; 32],
         source: Option<&dyn Source>,
     ) -> Result<Vec<u8>, PackError> {
-        let idx = *self
-            .sha_to_obj
-            .get(sha256)
+        let idx = self
+            .find(sha256)
             .ok_or(PackError::ObjectNotFound(*sha256))?;
         let lim = self.limits;
         let mut budget = AllocBudget::new(lim.max_decode_bytes);
-        self.reconstruct_object_bounded(idx, source, &lim, &mut budget)
+        self.restore_asked(idx, sha256, source, &lim, &mut budget)
+    }
+
+    /// Restore an object by its address as this pack lists it ([`Self::list_objects`], manifest
+    /// rows, search hits), and give its full SHA-256 with the bytes. In a pack with full
+    /// addresses this is [`Self::get`].
+    pub fn get_listed(
+        &mut self,
+        address: &[u8; 32],
+        source: Option<&dyn Source>,
+    ) -> Result<VerifiedObject, PackError> {
+        let idx = *self
+            .sha_to_obj
+            .get(address)
+            .ok_or(PackError::ObjectNotFound(*address))?;
+        let lim = self.limits;
+        let mut budget = AllocBudget::new(lim.max_decode_bytes);
+        let row = self.load_object_row(idx, &lim, &mut budget)?;
+        self.restore_row(&row, source, &lim, &mut budget)
     }
 
     /// Retrieve and SHA-256-verify multiple objects, batching external source fetches.
@@ -639,10 +706,7 @@ impl PackReader {
         let mut obj_idxs = Vec::with_capacity(shas.len());
         let mut needed_ext: Vec<usize> = Vec::new();
         for sha in shas {
-            let idx = *self
-                .sha_to_obj
-                .get(sha)
-                .ok_or(PackError::ObjectNotFound(*sha))?;
+            let idx = self.find(sha).ok_or(PackError::ObjectNotFound(*sha))?;
             obj_idxs.push(idx);
             self.collect_needed_externals(idx, &mut needed_ext)?;
         }
@@ -651,7 +715,7 @@ impl PackReader {
         }
         let mut out = Vec::with_capacity(shas.len());
         for (sha, idx) in shas.iter().zip(obj_idxs) {
-            let bytes = self.reconstruct_object_bounded(idx, source, &lim, &mut budget)?;
+            let bytes = self.restore_asked(idx, sha, source, &lim, &mut budget)?;
             out.push((*sha, bytes));
         }
         Ok(out)
@@ -767,7 +831,8 @@ impl PackReader {
         Ok(())
     }
 
-    /// Stream and SHA-256-verify every object in the pack one at a time in bounded memory.
+    /// Stream and SHA-256-verify every object in the pack one at a time in bounded memory,
+    /// with its full SHA-256, also in a pack with short addresses.
     /// The order follows the blocks, not the object ordinals.
     pub fn for_each_object<F>(
         &mut self,
@@ -789,13 +854,13 @@ impl PackReader {
             &mut budget,
             |_, _| true,
             |reader, _, row, budget| {
-                let bytes = reader.reconstruct_row_bounded(&row, source, &lim, budget)?;
-                f(row.sha256, bytes)
+                let (sha, bytes) = reader.restore_row(&row, source, &lim, budget)?;
+                f(sha, bytes)
             },
         )
     }
 
-    /// Unpack and SHA-256-verify every object in the pack, in ordinal order.
+    /// Unpack and SHA-256-verify every object in the pack, in ordinal order, with full addresses.
     pub fn unpack_all(
         &mut self,
         source: Option<&dyn Source>,
@@ -805,11 +870,12 @@ impl PackReader {
             out.push((sha, bytes));
             Ok(())
         })?;
-        out.sort_by_key(|(sha, _)| self.sha_to_obj.get(sha).copied());
+        out.sort_by_key(|(sha, _)| self.find(sha));
         Ok(out)
     }
 
-    /// Exact literal substring search across ALL objects (both packed and external).
+    /// Exact literal substring search across ALL objects (both packed and external). Gives
+    /// addresses as [`Self::list_objects`] does.
     pub fn search(
         &mut self,
         literal: &[u8],

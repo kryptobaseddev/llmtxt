@@ -46,6 +46,8 @@ mod tests_security;
 mod tests_t868;
 #[cfg(test)]
 mod tests_t875;
+#[cfg(test)]
+mod tests_t926;
 
 pub use atlas::{
     AddressReadResult, CorpusMapDocLine, CorpusMapResult, EntryMapResult, EntryPointLine,
@@ -82,5 +84,5 @@ pub use stage::{
 };
 pub use tables::{
     BlockRow, ChunkLoc, FLAT_FOOTER_LEN, FLAT_FOOTER_MAGIC, FLAT_HEADER_MAGIC, FORMAT_VERSION,
-    ObjectRow, PackByteSource, PackTables, ReferenceRow,
+    FORMAT_VERSION_SHORT, ObjectRow, PackByteSource, PackTables, ReferenceRow,
 };

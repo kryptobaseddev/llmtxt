@@ -25,7 +25,9 @@ pub struct ManifestRow {
     pub parent_version_uid: Option<String>,
     /// MIME media type (e.g. `"text/markdown"`, `"application/json"`), interned across rows.
     pub mime: SharedStr,
-    /// 32-byte SHA-256 of the body bytes referenced by this alias.
+    /// 32-byte SHA-256 of the body bytes referenced by this alias. Give the builder the full
+    /// one. A pack with [short addresses](crate::pack::PackOptions::short_addresses) lists only
+    /// its first bytes, then zeros.
     pub sha256: [u8; 32],
     /// Exact byte length of the referenced body.
     pub byte_size: u64,

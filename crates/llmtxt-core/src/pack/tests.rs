@@ -34,7 +34,7 @@ impl Source for FakeSource {
 }
 
 /// Build a minimal valid ZIP archive containing one or more DEFLATE-compressed entries.
-fn build_synthetic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn build_synthetic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = Vec::new();
     let mut cd = Vec::new();
 
@@ -343,8 +343,15 @@ fn deterministic_output_independent_of_insertion_order() {
 
 #[test]
 fn corruption_every_prefix_truncation_and_bitflips() {
+    for short_addresses in [false, true] {
+        corruption_of_every_part(short_addresses);
+    }
+}
+
+fn corruption_of_every_part(short_addresses: bool) {
     let mut opts = PackOptions::live();
     opts.pack_search = SearchIndexConfig::disabled(); // keep pack small for exhaustive prefix test
+    opts.short_addresses = short_addresses;
     let mut b = PackBuilder::new(opts);
     let s1 = b.add_object(b"Synthetic document alpha for corruption testing.".to_vec());
     let s2 = b.add_object(b"Synthetic document beta with shared prefix alpha.".to_vec());
@@ -371,10 +378,20 @@ fn corruption_every_prefix_truncation_and_bitflips() {
 
     // 3. Bad version
     let mut bad_ver = flat.clone();
-    bad_ver[8] ^= 0x01;
+    bad_ver[8] ^= 0x04;
     assert!(matches!(
         PackReader::from_flat(&bad_ver),
         Err(PackError::UnsupportedVersion(_))
+    ));
+    // Version 2 and 3 differ by one bit, but the tables do not fit the other one.
+    bad_ver[8] = flat[8] ^ 0x01;
+    assert!(matches!(
+        PackReader::from_flat(&bad_ver),
+        Err(PackError::CorruptData(_))
+    ));
+    assert!(matches!(
+        PackTables::from_flat_bytes(&bad_ver, &CodecRegistry::default(), &Limits::default()),
+        Err(PackError::CorruptData(_))
     ));
 
     // 4. Bad footer magic
@@ -417,6 +434,27 @@ fn corruption_every_prefix_truncation_and_bitflips() {
     let mut r = PackReader::from_flat(&bad_blk).unwrap();
     assert!(r.get(&s1, None).is_err());
     assert!(r.get(&s2, None).is_err());
+
+    // 9. Every bit of the pack: an error, or the exact bytes.
+    for bit in 0..flat.len() * 8 {
+        let mut bad = flat.clone();
+        bad[bit / 8] ^= 1 << (bit % 8);
+        if let Ok(mut r) = PackReader::from_flat(&bad) {
+            for sha in [&s1, &s2] {
+                if let Ok(bytes) = r.get(sha, None) {
+                    assert_eq!(sha256_bytes(&bytes), *sha, "bit {bit}");
+                }
+            }
+            // zstd ignores some bits. Then everything has to be exact.
+            if let Ok(all) = r.unpack_all(None) {
+                let mut found: Vec<_> = all.iter().map(|(_, bytes)| sha256_bytes(bytes)).collect();
+                found.sort_unstable();
+                let mut wanted = [s1, s2];
+                wanted.sort_unstable();
+                assert_eq!(found, wanted, "bit {bit}");
+            }
+        }
+    }
 }
 
 #[test]

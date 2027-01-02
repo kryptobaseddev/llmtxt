@@ -1044,6 +1044,15 @@ fn fixed_input_gives_fixed_bytes() {
             PackOptions::archive(),
             "a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992",
         ),
+        (
+            PackOptions {
+                layout: PackLayout::Sequence,
+                short_addresses: true,
+                block_target_bytes: 64 << 10,
+                ..PackOptions::live()
+            },
+            "d5dc45bffcdedb79cdd0d44e045322743b553604f8303f51dd52976ee7614c13",
+        ),
     ] {
         // As in the WASM build: no archives are unpacked, and zstd is the only codec.
         options.enable_unwrap = false;

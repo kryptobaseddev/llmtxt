@@ -23,12 +23,30 @@ use std::sync::Arc;
 pub const FLAT_HEADER_MAGIC: &[u8; 8] = b"LTXPACK2";
 /// 8-byte flat-file footer magic (`LTXPEND2`).
 pub const FLAT_FOOTER_MAGIC: &[u8; 8] = b"LTXPEND2";
-/// Current LTXP binary format version.
+/// LTXP binary format version of a pack with full addresses, the default.
 pub const FORMAT_VERSION: u32 = 2;
+/// Format version of a pack with short addresses ([`crate::pack::PackOptions::short_addresses`]).
+/// It also leaves out every place and length that follows from the chunks.
+pub const FORMAT_VERSION_SHORT: u32 = 3;
+/// Length of a full address, a SHA-256.
+pub(crate) const FULL_ADDRESS_LEN: usize = 32;
+/// Fewest bytes of an address that a pack stores.
+pub(crate) const MIN_ADDRESS_LEN: usize = 4;
+/// The tables of version 3 start with this, then the address length. In version 2 it would
+/// announce 4,294,967,295 chunks, which no blob can hold, so a version 2 decoder refuses it
+/// also where there is no file header.
+const SHORT_TABLES_MARK: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
 /// Exact footer size in bytes: `index_offset(8) + index_len(8) + index_sha256(32) + magic(8) = 56`.
 pub const FLAT_FOOTER_LEN: usize = 56;
 /// Number of objects decoded per on-demand page in [`PagedObjectTable`].
 pub(crate) const OBJECT_PAGE_SIZE: usize = 256;
+
+/// The address as a pack with `address_len` bytes lists it: the rest is zero.
+pub(crate) fn shorten(address: &[u8; 32], address_len: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..address_len].copy_from_slice(&address[..address_len]);
+    out
+}
 
 /// Random-access read-only byte source for streaming flat packs without loading all blocks into RAM.
 ///
@@ -90,6 +108,8 @@ pub(crate) struct ObjectPageCheckpoint {
     pub len_off: usize,
     pub stages_off: usize,
     pub slices_off: usize,
+    /// Version 3: the chunk after the last one of the page before.
+    pub next_chunk: u32,
 }
 
 /// On-demand paged view over Section 3 (Objects) of `tables_raw`.
@@ -104,6 +124,10 @@ pub(crate) struct PagedObjectTable {
     pub(crate) n_chunks: usize,
     pub(crate) n_refs: usize,
     pub(crate) shas_off: usize,
+    /// Stored bytes of each address, 32 in format version 2.
+    pub(crate) address_len: usize,
+    /// Version 3: the different stage lists. Objects name one by its number.
+    pub(crate) stage_sets: Vec<Vec<SharedStr>>,
     pub(crate) checkpoints: Vec<ObjectPageCheckpoint>,
     pub(crate) unwrap_tree_spans: HashMap<u32, (usize, usize)>,
 }
@@ -114,15 +138,16 @@ impl PagedObjectTable {
         self.n_objs
     }
 
-    /// Read object `idx`'s 32-byte SHA-256 directly from the contiguous SHA column in `tables_raw`.
+    /// Read object `idx`'s address directly from the contiguous column in `tables_raw`: its
+    /// SHA-256, or in format version 3 the first bytes of it and zeros.
     pub fn sha_at(&self, idx: usize) -> Option<[u8; 32]> {
         if idx >= self.n_objs {
             return None;
         }
-        let s = self.shas_off + idx * 32;
-        let slice = self.tables_raw.get(s..s + 32)?;
+        let s = self.shas_off + idx * self.address_len;
+        let slice = self.tables_raw.get(s..s + self.address_len)?;
         let mut out = [0u8; 32];
-        out.copy_from_slice(slice);
+        out[..self.address_len].copy_from_slice(slice);
         Some(out)
     }
 
@@ -130,13 +155,14 @@ impl PagedObjectTable {
     pub fn decode_page(
         &self,
         page_id: usize,
+        chunks: &[ChunkLoc],
         limits: &Limits,
     ) -> Result<(Vec<ObjectRow>, usize), PackError> {
         let start_idx = page_id * OBJECT_PAGE_SIZE;
         let count = self.n_objs.saturating_sub(start_idx).min(OBJECT_PAGE_SIZE);
         let mut page_budget = AllocBudget::new(limits.max_total_alloc);
         let mut rows = Vec::with_capacity(count);
-        self.decode_page_into(page_id, limits, &mut page_budget, true, &mut rows)?;
+        self.decode_page_into(page_id, chunks, limits, &mut page_budget, true, &mut rows)?;
         let est_bytes = page_budget.used();
         Ok((rows, est_bytes))
     }
@@ -149,6 +175,7 @@ impl PagedObjectTable {
     pub(crate) fn decode_page_into(
         &self,
         page_id: usize,
+        chunks: &[ChunkLoc],
         limits: &Limits,
         budget: &mut AllocBudget,
         charge_row_structs: bool,
@@ -178,29 +205,52 @@ impl PagedObjectTable {
             budget.charge_vec::<ObjectRow>(count, "object page")?;
         }
 
+        let lean = self.address_len < FULL_ADDRESS_LEN;
+        let mut next_chunk = cp.next_chunk;
         for local_i in 0..count {
             let oid = start_idx + local_i;
             let sha256 = self
                 .sha_at(oid)
                 .ok_or(PackError::OutOfRangeOrdinal("object sha"))?;
-            let raw_len = r_raw.read_varint_u32()?;
-            let block = r_blk.read_varint_u32()?;
-            let start = r_start.read_varint_u32()?;
-            let len = r_len.read_varint_u32()?;
+            let (raw_len, block, start, len) = if lean {
+                (0, 0, 0, 0) // follow from the chunks, see `set_place`
+            } else {
+                (
+                    r_raw.read_varint_u32()?,
+                    r_blk.read_varint_u32()?,
+                    r_start.read_varint_u32()?,
+                    r_len.read_varint_u32()?,
+                )
+            };
 
             let sc = r_stg.read_varint_u32()? as usize;
-            budget.charge_vec::<SharedStr>(sc, "object stages")?;
-            let mut stages = checked_vec_capacity(sc, 64, r_stg.remaining(), 1, "object stages")?;
-            for _ in 0..sc {
-                let si = r_stg.read_varint_u32()? as usize;
-                let s = self
-                    .stage_dict
-                    .get(si)
-                    .ok_or(PackError::OutOfRangeOrdinal("stage dict index"))?;
-                stages.push(s.clone());
-            }
+            let stages = if lean {
+                let set = self
+                    .stage_sets
+                    .get(sc)
+                    .ok_or(PackError::OutOfRangeOrdinal("stage list index"))?;
+                budget.charge_vec::<SharedStr>(set.len(), "object stages")?;
+                set.clone()
+            } else {
+                budget.charge_vec::<SharedStr>(sc, "object stages")?;
+                let mut stages =
+                    checked_vec_capacity(sc, 64, r_stg.remaining(), 1, "object stages")?;
+                for _ in 0..sc {
+                    let si = r_stg.read_varint_u32()? as usize;
+                    let s = self
+                        .stage_dict
+                        .get(si)
+                        .ok_or(PackError::OutOfRangeOrdinal("stage dict index"))?;
+                    stages.push(s.clone());
+                }
+                stages
+            };
 
-            let n_sl = r_slc.read_varint_u32()? as usize;
+            let mut n_sl = r_slc.read_varint_u32()? as usize;
+            let follows = lean && n_sl == 0;
+            if lean {
+                n_sl = n_sl.saturating_sub(1);
+            }
             if n_sl > limits.max_slices_per_object {
                 return Err(PackError::AllocationLimitExceeded("slices per object"));
             }
@@ -251,15 +301,28 @@ impl PagedObjectTable {
                 }
                 slice_chunks.push(crs);
             }
+            if follows {
+                if next_chunk as usize >= self.n_chunks {
+                    return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
+                }
+                budget.charge_vec::<Vec<ChunkRef>>(1, "object slices")?;
+                budget.charge_vec::<ChunkRef>(1, "slice chunks")?;
+                slice_chunks.push(vec![ChunkRef::Local(next_chunk)]);
+            }
+            next_chunk = chunk_after(&slice_chunks, next_chunk);
 
+            let mut unwrapped_len = None;
             let unwrap_tree = if let Some(&(us, ue)) = self.unwrap_tree_spans.get(&(oid as u32)) {
                 let mut r_u = CursorReader::new(&self.tables_raw[us..ue]);
+                if lean {
+                    unwrapped_len = Some(r_u.read_varint_u32()?);
+                }
                 Some(StoredUnwrapTree::decode(&mut r_u, limits, 0, budget)?)
             } else {
                 None
             };
 
-            out.push(ObjectRow {
+            let mut row = ObjectRow {
                 id: oid as u32,
                 sha256,
                 raw_len,
@@ -269,7 +332,11 @@ impl PagedObjectTable {
                 stages,
                 slice_chunks,
                 unwrap_tree,
-            });
+            };
+            if lean {
+                set_place(&mut row, chunks, unwrapped_len);
+            }
+            out.push(row);
         }
 
         Ok(())
@@ -282,6 +349,7 @@ impl PagedObjectTable {
     /// is readable through the paged [`crate::pack::PackReader`] rather than corrupt.
     pub(crate) fn materialize_all_with_budget(
         &self,
+        chunks: &[ChunkLoc],
         limits: &Limits,
         budget: &mut AllocBudget,
     ) -> Result<Vec<ObjectRow>, PackError> {
@@ -294,10 +362,44 @@ impl PagedObjectTable {
             .map_err(map_eager)?;
         let mut objects = Vec::with_capacity(self.n_objs);
         for page_id in 0..self.checkpoints.len() {
-            self.decode_page_into(page_id, limits, budget, false, &mut objects)
+            self.decode_page_into(page_id, chunks, limits, budget, false, &mut objects)
                 .map_err(map_eager)?;
         }
         Ok(objects)
+    }
+}
+
+/// The chunk after the last one of this object, or `next` for an object without chunks.
+fn chunk_after(slices: &[Vec<ChunkRef>], next: u32) -> u32 {
+    let last = slices
+        .iter()
+        .flatten()
+        .rev()
+        .find_map(|chunk| match *chunk {
+            ChunkRef::Local(cid) => Some(cid),
+            ChunkRef::BorrowedExternal { .. } => None,
+        });
+    last.map_or(next, |cid| cid.saturating_add(1))
+}
+
+/// Fill in what format version 3 does not store, by the rules of the builder. The length of an
+/// unwrapped object does not follow from its chunks, so it is stored.
+fn set_place(row: &mut ObjectRow, chunks: &[ChunkLoc], unwrapped_len: Option<u32>) {
+    let place = |chunk: &ChunkRef| match *chunk {
+        ChunkRef::Local(cid) => chunks.get(cid as usize),
+        ChunkRef::BorrowedExternal { .. } => None,
+    };
+    let mut all = row.slice_chunks.iter().flatten().filter_map(place);
+    let total: u64 = all.clone().map(|chunk| u64::from(chunk.decoded_len)).sum();
+    row.block = all.next().map_or(0, |chunk| chunk.block_id);
+    // A sum over the limit stays over it, and the read refuses the object.
+    row.raw_len = unwrapped_len.unwrap_or(u32::try_from(total).unwrap_or(u32::MAX));
+    if unwrapped_len.is_none()
+        && let [slice] = row.slice_chunks.as_slice()
+        && let [chunk] = slice.as_slice()
+        && let Some(chunk) = place(chunk)
+    {
+        (row.start, row.len) = (chunk.offset, chunk.len);
     }
 }
 
@@ -419,7 +521,7 @@ pub(crate) fn parse_flat_source(
         return Err(PackError::BadMagic);
     }
     let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if version != FORMAT_VERSION {
+    if version != FORMAT_VERSION && version != FORMAT_VERSION_SHORT {
         return Err(PackError::UnsupportedVersion(version));
     }
 
@@ -469,7 +571,19 @@ pub(crate) fn parse_flat_source(
             Ok(TablesRawBuf::Owned(Arc::from(tables_raw_vec)))
         },
     )?;
-    Ok(parsed.expect("VALIDATE_ONLY=false always returns Some"))
+    let parsed = parsed.expect("VALIDATE_ONLY=false always returns Some");
+    check_version(version, parsed.objects.address_len)?;
+    Ok(parsed)
+}
+
+/// The header and the tables both tell the format. They must agree.
+fn check_version(version: u32, address_len: usize) -> Result<(), PackError> {
+    if (version == FORMAT_VERSION_SHORT) != (address_len < FULL_ADDRESS_LEN) {
+        return Err(PackError::CorruptData(
+            "format version does not match the tables".into(),
+        ));
+    }
+    Ok(())
 }
 
 type ParsedIndexTuple = (Vec<BlockMeta>, SharedStr, u64, usize, usize, [u8; 32]);
@@ -613,6 +727,16 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     let tables_slice = tables_buf.as_slice();
     let mut r = CursorReader::new(tables_slice);
 
+    let mut address_len = FULL_ADDRESS_LEN;
+    if tables_slice.starts_with(&SHORT_TABLES_MARK) {
+        r.set_pos(SHORT_TABLES_MARK.len())?;
+        address_len = r.read_u8()? as usize;
+        if !(MIN_ADDRESS_LEN..FULL_ADDRESS_LEN).contains(&address_len) {
+            return Err(PackError::CorruptData("address length".into()));
+        }
+    }
+    let lean = address_len < FULL_ADDRESS_LEN;
+
     // 1. Chunks (two-cursor lockstep pass avoids allocating a temporary block-id Vec)
     let n_chunks = r.read_varint_u32()? as usize;
     budget.charge_vec::<ChunkLoc>(n_chunks, "chunks")?;
@@ -699,7 +823,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         return Err(PackError::AllocationLimitExceeded("objects"));
     }
     let shas_bytes = n_objs
-        .checked_mul(32)
+        .checked_mul(address_len)
         .ok_or(PackError::AllocationLimitExceeded("objects"))?;
     if shas_bytes > r.remaining() {
         return Err(PackError::Truncated);
@@ -720,8 +844,12 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         let mut map = HashMap::with_capacity(n_objs.min(65_536));
         let mut shas = Vec::with_capacity(n_objs.min(65_536));
         for i in 0..n_objs {
-            let sha = r.read_array::<32>()?;
-            map.insert(sha, i);
+            let mut sha = [0u8; 32];
+            sha[..address_len].copy_from_slice(r.read_exact_slice(address_len)?);
+            // The second object could never be read.
+            if map.insert(sha, i).is_some() && lean {
+                return Err(PackError::CorruptData("equal short addresses".into()));
+            }
             shas.push(sha);
         }
         (map, shas)
@@ -740,12 +868,39 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
                 len_off: 0,
                 stages_off: 0,
                 slices_off: 0,
+                next_chunk: 0,
             };
             num_pages
         ]
     };
 
-    for i in 0..n_objs {
+    let mut stage_sets: Vec<Vec<SharedStr>> = Vec::new();
+    let mut n_sets = 0;
+    if lean {
+        n_sets = r.read_varint_u32()? as usize;
+        check_vec_bounds(n_sets, 1024, r.remaining(), 1, "stage lists")?;
+        budget.charge_vec::<Vec<SharedStr>>(n_sets, "stage lists")?;
+        for _ in 0..n_sets {
+            let sc = r.read_varint_u32()? as usize;
+            check_vec_bounds(sc, 64, r.remaining(), 1, "object stages")?;
+            budget.charge_vec::<SharedStr>(sc, "stage lists")?;
+            let mut set = Vec::new();
+            for _ in 0..sc {
+                let si = r.read_varint_u32()? as usize;
+                if si >= n_stages {
+                    return Err(PackError::OutOfRangeOrdinal("stage dict index"));
+                }
+                if !VALIDATE_ONLY {
+                    set.push(stage_dict[si].clone());
+                }
+            }
+            stage_sets.push(set);
+        }
+    }
+
+    // Version 3 has no columns for lengths and places.
+    let n_placed = if lean { 0 } else { n_objs };
+    for i in 0..n_placed {
         if !VALIDATE_ONLY && i.is_multiple_of(OBJECT_PAGE_SIZE) {
             checkpoints[i / OBJECT_PAGE_SIZE].raw_len_off = r.pos();
         }
@@ -754,19 +909,19 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
             return Err(PackError::AllocationLimitExceeded("object raw_len"));
         }
     }
-    for i in 0..n_objs {
+    for i in 0..n_placed {
         if !VALIDATE_ONLY && i.is_multiple_of(OBJECT_PAGE_SIZE) {
             checkpoints[i / OBJECT_PAGE_SIZE].block_off = r.pos();
         }
         let _blk = r.read_varint_u32()?;
     }
-    for i in 0..n_objs {
+    for i in 0..n_placed {
         if !VALIDATE_ONLY && i.is_multiple_of(OBJECT_PAGE_SIZE) {
             checkpoints[i / OBJECT_PAGE_SIZE].start_off = r.pos();
         }
         let _st = r.read_varint_u32()?;
     }
-    for i in 0..n_objs {
+    for i in 0..n_placed {
         if !VALIDATE_ONLY && i.is_multiple_of(OBJECT_PAGE_SIZE) {
             checkpoints[i / OBJECT_PAGE_SIZE].len_off = r.pos();
         }
@@ -777,6 +932,12 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
             checkpoints[i / OBJECT_PAGE_SIZE].stages_off = r.pos();
         }
         let sc = r.read_varint_u32()? as usize;
+        if lean {
+            if sc >= n_sets {
+                return Err(PackError::OutOfRangeOrdinal("stage list index"));
+            }
+            continue;
+        }
         if sc > 64 {
             return Err(PackError::AllocationLimitExceeded("object stages"));
         }
@@ -789,11 +950,24 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     }
 
     let mut max_borrowed_ext: Option<u32> = None;
+    let mut next_chunk = 0usize;
     for i in 0..n_objs {
         if !VALIDATE_ONLY && i.is_multiple_of(OBJECT_PAGE_SIZE) {
             checkpoints[i / OBJECT_PAGE_SIZE].slices_off = r.pos();
+            checkpoints[i / OBJECT_PAGE_SIZE].next_chunk = next_chunk as u32;
         }
-        let n_sl = r.read_varint_u32()? as usize;
+        let mut n_sl = r.read_varint_u32()? as usize;
+        if lean {
+            // 0: one chunk, the next one. Else the number of slices and one.
+            if n_sl == 0 {
+                if next_chunk >= n_chunks {
+                    return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
+                }
+                next_chunk += 1;
+                continue;
+            }
+            n_sl -= 1;
+        }
         if n_sl > limits.max_slices_per_object {
             return Err(PackError::AllocationLimitExceeded("slices per object"));
         }
@@ -814,6 +988,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
                     if prev_local < 0 || (prev_local as usize) >= n_chunks {
                         return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
                     }
+                    next_chunk = prev_local as usize + 1;
                 } else {
                     let ext_obj_idx = tag >> 1;
                     let _offset = r.read_varint_u32()?;
@@ -848,6 +1023,9 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
             return Err(PackError::OutOfRangeOrdinal("unwrap object id"));
         }
         let start_u = r.pos();
+        if lean && r.read_varint_u32()? as usize > limits.max_object_len {
+            return Err(PackError::AllocationLimitExceeded("object raw_len"));
+        }
         StoredUnwrapTree::skip_validate(&mut r, limits, 0)?;
         let end_u = r.pos();
         if !VALIDATE_ONLY {
@@ -861,6 +1039,11 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
     // 5. External references
     let (references, n_refs) =
         decode_references_section_inner::<VALIDATE_ONLY>(&mut r, n_objs, limits, budget)?;
+    if lean && n_refs > 0 {
+        return Err(PackError::CorruptData(
+            "external objects in a pack with short addresses".into(),
+        ));
+    }
     if let Some(max_ext) = max_borrowed_ext
         && (max_ext as usize) >= n_refs
     {
@@ -923,6 +1106,8 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         n_chunks,
         n_refs,
         shas_off,
+        address_len,
+        stage_sets,
         checkpoints,
         unwrap_tree_spans,
     };
@@ -1109,6 +1294,8 @@ pub struct ChunkLoc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectRow {
     pub id: u32,
+    /// SHA-256 of the object, or in a pack with short addresses only its first
+    /// [`PackTables::address_len`] bytes, then zeros.
     pub sha256: [u8; 32],
     pub raw_len: u32,
     /// Primary block ordinal (`0` for external-only objects).
@@ -1155,9 +1342,51 @@ pub struct PackTables {
     /// Generic external-source references (`ext_references` SQL table; empty by default).
     pub references: Vec<ReferenceRow>,
     pub meta: Vec<(String, Vec<u8>)>,
+    /// Bytes of each address in `objects`, and in `manifest` for bodies of this pack. 4 to 31
+    /// for short addresses, 32 (and any other value) for full ones. A host that stores the
+    /// rows itself has to keep this number with them.
+    pub address_len: u8,
 }
 
 impl PackTables {
+    /// The address length of a pack with short addresses.
+    pub(crate) fn short_len(&self) -> Option<usize> {
+        let len = self.address_len as usize;
+        (MIN_ADDRESS_LEN..FULL_ADDRESS_LEN)
+            .contains(&len)
+            .then_some(len)
+    }
+
+    /// Cut the addresses to the fewest bytes, 4 at least, that tell all objects apart.
+    pub(crate) fn shorten_addresses(&mut self) {
+        let mut all: Vec<[u8; 32]> = self.objects.iter().map(|o| o.sha256).collect();
+        all.sort_unstable();
+        let same = |pair: &[[u8; 32]]| {
+            pair[0]
+                .iter()
+                .zip(&pair[1])
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let longest = all.windows(2).map(same).max().unwrap_or(0);
+        let len = (longest + 1).clamp(MIN_ADDRESS_LEN, FULL_ADDRESS_LEN);
+        for row in &mut self.manifest {
+            // A row whose body is not here keeps the full address.
+            if all.binary_search(&row.sha256).is_ok() {
+                row.sha256 = shorten(&row.sha256, len);
+            }
+        }
+        for object in &mut self.objects {
+            object.sha256 = shorten(&object.sha256, len);
+        }
+        self.address_len = len as u8;
+    }
+
+    fn format_version(&self) -> u32 {
+        self.short_len()
+            .map_or(FORMAT_VERSION, |_| FORMAT_VERSION_SHORT)
+    }
+
     /// Look up a metadata entry by key.
     pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
         self.meta
@@ -1409,6 +1638,11 @@ impl PackTables {
 
     fn encode_tables_blob_inner(&self, include_index_web_meta: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.objects.len() * 64 + self.chunks.len() * 6 + 1024);
+        let short = self.short_len();
+        if let Some(len) = short {
+            out.extend_from_slice(&SHORT_TABLES_MARK);
+            out.push(len as u8);
+        }
 
         // 1. Chunks (monotonic block_id deltas + lengths; offsets reconstructed on decode!)
         encode_varint_u32(self.chunks.len() as u32, &mut out);
@@ -1442,31 +1676,68 @@ impl PackTables {
         // 3. Objects (columnar for high compressibility!)
         encode_varint_u32(self.objects.len() as u32, &mut out);
         for o in &self.objects {
-            out.extend_from_slice(&o.sha256);
+            out.extend_from_slice(&o.sha256[..short.unwrap_or(FULL_ADDRESS_LEN)]);
         }
-        for o in &self.objects {
-            encode_varint_u32(o.raw_len, &mut out);
-        }
-        for o in &self.objects {
-            encode_varint_u32(o.block, &mut out);
-        }
-        for o in &self.objects {
-            encode_varint_u32(o.start, &mut out);
-        }
-        for o in &self.objects {
-            encode_varint_u32(o.len, &mut out);
-        }
-        // Stages per object (by stage_dict index)
-        for o in &self.objects {
-            encode_varint_u32(o.stages.len() as u32, &mut out);
-            for s in &o.stages {
+        let encode_stages = |stages: &[SharedStr], out: &mut Vec<u8>| {
+            encode_varint_u32(stages.len() as u32, out);
+            for s in stages {
                 let idx = stage_dict.binary_search(&s.as_str()).unwrap() as u32;
-                encode_varint_u32(idx, &mut out);
+                encode_varint_u32(idx, out);
+            }
+        };
+        if short.is_some() {
+            // Each different stage list once, then its number for every object. Lengths and
+            // places follow from the chunks.
+            let mut sets: Vec<&[SharedStr]> = Vec::new();
+            let mut numbers = Vec::with_capacity(self.objects.len());
+            for o in &self.objects {
+                let known = sets.iter().position(|set| *set == o.stages.as_slice());
+                numbers.push(known.unwrap_or(sets.len()) as u32);
+                if known.is_none() {
+                    sets.push(&o.stages);
+                }
+            }
+            encode_varint_u32(sets.len() as u32, &mut out);
+            for set in sets {
+                encode_stages(set, &mut out);
+            }
+            for number in numbers {
+                encode_varint_u32(number, &mut out);
+            }
+        } else {
+            for o in &self.objects {
+                encode_varint_u32(o.raw_len, &mut out);
+            }
+            for o in &self.objects {
+                encode_varint_u32(o.block, &mut out);
+            }
+            for o in &self.objects {
+                encode_varint_u32(o.start, &mut out);
+            }
+            for o in &self.objects {
+                encode_varint_u32(o.len, &mut out);
+            }
+            for o in &self.objects {
+                encode_stages(&o.stages, &mut out);
             }
         }
         // Slice chunks per object (delta-zigzag for local chunks, tagged for external borrows)
+        let mut next_chunk = 0u32;
         for o in &self.objects {
-            encode_varint_u32(o.slice_chunks.len() as u32, &mut out);
+            let this_chunk = next_chunk;
+            next_chunk = chunk_after(&o.slice_chunks, next_chunk);
+            if short.is_some() {
+                // 0 is one chunk, the one after the last of the object before.
+                if let [slice] = o.slice_chunks.as_slice()
+                    && *slice == [ChunkRef::Local(this_chunk)]
+                {
+                    out.push(0);
+                    continue;
+                }
+                encode_varint_u32(o.slice_chunks.len() as u32 + 1, &mut out);
+            } else {
+                encode_varint_u32(o.slice_chunks.len() as u32, &mut out);
+            }
             for slice in &o.slice_chunks {
                 encode_varint_u32(slice.len() as u32, &mut out);
                 let mut prev_local = 0i64;
@@ -1492,14 +1763,17 @@ impl PackTables {
             }
         }
         // Sparse unwrap trees
-        let unwrapped: Vec<(u32, &StoredUnwrapTree)> = self
+        let unwrapped: Vec<(&ObjectRow, &StoredUnwrapTree)> = self
             .objects
             .iter()
-            .filter_map(|o| o.unwrap_tree.as_ref().map(|t| (o.id, t)))
+            .filter_map(|o| o.unwrap_tree.as_ref().map(|t| (o, t)))
             .collect();
         encode_varint_u32(unwrapped.len() as u32, &mut out);
-        for (oid, tree) in unwrapped {
-            encode_varint_u32(oid, &mut out);
+        for (o, tree) in unwrapped {
+            encode_varint_u32(o.id, &mut out);
+            if short.is_some() {
+                encode_varint_u32(o.raw_len, &mut out);
+            }
             tree.encode(&mut out);
         }
 
@@ -1611,11 +1885,13 @@ impl PackTables {
         drop(parsed.sha_to_obj);
         budget.release(n_objs.saturating_mul(48));
 
-        let objects = parsed
-            .objects
-            .materialize_all_with_budget(limits, &mut budget)?;
+        let objects =
+            parsed
+                .objects
+                .materialize_all_with_budget(&parsed.chunks, limits, &mut budget)?;
 
         Ok(Self {
+            address_len: parsed.objects.address_len as u8,
             blocks,
             chunks: parsed.chunks,
             objects,
@@ -1638,7 +1914,7 @@ impl PackTables {
             Vec::with_capacity(self.blocks.iter().map(|b| b.data.len()).sum::<usize>() + 4096);
         // Header: LTXPACK2 + version(u32 LE)
         out.extend_from_slice(FLAT_HEADER_MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.format_version().to_le_bytes());
 
         // Blocks section: record (offset, comp_len) for each block
         let mut block_entries: Vec<(u64, u64)> = Vec::with_capacity(self.blocks.len());
@@ -1693,7 +1969,7 @@ impl PackTables {
         let mut out =
             Vec::with_capacity(self.blocks.iter().map(|b| b.data.len()).sum::<usize>() + 4096);
         out.extend_from_slice(FLAT_HEADER_MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.format_version().to_le_bytes());
         let header_len = out.len() as u64;
 
         let mut block_entries: Vec<(u64, u64)> = Vec::with_capacity(self.blocks.len());
@@ -1761,7 +2037,7 @@ impl PackTables {
             return Err(PackError::BadMagic);
         }
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != FORMAT_VERSION_SHORT {
             return Err(PackError::UnsupportedVersion(version));
         }
 
@@ -1813,14 +2089,16 @@ impl PackTables {
             },
         )?;
         let parsed = parsed_opt.expect("VALIDATE_ONLY=false always returns Some");
+        check_version(version, parsed.objects.address_len)?;
 
         let n_objs = parsed.objects.len();
         drop(parsed.sha_to_obj);
         budget.release(n_objs.saturating_mul(48));
 
-        let objects = parsed
-            .objects
-            .materialize_all_with_budget(limits, &mut budget)?;
+        let objects =
+            parsed
+                .objects
+                .materialize_all_with_budget(&parsed.chunks, limits, &mut budget)?;
 
         // Block regions are strictly disjoint inside header_len..tables_off.
         let mut blocks = Vec::with_capacity(parsed.blocks.len());
@@ -1837,6 +2115,7 @@ impl PackTables {
         }
 
         Ok(Self {
+            address_len: parsed.objects.address_len as u8,
             blocks,
             chunks: parsed.chunks,
             objects,
