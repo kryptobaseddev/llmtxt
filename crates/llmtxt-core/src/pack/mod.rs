@@ -9,10 +9,11 @@
 //! - **Pluggable by versioned ASCII id**:
 //!   - Stages: `b64/1`, `zip/1`, `deflate/1`, `chunk/1`, `objref/1`, `ids/1`, `wrt/1`, `derive/1`.
 //!   - Codecs: `zstd/1` (default), `raw/1`, `xz/1` (optional `pack-xz`).
-//! - **Two layouts & pure `repack`**: with [`PackLayout::HeadsFirst`] the newest versions lie
+//! - **Three layouts & pure `repack`**: with [`PackLayout::HeadsFirst`] the newest versions lie
 //!   together in Tier 0 blocks, so reading one decodes a bounded number of blocks whatever its
 //!   history, and older versions are grouped by document in Tier 1 blocks. With
 //!   [`PackLayout::Families`] all versions of a document lie together, which is smaller.
+//!   [`PackLayout::Sequence`] keeps the order of the input.
 //! - **SQL-portable row model**: [`PackTables`] exposes `blocks`, `objects`, `manifest`,
 //!   `identifiers`, `ref_graph`, `search_index`, `references`, and `meta` for SQLite or Postgres.
 //! - **Read-only `CLEODOC1` importer**: imports Cleo task packs without ever writing that format.
@@ -47,6 +48,8 @@ mod tests_security;
 mod tests_t868;
 #[cfg(test)]
 mod tests_t875;
+#[cfg(test)]
+mod tests_t926;
 
 pub use atlas::{
     AddressReadResult, CorpusMapDocLine, CorpusMapResult, EntryMapResult, EntryPointLine,
@@ -83,5 +86,5 @@ pub use stage::{
 };
 pub use tables::{
     BlockRow, ChunkLoc, FLAT_FOOTER_LEN, FLAT_FOOTER_MAGIC, FLAT_HEADER_MAGIC, FORMAT_VERSION,
-    ObjectRow, PackByteSource, PackTables, ReferenceRow,
+    FORMAT_VERSION_SHORT, ObjectRow, PackByteSource, PackTables, ReferenceRow,
 };

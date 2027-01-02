@@ -7,13 +7,13 @@ use crate::pack::error::{encode_len_prefixed, encode_varint_u32, encode_varint_u
 use crate::pack::unwrap::{StoredUnwrapTree, StoredZipNode};
 use std::collections::HashMap;
 
-struct PropRng(u64);
+pub(super) struct PropRng(u64);
 
 impl PropRng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.max(1))
     }
-    fn next_u64(&mut self) -> u64 {
+    pub(super) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -21,7 +21,7 @@ impl PropRng {
         self.0 = x;
         x
     }
-    fn range(&mut self, max: usize) -> usize {
+    pub(super) fn range(&mut self, max: usize) -> usize {
         (self.next_u64() as usize) % max.max(1)
     }
     fn gen_bool(&mut self, pct: usize) -> bool {
@@ -54,13 +54,13 @@ impl Source for PropFakeSource {
 }
 
 #[derive(Clone)]
-struct PropObjSpec {
-    bytes: Vec<u8>,
+pub(super) struct PropObjSpec {
+    pub(super) bytes: Vec<u8>,
     external_loc: Option<Vec<u8>>,
-    manifest: Option<(String, String, String, Option<String>)>,
+    pub(super) manifest: Option<(String, String, String, Option<String>)>,
 }
 
-fn gen_prop_case(seed: u64) -> Vec<PropObjSpec> {
+pub(super) fn gen_prop_case(seed: u64) -> Vec<PropObjSpec> {
     let mut rng = PropRng::new(seed);
     let shared_prefix = format!(
         "# Shared Header {seed:08x}\n\n{}\n\n",

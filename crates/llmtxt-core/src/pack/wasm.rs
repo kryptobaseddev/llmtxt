@@ -1,6 +1,7 @@
 //! Flat LTXP packs for JavaScript. Only manifest metadata crosses as JSON.
 use super::reader::{BlockBackend, ObjectTableBackend};
-use super::{ManifestRow, PackBuilder, PackError, PackOptions, PackReader};
+use super::tables::shorten;
+use super::{ManifestRow, PackBuilder, PackError, PackLayout, PackOptions, PackReader};
 use js_sys::{Array, JsString, Reflect, Uint8Array};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -52,8 +53,8 @@ fn key(row: &JsValue) -> Result<(String, String, String), JsError> {
     ))
 }
 
-/// One version as `list()` shows it.
-fn entry(row: &ManifestRow) -> serde_json::Value {
+/// One version as `list()` shows it, with its full address if that is known.
+fn entry(row: &ManifestRow, sha256: Option<&[u8; 32]>) -> serde_json::Value {
     json!({
         "task": row.task.as_str(),
         "slug": row.slug.as_str(),
@@ -61,15 +62,23 @@ fn entry(row: &ManifestRow) -> serde_json::Value {
         "parentVersionUid": row.parent_version_uid,
         "mime": row.mime.as_str(),
         "byteSize": row.byte_size,
-        "sha256": hex::encode(row.sha256),
+        "sha256": sha256.map(hex::encode),
         "cold": row.cold,
     })
 }
 
 /// Build one self-contained pack from version records and their raw byte views, with at most
 /// `max_bytes` of bodies and names. What it returns can be opened and listed.
+/// Without `block_bytes` the blocks are as large as the profile says.
 #[wasm_bindgen]
-pub fn pack_build(versions: &JsValue, max_bytes: u32, archive: bool) -> Result<Vec<u8>, JsError> {
+pub fn pack_build(
+    versions: &JsValue,
+    max_bytes: u32,
+    archive: bool,
+    sequence: bool,
+    short_addresses: bool,
+    block_bytes: Option<u32>,
+) -> Result<Vec<u8>, JsError> {
     let rows = versions
         .dyn_ref::<Array>()
         .ok_or_else(|| JsError::new("expected an array of pack versions"))?;
@@ -85,9 +94,17 @@ pub fn pack_build(versions: &JsValue, max_bytes: u32, archive: bool) -> Result<V
     } else {
         PackOptions::live()
     };
+    let layout = if sequence {
+        PackLayout::Sequence
+    } else {
+        options.layout
+    };
     let mut builder = PackBuilder::new(PackOptions {
         // Neither DEFLATE re-encoder is present in the npm builds.
         enable_unwrap: false,
+        layout,
+        short_addresses,
+        block_target_bytes: block_bytes.map_or(options.block_target_bytes, |n| n as usize),
         ..options
     });
     for i in 0..count {
@@ -119,7 +136,7 @@ pub fn pack_build(versions: &JsValue, max_bytes: u32, archive: bool) -> Result<V
             byte_size: size,
             cold: false,
         };
-        listing += serde_json::to_vec(&entry(&version))?.len() + 1;
+        listing += serde_json::to_vec(&entry(&version, Some(&version.sha256)))?.len() + 1;
         if listing > MAX_LISTING_BYTES {
             return Err(JsError::new("pack listing exceeds metadata limit"));
         }
@@ -194,9 +211,19 @@ impl PackArchive {
         Ok(Self { reader, order })
     }
 
-    /// List all aliases without decompressing any blocks.
-    pub fn list(&self) -> Result<String, JsError> {
-        self.entries(None)
+    /// List all aliases. A pack with short addresses gives none, or with `full` restores every
+    /// object for them. Otherwise no block is decompressed.
+    pub fn list(&mut self, full: bool) -> Result<String, JsError> {
+        let mut addresses = HashMap::new();
+        if full && self.reader.has_short_addresses() {
+            let mut all = Vec::new();
+            self.reader.for_each_object(None, |sha, _| {
+                all.push(sha);
+                Ok(())
+            })?;
+            addresses.extend(all.into_iter().map(|sha| (self.reader.listed(&sha), sha)));
+        }
+        self.entries(None, &addresses)
     }
 
     /// Restore and verify the exact bytes of one logical version.
@@ -210,7 +237,7 @@ impl PackArchive {
             .map_err(|_| JsError::new("pack version not found"))?;
         let row = &rows[self.order[place] as usize];
         let (sha, size) = (row.sha256, row.byte_size);
-        let body = self.reader.get(&sha, None)?;
+        let (_, body) = self.reader.get_listed(&sha, None)?;
         if body.len() as u64 != size {
             return Err(JsError::new("pack version length mismatch"));
         }
@@ -222,7 +249,7 @@ impl PackArchive {
         let hits = self
             .reader
             .search(&bytes(literal, MAX_QUERY_BYTES)?, None)?;
-        self.entries(Some(&hits))
+        self.entries(Some(&hits), &HashMap::new())
     }
 
     /// Reconstruct and verify every object, including historical versions.
@@ -236,8 +263,10 @@ impl PackArchive {
                 return Err(JsError::new("pack version length mismatch"));
             }
         }
+        let address_len = self.reader.address_len;
         self.reader.for_each_object(None, |sha, bytes| {
-            if sizes.get(&sha).is_some_and(|&n| n != bytes.len() as u64) {
+            let listed = shorten(&sha, address_len);
+            if sizes.get(&listed).is_some_and(|&n| n != bytes.len() as u64) {
                 return Err(PackError::CorruptData(
                     "pack version length mismatch".into(),
                 ));
@@ -249,7 +278,12 @@ impl PackArchive {
 }
 
 impl PackArchive {
-    fn entries(&self, hits: Option<&[[u8; 32]]>) -> Result<String, JsError> {
+    /// `full` holds the full address for each short one that is known.
+    fn entries(
+        &self,
+        hits: Option<&[[u8; 32]]>,
+        full: &HashMap<[u8; 32], [u8; 32]>,
+    ) -> Result<String, JsError> {
         let mut out = vec![b'['];
         for row in self.reader.list_manifest() {
             if hits.is_some_and(|ids| ids.binary_search(&row.sha256).is_err()) {
@@ -258,7 +292,12 @@ impl PackArchive {
             if out.len() > 1 {
                 out.push(b',');
             }
-            serde_json::to_writer(&mut out, &entry(row))?;
+            let sha256 = if self.reader.has_short_addresses() {
+                full.get(&row.sha256)
+            } else {
+                Some(&row.sha256)
+            };
+            serde_json::to_writer(&mut out, &entry(row, sha256))?;
             // Interned fields can expand many times over in JSON.
             if out.len() >= self.reader.limits.max_table_len {
                 return Err(JsError::new("pack listing exceeds metadata limit"));

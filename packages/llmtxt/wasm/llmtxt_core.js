@@ -177,14 +177,16 @@ class PackArchive {
         wasm.__wbg_packarchive_free(ptr, 0);
     }
     /**
-     * List all aliases without decompressing any blocks.
+     * List all aliases. A pack with short addresses gives none, or with `full` restores every
+     * object for them. Otherwise no block is decompressed.
+     * @param {boolean} full
      * @returns {string}
      */
-    list() {
+    list(full) {
         let deferred2_0;
         let deferred2_1;
         try {
-            const ret = wasm.packarchive_list(this.__wbg_ptr);
+            const ret = wasm.packarchive_list(this.__wbg_ptr, full);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -2926,13 +2928,17 @@ exports.multi_way_diff_wasm = multi_way_diff_wasm;
 /**
  * Build one self-contained pack from version records and their raw byte views, with at most
  * `max_bytes` of bodies and names. What it returns can be opened and listed.
+ * Without `block_bytes` the blocks are as large as the profile says.
  * @param {any} versions
  * @param {number} max_bytes
  * @param {boolean} archive
+ * @param {boolean} sequence
+ * @param {boolean} short_addresses
+ * @param {number | null} [block_bytes]
  * @returns {Uint8Array}
  */
-function pack_build(versions, max_bytes, archive) {
-    const ret = wasm.pack_build(versions, max_bytes, archive);
+function pack_build(versions, max_bytes, archive, sequence, short_addresses, block_bytes) {
+    const ret = wasm.pack_build(versions, max_bytes, archive, sequence, short_addresses, isLikeNone(block_bytes) ? 0x100000001 : (block_bytes) >>> 0);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }

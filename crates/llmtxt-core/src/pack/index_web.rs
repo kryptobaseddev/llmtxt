@@ -339,6 +339,10 @@ impl IndexWeb {
         limits: &Limits,
         options: IndexBuildOptions,
     ) -> Result<Self, PackError> {
+        // Its rows name objects by their full address.
+        if tables.short_len().is_some() {
+            return Err(PackError::Unsupported("an index web with short addresses"));
+        }
         let digest = pack_digest(tables);
 
         // Merge pack-embedded ref_graph + host-supplied refs deterministically

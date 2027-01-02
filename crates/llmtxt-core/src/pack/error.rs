@@ -211,7 +211,8 @@ pub enum PackError {
     FooterDigestMismatch,
     /// Compressed or raw block SHA-256 digest did not match its header record.
     BlockDigestMismatch { block_id: u32 },
-    /// Reconstructed object SHA-256 did not match the expected object digest.
+    /// Reconstructed object SHA-256 did not match the expected object digest. In a pack with
+    /// short addresses `expected` is the stored one, zeros after its first bytes.
     ObjectDigestMismatch {
         expected: [u8; 32],
         actual: [u8; 32],
@@ -254,6 +255,9 @@ pub enum PackError {
     ObjectNotFound([u8; 32]),
     /// Structurally invalid table or section layout.
     CorruptData(String),
+    /// Options or operations that do not work together, for example short addresses with
+    /// external objects.
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for PackError {
@@ -306,6 +310,7 @@ impl fmt::Display for PackError {
                 write!(f, "object not found: {}", hex::encode(sha))
             }
             PackError::CorruptData(msg) => write!(f, "corrupt LTXP data: {msg}"),
+            PackError::Unsupported(what) => write!(f, "not supported: {what}"),
         }
     }
 }

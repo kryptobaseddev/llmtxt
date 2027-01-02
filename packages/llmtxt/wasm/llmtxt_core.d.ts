@@ -56,9 +56,10 @@ export class PackArchive {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * List all aliases without decompressing any blocks.
+     * List all aliases. A pack with short addresses gives none, or with `full` restores every
+     * object for them. Otherwise no block is decompressed.
      */
-    list(): string;
+    list(full: boolean): string;
     /**
      * Validate the pack directory before exposing any entries. Blocks stay lazy.
      */
@@ -893,8 +894,9 @@ export function multi_way_diff_wasm(base: string, versions_json: string): string
 /**
  * Build one self-contained pack from version records and their raw byte views, with at most
  * `max_bytes` of bodies and names. What it returns can be opened and listed.
+ * Without `block_bytes` the blocks are as large as the profile says.
  */
-export function pack_build(versions: any, max_bytes: number, archive: boolean): Uint8Array;
+export function pack_build(versions: any, max_bytes: number, archive: boolean, sequence: boolean, short_addresses: boolean, block_bytes?: number | null): Uint8Array;
 
 /**
  * Execute a JSONPath query against JSON content.

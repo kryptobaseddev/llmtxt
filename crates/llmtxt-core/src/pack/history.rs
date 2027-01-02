@@ -68,6 +68,23 @@ pub(crate) fn plan_history_layout(
         sha_to_idx.insert(s, i);
     }
 
+    if layout == PackLayout::Sequence {
+        let mut rank = vec![usize::MAX; n];
+        for (place, row) in manifest.iter().enumerate() {
+            if let Some(&idx) = sha_to_idx.get(&row.sha256) {
+                rank[idx] = rank[idx].min(place);
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        // Objects without a row first, as in the other layouts.
+        order.sort_by_key(|&i| (rank[i] != usize::MAX, rank[i]));
+        return HistoryLayoutPlan {
+            chunk_order: order.clone(),
+            head_count: n,
+            table_order: order,
+        };
+    }
+
     // Group manifest entries by document family `(task, slug)`
     let mut families: BTreeMap<(&str, &str), Vec<&ManifestRow>> = BTreeMap::new();
     let mut manifested = vec![false; n];
@@ -267,16 +284,28 @@ fn repack_from_reader(
             Ok(())
         },
     )?;
+    let mut addresses = Vec::with_capacity(bodies.len());
     for (oid, bytes) in bodies.into_iter().enumerate() {
-        if let Some((kind, loc)) = ext_by_obj.get(&(oid as u32)) {
-            builder.add_external_object(kind.as_str(), loc.clone(), bytes);
+        addresses.push(if let Some((kind, loc)) = ext_by_obj.get(&(oid as u32)) {
+            builder.add_external_object(kind.as_str(), loc.clone(), bytes)
         } else {
-            builder.add_object(bytes);
-        }
+            builder.add_object(bytes)
+        });
     }
 
-    for m in &reader.manifest {
-        builder.add_manifest_row(m.clone());
+    // In the order of the objects, which `PackLayout::Sequence` keeps. The rows of a pack with
+    // short addresses get the full ones back.
+    let mut rows: Vec<(Option<usize>, ManifestRow)> = reader
+        .manifest
+        .iter()
+        .map(|row| (reader.sha_to_obj.get(&row.sha256).copied(), row.clone()))
+        .collect();
+    rows.sort_by_key(|(oid, _)| *oid);
+    for (oid, mut row) in rows {
+        if let Some(oid) = oid {
+            row.sha256 = addresses[oid];
+        }
+        builder.add_manifest_row(row);
     }
     for edge in &reader.ref_graph {
         builder.add_ref_edge(edge.from_id.clone(), edge.to_id.clone(), edge.kind.as_str());
