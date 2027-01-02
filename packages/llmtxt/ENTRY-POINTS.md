@@ -45,7 +45,7 @@ For a CLI with a module budget, prefer the narrow imports. The SDK loads seven m
 
 ## First use
 
-- SHA-256 uses the existing Noble implementation for synchronous strings and bytes. Identity keeps Web Crypto for asynchronous body hashing and loads Ed25519 only for key operations. The Node root uses `timingSafeEqual` for digest comparison. FNV-1a, n-grams, shingles, MinHash, Jaccard and ranking run in TypeScript. CI compares the portable results with rebuilt Rust WASM.
+- SHA-256 of strings and bytes uses the crypto module of Node when it exists, without importing it, and the existing Noble implementation elsewhere. Identity keeps Web Crypto for asynchronous body hashing and loads Ed25519 only for key operations. The Node root uses `timingSafeEqual` for digest comparison. FNV-1a, n-grams, shingles, MinHash, Jaccard and ranking run in TypeScript. CI compares the portable results with rebuilt Rust WASM.
 - The old root consumed randomness and the identity and transport imports set Noble’s shared SHA-512 hook. Awareness now chooses an ID on demand and asynchronous signing requires no global setup. Zod creates its global registry on first schema access. Only `llmtxt/local` imports Drizzle table definitions. Its SQLite driver loads when opening the backend. Blob SQL loads on database access.
 - Node resolves synchronous WASM bindings when a core operation runs. The existing core binary still contains Rust CRDT exports alongside other operations. Use `llmtxt/crdt` and `llmtxt/crdt-primitives` for collaboration. Even those defer the separate Loro runtime until use. The two root compatibility functions forward on demand. Loro remains required. No package code imports `yjs`, so it can move to optional peer status in a separate dependency change.
 

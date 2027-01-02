@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import * as rust from '../../wasm/llmtxt_core.js';
 import { hashBlob, hashContent, fnv1aHash } from '../hash.js';
 import { bodyHashHex } from '../identity/index.js';
@@ -15,7 +16,20 @@ const samples = [
 ];
 
 it('portable digest and UTF-8 comparison parity with the Rust core', async () => {
-  for (const text of [...samples, '\ud800']) {
+  // As in a browser, where Node's crypto module does not exist.
+  const { getBuiltinModule } = process;
+  Object.assign(process, { getBuiltinModule: undefined });
+  const portable: typeof import('../hash.js') = await import(`../hash.js?${'portable'}`);
+  Object.assign(process, { getBuiltinModule });
+  assert.notEqual(portable.hashBlob, hashBlob);
+  const foreign = runInNewContext('new Uint8Array([97, 98, 99])') as Uint8Array;
+  for (const hash of [hashBlob, portable.hashBlob]) assert.equal(hash(foreign), hashContent('abc'));
+  for (const wrong of ['text', new DataView(new ArrayBuffer(4)), new Uint16Array(2)]) {
+    // @ts-expect-error JavaScript callers can pass anything.
+    for (const hash of [hashBlob, portable.hashBlob]) assert.throws(() => hash(wrong), TypeError);
+  }
+  for (const text of [...samples, '\ud800', 'long '.repeat(50_000)]) {
+    assert.equal(portable.hashContent(text), rust.hash_content(text));
     const bytes = new TextEncoder().encode(text);
     const hash = rust.hash_content(text);
     assert.equal(hashContent(text), hash);
