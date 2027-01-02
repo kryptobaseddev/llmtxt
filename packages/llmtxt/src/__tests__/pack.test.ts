@@ -129,7 +129,7 @@ it('refuses xz/1 at open even with a valid index digest', () => {
 
 const LIVE_DIGEST = '11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19';
 const ARCHIVE_DIGEST = 'a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992';
-const SHORT_DIGEST = 'd5dc45bffcdedb79cdd0d44e045322743b553604f8303f51dd52976ee7614c13';
+const SHORT_DIGEST = '912e7db7bd400c2bf32ea4b0eb5998a9d0f4a062b92e79d3550eff7f860102b0';
 
 it('rejects duplicate keys and oversized or ill-typed versions before building', () => {
   const v = versions[0];

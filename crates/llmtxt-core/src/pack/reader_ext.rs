@@ -394,6 +394,10 @@ impl PackReader {
                 actual,
             });
         }
+        // The manifest rows of such a pack took their length from here.
+        if self.has_short_addresses() && restored.len() != obj.raw_len as usize {
+            return Err(PackError::CorruptData("object length mismatch".into()));
+        }
         Ok((actual, restored))
     }
 

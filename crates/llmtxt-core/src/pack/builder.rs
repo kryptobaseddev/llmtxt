@@ -89,7 +89,7 @@ pub struct PackOptions {
     /// `meta["index_web/1"]` at build time (default: `None`).
     pub embed_index_web: Option<IndexProfile>,
     /// Store only as many bytes of each address (SHA-256) as tell the objects of this pack
-    /// apart, 4 at least, and no place that follows from another table (default: `false`).
+    /// apart, 4 at least, and no place or length that follows from another table (default: `false`).
     /// For many short records, where the addresses take a large part of the pack.
     ///
     /// Every read still compares the full SHA-256 that the caller asks for. Lists, manifest
@@ -974,6 +974,7 @@ impl PackBuilder {
         };
         if short {
             tables.shorten_addresses();
+            tables.check_row_lengths()?;
         }
         if let Some(profile) = self.options.embed_index_web {
             let web = IndexWeb::rebuild_with_options(

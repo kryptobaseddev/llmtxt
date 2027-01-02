@@ -128,6 +128,8 @@ pub(crate) struct PagedObjectTable {
     pub(crate) address_len: usize,
     /// Version 3: the different stage lists. Objects name one by its number.
     pub(crate) stage_sets: Vec<Vec<SharedStr>>,
+    /// Version 3: the length of each object, from its chunks or its unwrap tree.
+    pub(crate) lens: Vec<u32>,
     pub(crate) checkpoints: Vec<ObjectPageCheckpoint>,
     pub(crate) unwrap_tree_spans: HashMap<u32, (usize, usize)>,
 }
@@ -213,7 +215,14 @@ impl PagedObjectTable {
                 .sha_at(oid)
                 .ok_or(PackError::OutOfRangeOrdinal("object sha"))?;
             let (raw_len, block, start, len) = if lean {
-                (0, 0, 0, 0) // follow from the chunks, see `set_place`
+                // The rest follows from the chunks, see `set_place`.
+                let len = self.lens.get(oid).copied();
+                (
+                    len.ok_or(PackError::OutOfRangeOrdinal("object len"))?,
+                    0,
+                    0,
+                    0,
+                )
             } else {
                 (
                     r_raw.read_varint_u32()?,
@@ -311,12 +320,8 @@ impl PagedObjectTable {
             }
             next_chunk = chunk_after(&slice_chunks, next_chunk);
 
-            let mut unwrapped_len = None;
             let unwrap_tree = if let Some(&(us, ue)) = self.unwrap_tree_spans.get(&(oid as u32)) {
                 let mut r_u = CursorReader::new(&self.tables_raw[us..ue]);
-                if lean {
-                    unwrapped_len = Some(r_u.read_varint_u32()?);
-                }
                 Some(StoredUnwrapTree::decode(&mut r_u, limits, 0, budget)?)
             } else {
                 None
@@ -334,7 +339,7 @@ impl PagedObjectTable {
                 unwrap_tree,
             };
             if lean {
-                set_place(&mut row, chunks, unwrapped_len);
+                set_place(&mut row, chunks);
             }
             out.push(row);
         }
@@ -382,19 +387,15 @@ fn chunk_after(slices: &[Vec<ChunkRef>], next: u32) -> u32 {
     last.map_or(next, |cid| cid.saturating_add(1))
 }
 
-/// Fill in what format version 3 does not store, by the rules of the builder. The length of an
-/// unwrapped object does not follow from its chunks, so it is stored.
-fn set_place(row: &mut ObjectRow, chunks: &[ChunkLoc], unwrapped_len: Option<u32>) {
+/// Fill in the place, which format version 3 does not store, by the rules of the builder.
+fn set_place(row: &mut ObjectRow, chunks: &[ChunkLoc]) {
     let place = |chunk: &ChunkRef| match *chunk {
         ChunkRef::Local(cid) => chunks.get(cid as usize),
         ChunkRef::BorrowedExternal { .. } => None,
     };
-    let mut all = row.slice_chunks.iter().flatten().filter_map(place);
-    let total: u64 = all.clone().map(|chunk| u64::from(chunk.decoded_len)).sum();
-    row.block = all.next().map_or(0, |chunk| chunk.block_id);
-    // A sum over the limit stays over it, and the read refuses the object.
-    row.raw_len = unwrapped_len.unwrap_or(u32::try_from(total).unwrap_or(u32::MAX));
-    if unwrapped_len.is_none()
+    let first = row.slice_chunks.iter().flatten().find_map(place);
+    row.block = first.map_or(0, |chunk| chunk.block_id);
+    if row.unwrap_tree.is_none()
         && let [slice] = row.slice_chunks.as_slice()
         && let [chunk] = slice.as_slice()
         && let Some(chunk) = place(chunk)
@@ -949,6 +950,11 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         }
     }
 
+    // Version 3 stores a length only for unwrapped objects. Otherwise it is that of the chunks.
+    budget.charge_vec::<u32>(if lean { n_objs } else { 0 }, "object lens")?;
+    let mut lens: Vec<u32> = Vec::new();
+    let len_of = |cid: usize| chunks.get(cid).map_or(0, |chunk| chunk.decoded_len);
+
     let mut max_borrowed_ext: Option<u32> = None;
     let mut next_chunk = 0usize;
     for i in 0..n_objs {
@@ -963,6 +969,9 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
                 if next_chunk >= n_chunks {
                     return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
                 }
+                if !VALIDATE_ONLY {
+                    lens.push(len_of(next_chunk));
+                }
                 next_chunk += 1;
                 continue;
             }
@@ -971,6 +980,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         if n_sl > limits.max_slices_per_object {
             return Err(PackError::AllocationLimitExceeded("slices per object"));
         }
+        let mut total = 0u32;
         for _ in 0..n_sl {
             let n_cr = r.read_varint_u32()? as usize;
             if n_cr > limits.max_chunks {
@@ -988,6 +998,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
                     if prev_local < 0 || (prev_local as usize) >= n_chunks {
                         return Err(PackError::OutOfRangeOrdinal("local chunk ordinal"));
                     }
+                    total = total.saturating_add(len_of(prev_local as usize));
                     next_chunk = prev_local as usize + 1;
                 } else {
                     let ext_obj_idx = tag >> 1;
@@ -999,6 +1010,9 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
                     });
                 }
             }
+        }
+        if lean && !VALIDATE_ONLY {
+            lens.push(total);
         }
     }
 
@@ -1022,15 +1036,22 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         if (oid as usize) >= n_objs {
             return Err(PackError::OutOfRangeOrdinal("unwrap object id"));
         }
-        let start_u = r.pos();
-        if lean && r.read_varint_u32()? as usize > limits.max_object_len {
-            return Err(PackError::AllocationLimitExceeded("object raw_len"));
+        if lean {
+            let len = r.read_varint_u32()?;
+            if !VALIDATE_ONLY {
+                lens[oid as usize] = len;
+            }
         }
+        let start_u = r.pos();
         StoredUnwrapTree::skip_validate(&mut r, limits, 0)?;
         let end_u = r.pos();
         if !VALIDATE_ONLY {
             unwrap_tree_spans.insert(oid, (start_u, end_u));
         }
+    }
+
+    if lens.iter().any(|&len| len as usize > limits.max_object_len) {
+        return Err(PackError::AllocationLimitExceeded("object raw_len"));
     }
 
     // 4. Identifiers
@@ -1065,7 +1086,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
             Some(all_shas.as_slice())
         };
         let m = decode_manifest_section_inner::<VALIDATE_ONLY>(
-            &mut r, n_objs, shas_opt, limits, budget,
+            &mut r, n_objs, shas_opt, lean, &lens, limits, budget,
         )?;
         let rg = decode_ref_graph_section_inner::<VALIDATE_ONLY>(&mut r, limits, budget)?;
         let si = decode_search_index_section_inner::<VALIDATE_ONLY>(&mut r, limits, budget)?;
@@ -1108,6 +1129,7 @@ fn decode_tables_blob_paged_inner<const VALIDATE_ONLY: bool>(
         shas_off,
         address_len,
         stage_sets,
+        lens,
         checkpoints,
         unwrap_tree_spans,
     };
@@ -1380,6 +1402,27 @@ impl PackTables {
             object.sha256 = shorten(&object.sha256, len);
         }
         self.address_len = len as u8;
+    }
+
+    /// Format version 3 stores no length for a row whose body is in the pack, so the two have to
+    /// agree. Rows without a body keep what the host said.
+    pub(crate) fn check_row_lengths(&self) -> Result<(), PackError> {
+        let lens: HashMap<&[u8; 32], u32> = self
+            .objects
+            .iter()
+            .map(|o| (&o.sha256, o.raw_len))
+            .collect();
+        for row in &self.manifest {
+            if lens
+                .get(&row.sha256)
+                .is_some_and(|&len| u64::from(len) != row.byte_size)
+            {
+                return Err(PackError::CorruptData(
+                    "byte_size of a manifest row is not the length of its body".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn format_version(&self) -> u32 {
@@ -1832,7 +1875,7 @@ impl PackTables {
         // 7. Logical manifest (separate from payload dedup)
         let sha_to_oid: HashMap<[u8; 32], u32> =
             self.objects.iter().map(|o| (o.sha256, o.id)).collect();
-        encode_manifest_section(&self.manifest, &sha_to_oid, &mut out);
+        encode_manifest_section(&self.manifest, &sha_to_oid, short.is_some(), &mut out);
 
         // 8. Reference graph (optional, rebuildable)
         encode_ref_graph_section(&self.ref_graph, &mut out);

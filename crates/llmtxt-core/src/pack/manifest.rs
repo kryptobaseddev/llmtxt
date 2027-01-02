@@ -29,7 +29,8 @@ pub struct ManifestRow {
     /// one. A pack with [short addresses](crate::pack::PackOptions::short_addresses) lists only
     /// its first bytes, then zeros.
     pub sha256: [u8; 32],
-    /// Exact byte length of the referenced body.
+    /// Exact byte length of the referenced body. A pack with short addresses takes it from the
+    /// body, so the builder refuses a row that says something else.
     pub byte_size: u64,
     /// Cold archive flag: excluded from default agent map & search unless explicitly requested.
     pub cold: bool,
@@ -98,10 +99,36 @@ pub struct SearchIndexRow {
     pub q_plane: Vec<u8>,
 }
 
+/// Write a number as its difference from the one in the row before.
+fn encode_step(value: u32, prev: &mut i64, out: &mut Vec<u8>) {
+    let step = i64::from(value) - *prev;
+    *prev = i64::from(value);
+    encode_varint_u64(((step << 1) ^ (step >> 63)) as u64, out);
+}
+
+/// Reverse of [`encode_step`]. The caller checks the number against its table.
+fn read_step(
+    r: &mut CursorReader<'_>,
+    prev: &mut i64,
+    what: &'static str,
+) -> Result<usize, PackError> {
+    let coded = r.read_varint_u64()?;
+    let step = (coded >> 1) as i64 ^ -((coded & 1) as i64);
+    *prev = prev
+        .checked_add(step)
+        .ok_or(PackError::OutOfRangeOrdinal(what))?;
+    usize::try_from(*prev).map_err(|_| PackError::OutOfRangeOrdinal(what))
+}
+
 /// Encode `manifest` rows compactly using string dictionaries + `obj_id` lookup (no duplicate SHAs).
+///
+/// With `lean` (format version 3) a row leaves out what follows from others: the length of a
+/// body that is in the pack, and a parent that is the version in the row before. Document and
+/// object are differences from the row before, because rows and objects are mostly in one order.
 pub(crate) fn encode_manifest_section(
     manifest: &[ManifestRow],
     sha_to_obj_id: &HashMap<[u8; 32], u32>,
+    lean: bool,
     out: &mut Vec<u8>,
 ) {
     let mut tasks: BTreeMap<&str, u32> = BTreeMap::new();
@@ -124,11 +151,20 @@ pub(crate) fn encode_manifest_section(
     write_dict(&mut mimes, out);
 
     encode_varint_u32(manifest.len() as u32, out);
+    let (mut prev_slug, mut prev_oid) = (0, 0);
+    let mut prev_uid: Option<&str> = None;
     for m in manifest {
         encode_varint_u32(tasks[m.task.as_str()], out);
-        encode_varint_u32(slugs[m.slug.as_str()], out);
+        let slug = slugs[m.slug.as_str()];
+        if lean {
+            encode_step(slug, &mut prev_slug, out);
+        } else {
+            encode_varint_u32(slug, out);
+        }
         encode_len_prefixed(m.version_uid.as_bytes(), out);
+        let before = prev_uid.replace(&m.version_uid);
         match &m.parent_version_uid {
+            Some(p) if lean && before == Some(p.as_str()) => out.push(2),
             Some(p) => {
                 out.push(1);
                 encode_len_prefixed(p.as_bytes(), out);
@@ -136,14 +172,21 @@ pub(crate) fn encode_manifest_section(
             None => out.push(0),
         }
         encode_varint_u32(mimes[m.mime.as_str()], out);
-        if let Some(&oid) = sha_to_obj_id.get(&m.sha256) {
+        let oid = sha_to_obj_id.get(&m.sha256);
+        if let Some(&oid) = oid {
             out.push(1);
-            encode_varint_u32(oid, out);
+            if lean {
+                encode_step(oid, &mut prev_oid, out);
+            } else {
+                encode_varint_u32(oid, out);
+            }
         } else {
             out.push(0);
             out.extend_from_slice(&m.sha256);
         }
-        encode_varint_u64(m.byte_size, out);
+        if !lean || oid.is_none() {
+            encode_varint_u64(m.byte_size, out);
+        }
         out.push(u8::from(m.cold));
     }
 }
@@ -154,6 +197,8 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
     r: &mut CursorReader<'_>,
     n_objs: usize,
     object_shas: Option<&[[u8; 32]]>,
+    lean: bool,
+    lens: &[u32],
     limits: &Limits,
     budget: &mut AllocBudget,
 ) -> Result<Vec<ManifestRow>, PackError> {
@@ -190,9 +235,15 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
     } else {
         checked_vec_capacity(n, max_aliases, r.remaining(), 6, "manifest rows")?
     };
+    let (mut prev_slug, mut prev_oid) = (0, 0);
+    let mut prev_uid: Option<&str> = None;
     for _ in 0..n {
         let ti = r.read_varint_u32()? as usize;
-        let si = r.read_varint_u32()? as usize;
+        let si = if lean {
+            read_step(r, &mut prev_slug, "manifest slug index")?
+        } else {
+            r.read_varint_u32()? as usize
+        };
         if ti >= n_tasks {
             return Err(PackError::OutOfRangeOrdinal("manifest task index"));
         }
@@ -201,6 +252,7 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
         }
         let version_uid_s = r.read_len_prefixed_str_slice(512, "manifest version_uid")?;
         budget.charge(version_uid_s.len(), "manifest version_uid")?;
+        let before = prev_uid.replace(version_uid_s);
         let has_parent = r.read_u8()?;
         let parent_s = match has_parent {
             0 => None,
@@ -208,6 +260,10 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
                 let p = r.read_len_prefixed_str_slice(512, "manifest parent_version_uid")?;
                 budget.charge(p.len(), "manifest parent_version_uid")?;
                 Some(p)
+            }
+            2 if lean && before.is_some() => {
+                budget.charge(before.map_or(0, str::len), "manifest parent_version_uid")?;
+                before
             }
             _ => {
                 return Err(PackError::CorruptData(
@@ -220,11 +276,19 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
             return Err(PackError::OutOfRangeOrdinal("manifest mime index"));
         }
         let sha_mode = r.read_u8()?;
+        let mut byte_size = None;
         let sha256 = match sha_mode {
             1 => {
-                let oid = r.read_varint_u32()? as usize;
+                let oid = if lean {
+                    read_step(r, &mut prev_oid, "manifest obj_id")?
+                } else {
+                    r.read_varint_u32()? as usize
+                };
                 if oid >= n_objs {
                     return Err(PackError::OutOfRangeOrdinal("manifest obj_id"));
+                }
+                if lean {
+                    byte_size = Some(lens.get(oid).map_or(0, |&len| u64::from(len)));
                 }
                 if VALIDATE_ONLY {
                     [0u8; 32]
@@ -239,7 +303,10 @@ pub(crate) fn decode_manifest_section_inner<const VALIDATE_ONLY: bool>(
                 ));
             }
         };
-        let byte_size = r.read_varint_u64()?;
+        let byte_size = match byte_size {
+            Some(len) => len,
+            None => r.read_varint_u64()?,
+        };
         let cold_flag = r.read_u8()?;
         let cold = match cold_flag {
             0 => false,

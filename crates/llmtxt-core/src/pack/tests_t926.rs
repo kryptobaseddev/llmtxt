@@ -198,8 +198,10 @@ fn short_and_full_packs_hold_the_same_in_every_layout() {
                 for (i, spec) in specs.iter().enumerate() {
                     let body = spec.bytes.clone();
                     if let Some((task, slug, _, _)) = &spec.manifest {
-                        let parent = i.checked_sub(1).map(|i| i.to_string());
-                        builder.add_version(task, slug, i.to_string(), parent, "a", body);
+                        // Several documents, whose names do not rise from one task to the next.
+                        let (task, slug) = (format!("{task}{}", i % 2), format!("{slug}{}", i % 5));
+                        let parent = i.checked_sub(10).map(|i| format!("{i:04}"));
+                        builder.add_version(task, slug, format!("{i:04}"), parent, "a", body);
                     } else {
                         builder.add_object(body);
                     }
@@ -244,6 +246,160 @@ fn short_and_full_packs_hold_the_same_in_every_layout() {
             }
         }
     }
+}
+
+#[test]
+fn a_row_with_another_length_than_its_body_is_refused() {
+    let builder = |short_addresses: bool, byte_size: u64| {
+        let mut builder = PackBuilder::new(PackOptions {
+            short_addresses,
+            ..PackOptions::live()
+        });
+        let row = |version_uid: &str, sha256, byte_size| ManifestRow {
+            task: "t".into(),
+            slug: "d".into(),
+            version_uid: version_uid.into(),
+            parent_version_uid: None,
+            mime: "a".into(),
+            sha256,
+            byte_size,
+            cold: false,
+        };
+        let sha256 = builder.add_object(b"four".to_vec());
+        builder.add_manifest_row(row("1", sha256, byte_size));
+        // Nobody can tell the length of a body that is not here, so it is kept.
+        builder.add_manifest_row(row("2", [7; 32], 99));
+        builder
+    };
+    let sizes = |reader: &PackReader| -> Vec<u64> {
+        let rows = reader.list_manifest().iter();
+        rows.map(|row| row.byte_size).collect()
+    };
+    let (right, _) = builder(true, 4).build_flat().unwrap();
+    assert_eq!(sizes(&PackReader::from_flat(&right).unwrap()), [4, 99]);
+    assert!(matches!(
+        builder(true, 5).build_flat(),
+        Err(PackError::CorruptData(_))
+    ));
+
+    // Version 2 keeps what the host said. Repacking such a pack with short addresses does not.
+    let (wrong, _) = builder(false, 5).build_flat().unwrap();
+    assert_eq!(sizes(&PackReader::from_flat(&wrong).unwrap()), [5, 99]);
+    let limits = Limits::default();
+    assert!(matches!(
+        repack_flat(&wrong, &[], short_options(), codecs(), None, &limits),
+        Err(PackError::CorruptData(_))
+    ));
+    let (mut rows, _) = builder(true, 4).build_tables().unwrap();
+    rows.manifest[0].byte_size = 5;
+    assert!(PackReader::from_tables(rows).is_err());
+}
+
+#[test]
+fn a_wrong_length_in_a_hostile_pack_ends_in_an_error() {
+    let (mut tables, wanted) = varied_pack();
+    let right = PackReader::from_flat(&seal(&tables, &tables.encode_tables_blob(), 3)).unwrap();
+    let object = tables.objects.iter().position(|o| o.raw_len == 10).unwrap();
+    let listed = tables.objects[object].sha256;
+    let ChunkRef::Local(chunk) = tables.objects[object].slice_chunks[0][0] else {
+        panic!("no local chunk");
+    };
+    let size = |reader: &PackReader| {
+        let rows = reader.list_manifest().iter();
+        rows.filter(|row| row.sha256 == listed)
+            .map(|row| row.byte_size)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(size(&right), [10]);
+
+    tables.chunks[chunk as usize].decoded_len = 11;
+    let flat = seal(&tables, &tables.encode_tables_blob(), 3);
+    let mut reader = PackReader::from_flat(&flat).unwrap();
+    assert_eq!(size(&reader), [11]);
+    assert!(matches!(
+        reader.get_listed(&listed, None),
+        Err(PackError::CorruptData(_))
+    ));
+    let asked = wanted.iter().find(|sha| sha[..4] == listed[..4]).unwrap();
+    assert!(reader.get(asked, None).is_err());
+    assert!(reader.unpack_all(None).is_err());
+
+    // More than any object may have is refused before something is listed.
+    tables.chunks[chunk as usize].decoded_len = 40 << 20;
+    tables.objects[object].slice_chunks = vec![vec![ChunkRef::Local(chunk); 2]];
+    let flat = seal(&tables, &tables.encode_tables_blob(), 3);
+    assert!(matches!(
+        PackReader::from_flat(&flat),
+        Err(PackError::AllocationLimitExceeded("object raw_len"))
+    ));
+}
+
+#[test]
+fn manifest_rows_that_point_before_the_first_or_past_the_last_are_refused() {
+    // One row: task 0, document 0, version "v", no parent, mime 0, object 0, not cold.
+    let mut builder = PackBuilder::with_codecs(short_options(), codecs());
+    builder.add_version("t", "d", "v", None, "a", b"text".to_vec());
+    let (tables, _) = builder.build_tables().unwrap();
+    let raw = tables.encode_tables_blob();
+    let row = [0, 0, 1, b'v', 0, 0, 1, 0, 0];
+    let start = raw.len() - 3 - row.len(); // no references and no index after it
+    assert_eq!(raw[start..start + row.len()], row);
+    let open = |place: usize, value: u8| {
+        let mut bad = raw.clone();
+        bad[start + place] = value;
+        PackReader::from_flat(&seal(&tables, &bad, 3)).err()
+    };
+    assert_eq!(open(4, 0), None);
+    for step in [1, 2] {
+        // One before, one after.
+        for place in [1, 7] {
+            let error = open(place, step);
+            assert!(matches!(error, Some(PackError::OutOfRangeOrdinal(_))));
+        }
+    }
+    // There is no row before the first one that could be its parent.
+    assert!(matches!(open(4, 2), Some(PackError::CorruptData(_))));
+}
+
+/// What version 3 works out when it opens a pack counts towards the memory limit like what
+/// version 2 reads.
+#[test]
+fn lengths_and_parents_that_are_not_stored_count_towards_the_memory_limit() {
+    let peak = |parents: bool| {
+        let mut builder = PackBuilder::with_codecs(short_options(), codecs());
+        let uid = |i: usize| format!("{i:0500}");
+        for i in 0..2_000usize {
+            let parent = i.checked_sub(1).filter(|_| parents).map(uid);
+            builder.add_version("t", "d", uid(i), parent, "a", i.to_string().into_bytes());
+        }
+        let (tables, _) = builder.build_tables().unwrap();
+        let codecs = codecs();
+        let peak = tables.flat_open_peak_alloc_bytes(CODEC_ZSTD_1, &codecs);
+        (peak.unwrap(), tables)
+    };
+    let ((with, _), (without, _)) = (peak(true), peak(false));
+    // Almost 1,999 names of 500 bytes. The peak of the other pack lies a little elsewhere.
+    assert!(with > without + 900_000, "{with} {without}");
+
+    let mut many = peak(false).1;
+    many.manifest.clear();
+    let row = many.objects[0].clone();
+    many.objects = (0..50_000u32)
+        .map(|id| {
+            let mut sha256 = [0; 32];
+            sha256[..4].copy_from_slice(&id.to_le_bytes());
+            ObjectRow {
+                id,
+                sha256,
+                ..row.clone()
+            }
+        })
+        .collect();
+    let codecs = codecs();
+    let peak = many.flat_open_peak_alloc_bytes(CODEC_ZSTD_1, &codecs);
+    // The map of addresses, the addresses and the lengths, for each object.
+    let wanted = many.encode_tables_blob().len() + 50_000 * (48 + 32 + 4);
+    assert!(peak.unwrap() >= wanted);
 }
 
 #[test]
@@ -302,7 +458,8 @@ fn what_needs_full_addresses_is_refused() {
 
 #[test]
 fn sequence_keeps_the_order_of_the_versions() {
-    let texts: Vec<Vec<u8>> = (0..50u32)
+    // More than two pages of objects, so that a page starts amid chunks that follow each other.
+    let texts: Vec<Vec<u8>> = (0..600u32)
         .map(|i| format!("record {:08x}", i.wrapping_mul(0x9E37_79B9)).into_bytes())
         .collect();
     let build = |order: &mut dyn Iterator<Item = usize>| {
@@ -316,7 +473,8 @@ fn sequence_keeps_the_order_of_the_versions() {
             builder.add_version("t", format!("d{}", i % 7), i.to_string(), None, "a", text);
         }
         let (tables, _) = builder.build_tables().unwrap();
-        let mut reader = PackReader::from_tables(tables.clone()).unwrap();
+        let (flat, _) = builder.build_flat().unwrap();
+        let mut reader = PackReader::from_flat(&flat).unwrap();
         let all = reader.unpack_all(None).unwrap();
         assert_eq!(all[0].0, alone);
         // One chunk each, in the same order.
@@ -325,9 +483,9 @@ fn sequence_keeps_the_order_of_the_versions() {
         }
         all.into_iter().skip(1).map(|(_, bytes)| bytes).collect()
     };
-    let forward: Vec<Vec<u8>> = build(&mut (0..50));
+    let forward: Vec<Vec<u8>> = build(&mut (0..600));
     assert_eq!(forward, texts);
-    let mut backward: Vec<Vec<u8>> = build(&mut (0..50).rev());
+    let mut backward: Vec<Vec<u8>> = build(&mut (0..600).rev());
     backward.reverse();
     assert_eq!(backward, texts);
 }

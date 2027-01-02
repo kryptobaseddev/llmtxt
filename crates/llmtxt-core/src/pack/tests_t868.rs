@@ -1051,7 +1051,7 @@ fn fixed_input_gives_fixed_bytes() {
                 block_target_bytes: 64 << 10,
                 ..PackOptions::live()
             },
-            "d5dc45bffcdedb79cdd0d44e045322743b553604f8303f51dd52976ee7614c13",
+            "912e7db7bd400c2bf32ea4b0eb5998a9d0f4a062b92e79d3550eff7f860102b0",
         ),
     ] {
         // As in the WASM build: no archives are unpacked, and zstd is the only codec.

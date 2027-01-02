@@ -343,6 +343,9 @@ impl PackReader {
             }
         }
 
+        if short.is_some() {
+            tables.check_row_lengths()?;
+        }
         let pack_digest = crate::pack::index_web::pack_digest(&tables);
         Self::assemble(
             address_len,
