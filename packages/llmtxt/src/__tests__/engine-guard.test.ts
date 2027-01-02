@@ -8,6 +8,7 @@ import {
   crdt_get_text, crdt_make_incremental_update, crdt_make_state, crdt_make_text_update,
   crdt_merge_updates, crdt_state_vector,
 } from '../crdt-primitives.js';
+import { guardEngine } from '../engine-guard.js';
 import { expand, scan } from '../lmd/index.js';
 import { build, open } from '../pack/index.js';
 
@@ -85,13 +86,49 @@ it('handles a crash inside a callback of another call', () => {
       return { text: 'inside', address, hash: '1' };
     },
   };
-  try {
-    expand(source, resolver);
-  } catch (error) {
-    assert.ok(error instanceof Error);
-  }
+  assert.throws(() => expand(source, resolver), /crashed in a callback/);
   assert.ok(inner > 0);
   assert.equal(crdt_get_text(canary), 'canary');
+});
+
+it('recognises crashes of another realm, and no other errors', () => {
+  const fail = (code: string) => {
+    let retired = 0;
+    const engine = guardEngine({ call: () => runInNewContext(code), fine: () => 1 }, () => retired++);
+    assert.throws(() => engine.call());
+    return { retired, engine };
+  };
+  const trap = fail('throw new WebAssembly.RuntimeError("unreachable")');
+  assert.equal(trap.retired, 1);
+  assert.throws(() => trap.engine.fine(), reopen);
+  assert.equal(fail('(function f() { f(); })()').retired, 1);
+  for (const code of ['throw new Error("no")', 'throw new RangeError("no")', 'throw undefined']) {
+    const other = fail(code);
+    assert.equal(other.retired, 0, code);
+    assert.equal(other.engine.fine(), 1);
+  }
+});
+
+it('releases an object once when it is disposed', () => {
+  let freed = 0;
+  class Thing {
+    __wbg_ptr = 1;
+    __destroy_into_raw() {
+      const pointer = this.__wbg_ptr;
+      this.__wbg_ptr = 0;
+      return pointer;
+    }
+    free() {
+      if (this.__destroy_into_raw()) freed++;
+    }
+  }
+  const raw = Thing.prototype as unknown as Record<symbol, unknown>;
+  raw[Symbol.dispose] = Thing.prototype.free;
+  const engine = guardEngine({ Thing }, () => {});
+  const thing = new engine.Thing() as unknown as Record<symbol, () => void>;
+  thing[Symbol.dispose]();
+  assert.equal(raw[Symbol.dispose], Thing.prototype.free);
+  assert.equal(freed, 1);
 });
 
 it('collects objects that nobody closed, before and after a crash', async () => {

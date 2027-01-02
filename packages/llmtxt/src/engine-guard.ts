@@ -7,8 +7,11 @@ interface Handle {
 
 /** A call that stopped inside WASM, as opposed to one that returned an error. */
 function crashed(error: unknown): boolean {
-  return error instanceof WebAssembly.RuntimeError
-    || (error instanceof RangeError && /call stack/i.test(error.message));
+  // By name, because an error of another realm (vm contexts, jest) is no instance of ours.
+  // No regular expression: near the end of the stack compiling one fails too.
+  const { name, message } = (error ?? {}) as Partial<Error>;
+  return name === 'RuntimeError'
+    || (name === 'RangeError' && String(message).includes('call stack'));
 }
 
 /**
@@ -26,8 +29,9 @@ export function guardEngine<T extends object>(engine: T, retire: () => void): T 
     if (broken) {
       throw new Error('llmtxt: the engine was restarted after a crash. Open this pack or session again');
     }
+    let result: R;
     try {
-      return call();
+      result = call();
     } catch (error) {
       if (!crashed(error)) throw error;
       if (!broken) {
@@ -36,6 +40,9 @@ export function guardEngine<T extends object>(engine: T, retire: () => void): T 
       }
       throw new Error('llmtxt: the engine crashed on this input and was restarted', { cause: error });
     }
+    // A callback crashed the engine and caught the error, so this result cannot be trusted.
+    if (broken) throw new Error('llmtxt: the engine crashed in a callback of this call and was restarted');
+    return result;
   }
 
   // The generated finalizers would call into a retired engine and crash the process.
@@ -70,6 +77,9 @@ export function guardEngine<T extends object>(engine: T, retire: () => void): T 
       if (broken) this.__destroy_into_raw();
       else run(() => free.call(this));
     };
+    if (Symbol.dispose in type.prototype) {
+      Object.defineProperty(type.prototype, Symbol.dispose, { value: type.prototype.free });
+    }
     function adopt(handle: Handle): Handle {
       // Taking the pointer cancels the generated finalizer.
       const pointer = handle.__destroy_into_raw();

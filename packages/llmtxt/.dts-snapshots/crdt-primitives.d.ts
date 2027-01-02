@@ -179,6 +179,9 @@ export declare function crdt_make_text_update(state: Buffer, operations: readonl
  * one-letter edits take about 0.5 KB. The identity never leaves the session. Open a new
  * session after a restart, and one per open editor. Call close() when done, because the
  * section stays in WASM memory until then.
+ *
+ * After a crash of the engine on damaged data, here or in another call, every method but
+ * close() throws. Open a new session from the last saved state.
  */
 export declare class CrdtTextSession {
     #private;
