@@ -6,8 +6,9 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 
-const MAX_VERSIONS: usize = 16_384;
-const MAX_BUILD_BYTES: usize = 16 << 20;
+const MAX_VERSIONS: usize = 262_144;
+// A build holds the bodies several times, and WASM memory ends at 4 GiB.
+const MAX_BUILD_BYTES: usize = 512 << 20;
 const MAX_PACK_BYTES: usize = 128 << 20;
 const MAX_QUERY_BYTES: usize = 64 << 10;
 // The call blocks JavaScript, so bound the work a small hostile pack can cause.
@@ -49,9 +50,10 @@ fn key(row: &JsValue) -> Result<(String, String, String), JsError> {
     ))
 }
 
-/// Build one self-contained pack from version records and their raw byte views.
+/// Build one self-contained pack from version records and their raw byte views, with at most
+/// `max_bytes` of bodies.
 #[wasm_bindgen]
-pub fn pack_build(versions: &JsValue) -> Result<Vec<u8>, JsError> {
+pub fn pack_build(versions: &JsValue, max_bytes: u32, archive: bool) -> Result<Vec<u8>, JsError> {
     let rows = versions
         .dyn_ref::<Array>()
         .ok_or_else(|| JsError::new("expected an array of pack versions"))?;
@@ -60,11 +62,16 @@ pub fn pack_build(versions: &JsValue) -> Result<Vec<u8>, JsError> {
         return Err(JsError::new("too many pack versions"));
     }
     let mut seen = HashSet::new();
-    let mut remaining = MAX_BUILD_BYTES;
+    let mut remaining = MAX_BUILD_BYTES.min(max_bytes as usize);
+    let options = if archive {
+        PackOptions::archive()
+    } else {
+        PackOptions::live()
+    };
     let mut builder = PackBuilder::new(PackOptions {
         // Neither DEFLATE re-encoder is present in the npm builds.
         enable_unwrap: false,
-        ..PackOptions::live()
+        ..options
     });
     for i in 0..count {
         let row = rows.get(i);
