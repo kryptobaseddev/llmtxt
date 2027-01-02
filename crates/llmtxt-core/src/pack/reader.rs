@@ -825,24 +825,13 @@ impl PackReader {
         let mut hits: Vec<[u8; 32]> = Vec::new();
         let lim = self.limits;
 
-        // 1. Packed objects via IdentDict fast-path + VocabFreeHybridIndex (paged scan!)
+        // 1. Packed objects, skipping blocks by the search index. The identifier table cannot
+        //    skip any: it does not know a value that is part of a longer one.
         if !self.blocks.is_empty() {
             let num_blocks = self.blocks.len();
-            let ident_mask = if num_blocks <= 64 {
-                self.ident_dict
-                    .as_ref()
-                    .and_then(|d| d.query_block_mask(literal))
-            } else {
-                None
-            };
             let cand_blocks: Vec<u32> = match self.pack_search {
-                Some(ref sidx) => sidx.query_groups(literal, ident_mask),
-                None => match ident_mask {
-                    Some(m) if num_blocks <= 64 => (0..num_blocks as u32)
-                        .filter(|&g| ((m >> g) & 1) == 1)
-                        .collect(),
-                    _ => (0..num_blocks as u32).collect(),
-                },
+                Some(ref sidx) => sidx.query_groups(literal),
+                None => (0..num_blocks as u32).collect(),
             };
 
             let mut cand_block_mask = vec![false; num_blocks];
@@ -937,7 +926,7 @@ impl PackReader {
         // 2. External objects via ext_search index (or full batched fetch if disabled)
         if !self.references.is_empty() {
             let cand_ext_groups: Vec<u32> = match self.ext_search {
-                Some(ref esidx) => esidx.query_groups(literal, None),
+                Some(ref esidx) => esidx.query_groups(literal),
                 None => (0..self.ext_groups.len() as u32).collect(),
             };
             let mut cand_refs: Vec<usize> = Vec::new();

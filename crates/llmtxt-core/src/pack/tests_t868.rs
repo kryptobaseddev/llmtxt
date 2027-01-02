@@ -742,3 +742,62 @@ fn optional_rebuildable_index_tables_and_restart_restore() {
         }]
     );
 }
+
+#[test]
+fn indexed_search_finds_everything_a_plain_scan_finds() {
+    let mut state = 7u64;
+    let mut random = |limit: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % limit
+    };
+    let words: Vec<String> = (0..300)
+        .map(|_| {
+            let length = 1 + random(10);
+            (0..length)
+                .map(|_| (b'a' + random(26) as u8) as char)
+                .collect()
+        })
+        .collect();
+    for _ in 0..12 {
+        let mut options = PackOptions::live();
+        options.block_target_bytes = 4096 << random(4);
+        let mut builder = PackBuilder::new(options);
+        let mut files = Vec::new();
+        for i in 0..30 {
+            let mut text = String::new();
+            let size = 10 + random(3_000);
+            while text.len() < size {
+                text += &words[random(words.len())];
+                text += [" ", " ", "-", "\n", "Ab"][random(5)];
+            }
+            // A value of its own, one inside a longer value, and one joined to other digits.
+            let value = hex::encode(sha256_bytes(&[i / 2]));
+            text += &format!("\n{value}\nff{} {}\n", &value[..40], &value[24..]);
+            builder.add_object(text.clone().into_bytes());
+            files.push(text);
+        }
+        let (flat, _) = builder.build_flat().expect("build");
+        let mut reader = PackReader::from_flat(&flat).expect("open");
+        for length in (1..40).chain([40, 64]) {
+            let file = &files[random(files.len())];
+            let from = random(file.len() - length);
+            let value = file.len() - 66 - 64 - 2 + 1;
+            for start in [from, value.min(file.len() - length)] {
+                let literal = &file.as_bytes()[start..start + length];
+                let found = reader.search(literal, None).expect("search");
+                let wanted = files
+                    .iter()
+                    .filter(|file| file.as_bytes().windows(length).any(|part| part == literal));
+                let wanted: std::collections::BTreeSet<_> =
+                    wanted.map(|file| sha256_bytes(file.as_bytes())).collect();
+                let literal = String::from_utf8_lossy(literal);
+                assert!(
+                    found.iter().eq(wanted.iter()),
+                    "{length} bytes: {literal:?}"
+                );
+            }
+        }
+    }
+}

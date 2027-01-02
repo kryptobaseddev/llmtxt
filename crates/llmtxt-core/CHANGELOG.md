@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zstd_decompress_bounded`, `decompress_bytes_bounded` and `decompress_bounded` limit the output size. (T862)
 
 ### Fixed
+- Searching a pack for a text of exactly 13 bytes found nothing in longer files, and searching for a SHA-256, SHA-1 or UUID value missed files where it is part of a longer value. The index now only skips blocks that cannot match. Packs written before are searched correctly too. (T928)
 - Legacy zlib data that was cut off is an error in every decompression function, not a shorter result. (T862)
 
 ### Changed

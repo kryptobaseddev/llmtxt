@@ -54,7 +54,9 @@ pub fn extract_winnowed_qgrams(data: &[u8], q: usize, win: usize, out: &mut Vec<
         return;
     }
     let n_grams = data.len() - q + 1;
-    if win <= 1 || n_grams <= win {
+    // Exactly one window has one minimizer. All of them would ask for more than a longer
+    // text around it has stored.
+    if win <= 1 || n_grams < win {
         out.reserve(n_grams);
         for i in 0..n_grams {
             out.push(hash_bytes(&data[i..i + q]));
@@ -259,18 +261,8 @@ impl VocabFreeHybridIndex {
     }
 
     /// Return all candidate group IDs that might contain `literal` (zero false negatives).
-    pub fn query_groups(&self, literal: &[u8], ident_mask: Option<u64>) -> Vec<u32> {
-        let mut active: Vec<u32> = if let Some(mask) = ident_mask {
-            if self.num_groups <= 64 {
-                (0..self.num_groups)
-                    .filter(|&g| ((mask >> g) & 1) == 1)
-                    .collect()
-            } else {
-                (0..self.num_groups).collect()
-            }
-        } else {
-            (0..self.num_groups).collect()
-        };
+    pub fn query_groups(&self, literal: &[u8]) -> Vec<u32> {
+        let mut active: Vec<u32> = (0..self.num_groups).collect();
         if active.is_empty() || literal.is_empty() {
             return active;
         }
