@@ -111,6 +111,7 @@ export interface PackApi {
    * and options give the same bytes, in any order unless `order` is `'sequence'`.
    *
    * @throws RangeError for more versions, or a `maxBytes` or `blockBytes` out of range.
+   * @throws TypeError for an unknown option or a value of the wrong type.
    */
   build(versions: readonly PackVersion[], options?: PackBuildOptions): Uint8Array;
   /**
@@ -147,12 +148,24 @@ function byteView(value: Uint8Array): Uint8Array {
   return view;
 }
 
+const BUILD_OPTIONS = ['profile', 'order', 'shortAddresses', 'blockBytes', 'maxBytes'];
+
+// A misspelled option would otherwise be ignored, and the caller gets another pack than asked for.
+function checkOptions(options: unknown, known: readonly string[]): void {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new TypeError('expected options');
+  }
+  for (const name of Object.keys(options)) {
+    if (!known.includes(name)) throw new TypeError(`unknown pack option: ${name}`);
+  }
+}
+
 /** Wrap the selected WASM instance without loading either target here. */
 export function createPack(wasm: () => Bindings): PackApi {
   return {
     build(versions, options = {}) {
       const { pack_build } = wasm();
-      if (typeof options !== 'object' || options === null) throw new TypeError('expected options');
+      checkOptions(options, BUILD_OPTIONS);
       const {
         profile = 'live', order = 'history', shortAddresses = false,
         maxBytes = DEFAULT_BUILD_BYTES, blockBytes,
@@ -173,9 +186,16 @@ export function createPack(wasm: () => Bindings): PackApi {
       const rows = versions.map(({ task, slug, versionUid, parentVersionUid, mime, bytes }) => ({
         task, slug, versionUid, parentVersionUid, mime, bytes: byteView(bytes),
       }));
-      return pack_build(
-        rows, maxBytes, profile === 'archive', order === 'sequence', shortAddresses, blockBytes,
-      );
+      try {
+        return pack_build(
+          rows, maxBytes, profile === 'archive', order === 'sequence', shortAddresses, blockBytes,
+        );
+      } catch (error) {
+        if (blockBytes !== undefined && String(error).includes('max_blocks_per_read')) {
+          throw new RangeError('blockBytes is too small: one version needs more than 64 blocks', { cause: error });
+        }
+        throw error;
+      }
     },
     open(data) {
       const { PackArchive } = wasm();
@@ -185,8 +205,12 @@ export function createPack(wasm: () => Bindings): PackApi {
         return reader;
       }
       return {
-        list: ({ fullAddresses = false } = {}) =>
-          JSON.parse(current().list(fullAddresses)) as PackEntry[],
+        list(options = {}) {
+          checkOptions(options, ['fullAddresses']);
+          const { fullAddresses = false } = options;
+          if (typeof fullAddresses !== 'boolean') throw new TypeError('fullAddresses must be a boolean');
+          return JSON.parse(current().list(fullAddresses)) as PackEntry[];
+        },
         read: (version) => current().read(version),
         search: (literal) => JSON.parse(current().search(byteView(literal))) as PackEntry[],
         verify: () => current().verify(),

@@ -147,11 +147,13 @@ CREATE TABLE ext_references (
 2. **Stage dictionary**: `varint(S)`, sorted `lstr(stage_id)` x `S`.
 3. **Objects** (ordered deterministically: unmanifested objects first, then manifest document families contiguous newest-to-oldest along parent chains, then external objects):
    - `varint(N)`, `[u8; 32]` `sha256` x `N`, `varint(raw_len)` x `N`, `varint(block)` x `N`, `varint(start)` x `N`, `varint(len)` x `N`.
-   - Per-object stages (`varint(k)`, `varint(stage_dict_idx)` x `k`), slice chunk recipes (low bit `0` = local zigzag-delta chunk id; low bit `1` = borrowed external `(ext_obj_idx, offset, len)`), and sparse unwrap trees.
+   - Per-object stages (`varint(k)`, `varint(stage_dict_idx)` x `k`), slice chunk recipes, and sparse unwrap trees.
+   - **Chunk recipes**: for each object `varint(slices)`, and for each slice `varint(chunks)` and then the chunks. A chunk is `varint(tag)`. Low bit `0`: `tag >> 1` is the zigzag difference from the last chunk id of the same slice, from 0 for the first. Low bit `1`: a borrowed external part, `tag >> 1` is its external object, and `varint(offset)`, `varint(len)` follow.
+   - **Unwrap trees**: `varint(trees)`, then `varint(obj_id)` and the tree (section 6.2) for each.
 4. **Identifiers**: `varint(I)`, `(lstr(kind), u8(width), lbytes(entries), u8(mask_width), lbytes(block_masks))` x `I`.
 5. **External references**: kind dictionary + columnar `(obj_id, kind_idx, group_id, locator)`.
-6. **Meta**: `varint(M)`, sorted `(lstr(k), lbytes(v))` x `M`.
-7. **Manifest**: dictionaries for `task`, `slug`, `mime`; then `varint(A)` rows of `(task_idx, slug_idx, lstr(version_uid), opt_lstr(parent_version_uid), mime_idx, sha_ref, varint64(byte_size))` where `sha_ref` is `0x01 <varint obj_id>` when the body is in `objects` (avoiding duplicate 32-byte SHAs on wire) or `0x00 <[u8; 32]>`.
+6. **Meta**: `varint(M)`, sorted `(lstr(k), lbytes(v))` x `M`. A host can add its own entries. The engine writes `format` (`ltxp/2`, or `ltxp/3` with short addresses; information only), `meta_codec` (a block codec id), `chunk_encoding` (two bytes, section 6.1) and, with `wrt/1`, `wrt_dict`.
+7. **Manifest**: dictionaries for `task`, `slug`, `mime`; then `varint(A)` rows of `(task_idx, slug_idx, lstr(version_uid), opt_lstr(parent_version_uid), mime_idx, sha_ref, varint64(byte_size), u8(cold))` where `sha_ref` is `0x01 <varint obj_id>` when the body is in `objects` (avoiding duplicate 32-byte SHAs on wire) or `0x00 <[u8; 32]>`. `opt_lstr` is `0x00` for none, or `0x01` and the `lstr`. `cold` is `1` for an archived version.
 8. **Reference graph**: kind dictionary + `varint(E)` rows of `(lstr(from_id), lstr(to_id), varint(kind_idx))`.
 9. **Search index**: `varint(G)` rows of `(lstr(scope), varint(group_id), varint(tok_buckets), varint(bg_buckets), varint(q_buckets), u8(q), u8(win), lbytes(tok_plane), lbytes(bg_plane), lbytes(q_plane))`.
 
@@ -163,7 +165,7 @@ CREATE TABLE ext_references (
 2. **Objects**: `varint(N)`, the first `n` bytes of each SHA-256 x `N`, all different. Then the different stage lists once, `varint(L)`, `(varint(k), varint(stage_dict_idx) x k)` x `L`, and `varint(list)` x `N`. There are no columns for `raw_len`, `block`, `start` and `len`.
 3. **Chunk recipes**: `0` is an object of one chunk, the one after the last chunk of the object before (the first object: chunk 0). An object without chunks does not count. Anything else is the number of slices and one, then the slices as in version 2.
 4. **Unwrap trees**: `varint(raw_len)` stands between the object number and the tree.
-5. **Manifest rows**: `slug_idx` and `obj_id` are zigzag differences (`varint64`) from the last row that has one, from 0 for the first. The byte before the parent is `0` for none, `1` before a string, and `2` if the parent is the `version_uid` of the row before. A row whose body is in the pack has no `byte_size`. A row whose body is not in the pack keeps its full SHA-256 and its `byte_size`.
+5. **Manifest rows**: fields and their order are those of version 2, with these differences. `slug_idx` and `obj_id` are zigzag differences (`varint64`) from the last row that has one, from 0 for the first. The byte before the parent is `0` for none, `1` before a string, and `2` if the parent is the `version_uid` of the row before. A row whose body is in the pack has no `byte_size`. A row whose body is not in the pack keeps its full SHA-256 and its `byte_size`.
 6. Everything else is as in version 2. `ext_references` is empty, and a chunk holds no `objref/1`.
 
 A reader fills in what is missing: `block` is the block of the first chunk, or 0. `start` and `len` are those of the chunk for an object of exactly one chunk that is not unwrapped, else 0. `raw_len` is the sum of `decoded_len`, unless it is stored with an unwrap tree, and the `byte_size` of a manifest row is the `raw_len` of its object. A read compares `raw_len` with the restored bytes, so a pack that lies about a length lists it, but gives an error for the body. The builder refuses a row whose `byte_size` is not the length of its body, also when it repacks an older pack with such a row.
@@ -213,6 +215,38 @@ Stages execute in pack order and are accepted for an object only when pack-time 
 
 - **Stages**: `b64/1`, `zip/1`, `deflate/1` (`0x01` optional `pack-zlib`, `0x02` optional `pack-preflate`), `chunk/1`, `objref/1`, `ids/1`, `wrt/1`, `derive/1` (generic external `Source`, off by default).
 - **Block codecs**: `zstd/1` (default, always available including `wasm32-unknown-unknown`), `raw/1` (always available), `xz/1` (optional native `pack-xz` feature).
+
+### 6.1 How a chunk is stored
+
+The stored bytes of a chunk lie in its block, one chunk after the other in the order of the chunk ids. An object without an unwrap tree is its chunks, each decoded, joined. The two bytes of `chunk_encoding` say what was done to **every** chunk of the pack: the first is not 0 if identifiers were replaced (`ids/1`, `objref/1`), the second is not 0 if words were (`wrt/1`). If the entry is missing, the first counts as set when the identifier section has rows, the second when `wrt_dict` exists. With both 0 a chunk is stored as it is. The stage list of an object is information and does not change how its chunks are decoded.
+
+With either set, a reader goes through the stored bytes from the start:
+
+| Byte | Followed by | Stands for |
+|---|---|---|
+| `00..7F` | | itself |
+| `80..CF` | | word `b - 0x80` of the first word list |
+| `D0..F9` | one byte `c`, `01..FE` | word `(b - 0xD0) * 254 + c - 1` of the second word list |
+| `FA` | `varint` | 64 hex digits: the SHA-256 of the object with this id (`objref/1`) |
+| `FB` | `varint` | 64 hex digits: entry of the identifiers of kind `sha256` |
+| `FC` | `varint` | 40 hex digits: entry of kind `sha1` |
+| `FD` | `varint` | entry of kind `uuid`, as 8-4-4-4-12 hex digits with hyphens |
+| `FE` | | not used by the writer |
+| `FF` | one byte | that byte. The writer puts it before every byte from `80` on |
+
+Hex digits are lowercase. Entries count from 0 in their row. Words hold only `A-Z a-z 0-9 _ -`, so a word never needs another step. A number, code or byte that is missing or out of range is damage. The result has `decoded_len` bytes.
+
+`wrt_dict` is `varint(n1)`, at most 80, `varint(n2)`, at most 10,668, then the `n1` words of the first list and the `n2` words of the second. A word is `u8(shared)`, `u8(rest)` and `rest` bytes: it starts with the first `shared` bytes of the word before it in the same list. `shared` is 0 for the first word of each list. Nothing follows.
+
+### 6.2 Unwrap trees
+
+An object with an unwrap tree (`b64/1`, `zip/1`, `deflate/1`) has several slices. Each slice is its chunks, decoded and joined. A tree is:
+
+- `varint(skeleton_slice)`, `varint(nodes)`, and for each node `varint(parent_offset)`, `u8(is_base64)`, `varint(zip_skeleton_slice)`, `varint(members)`.
+- For each member, right after its node: `varint(skeleton_offset)`, `varint(comp_len)`, `varint(child)`, and `01` with `u8(level)` (stock zlib, raw DEFLATE, window 15, memory level 8) or `02` with `lbytes(corrections)` of `preflate-rs`.
+- After all nodes `varint(children)` and the children, each a tree of this form.
+
+To restore a tree, take the skeleton slice. At the `parent_offset` of each node insert its ZIP file, as Base64 with padding if `is_base64` is not 0. The ZIP file is the ZIP skeleton slice with a DEFLATE stream inserted at the `skeleton_offset` of each member: the restored child with that number, compressed again by the recipe to exactly `comp_len` bytes. Offsets count in the skeleton without the insertions and do not go down.
 
 ---
 

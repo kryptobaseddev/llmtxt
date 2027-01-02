@@ -157,6 +157,26 @@ it('rejects duplicate keys and oversized or ill-typed versions before building',
   for (const blockBytes of [0, 4_095, 4_096.5, NaN, 16 * 2 ** 20 + 1]) {
     assert.throws(() => pack.build([v], { blockBytes }), /blockBytes/);
   }
+  // @ts-expect-error A misspelled option is an error, not ignored.
+  assert.throws(() => pack.build([v], { shortaddresses: true }), /unknown pack option: shortaddresses/);
+  // @ts-expect-error A list is not an object of options.
+  assert.throws(() => pack.build([v], []), /expected options/);
+  let state = 1;
+  const noise = new Uint8Array(400_000).map(() => (state = (state * 48_271) % 2_147_483_647) >> 8);
+  assert.throws(
+    () => pack.build([{ ...v, bytes: noise }], { blockBytes: 4_096 }),
+    { name: 'RangeError', message: /blockBytes is too small/ },
+  );
+  const archive = pack.open(pack.build([v], { shortAddresses: true }));
+  try {
+    for (const options of [null, 5, true, [], { fullAddresses: 'yes' }, { fullAddresses: 1 }, { full: true }]) {
+      // @ts-expect-error JavaScript callers can pass any value.
+      assert.throws(() => archive.list(options), TypeError);
+    }
+    assert.equal(archive.list({ fullAddresses: undefined })[0].sha256, null);
+  } finally {
+    archive.close();
+  }
   // @ts-expect-error JavaScript callers can pass text in place of a byte view.
   assert.throws(() => pack.build([{ ...v, bytes: 'not bytes' }]), /Uint8Array/);
 });
