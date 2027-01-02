@@ -1,5 +1,20 @@
 {
   "schemaVersion": 1,
   "id": "b13d4023-e379-45c1-b0f9-f49f361352b7",
-  "name": "llmtxt"
+  "name": "llmtxt",
+  "resumeAnchors": {
+    "schemaVersion": 1,
+    "projectId": "b13d4023-e379-45c1-b0f9-f49f361352b7",
+    "rootTaskIds": [
+      "T851"
+    ],
+    "continuation": {
+      "kind": "task",
+      "id": "T851"
+    },
+    "source": {
+      "kind": "task",
+      "id": "T851"
+    }
+  }
 }
