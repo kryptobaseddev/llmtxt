@@ -4,22 +4,37 @@
 //!
 //! The folder holds files named by their SHA-256, also in subfolders of two letters. Each line
 //! of the list is `document TAB order TAB sha256`, where order is a number. Nothing is written.
+//! It ends with an error if a file is missing or damaged, or does not come back exactly.
 
 use llmtxt_core::pack::{PackBuilder, PackOptions, PackReader, sha256_bytes};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::{env, fs};
 
 type Failure = Box<dyn std::error::Error>;
 
-fn find(folder: &Path, files: &mut HashMap<String, std::path::PathBuf>) -> Result<(), Failure> {
+// The errors of the reader name digests, so they are not passed on.
+const UNREADABLE: &str = "a record could not be read back";
+
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Files by their hash. A name without an ending wins over one with an ending.
+fn find(folder: &Path, files: &mut HashMap<String, PathBuf>) -> Result<(), Failure> {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
         if path.is_dir() {
             find(&path, files)?;
-        } else if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
-            files.insert(name.to_ascii_lowercase(), path);
+            continue;
+        }
+        let text = |part: Option<&OsStr>| part.and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+        if let Some(name) = text(path.file_name()).filter(|name| is_hash(name)) {
+            files.insert(name, path);
+        } else if let Some(stem) = text(path.file_stem()).filter(|stem| is_hash(stem)) {
+            files.entry(stem).or_insert(path);
         }
     }
     Ok(())
@@ -33,51 +48,59 @@ fn main() -> Result<(), Failure> {
     let mut files = HashMap::new();
     find(Path::new(folder), &mut files)?;
 
-    let mut documents: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-    for line in fs::read_to_string(list)?
-        .lines()
-        .filter(|line| !line.is_empty())
-    {
+    // A set, so that a line that stands twice counts once.
+    let mut documents: BTreeMap<String, BTreeSet<(u64, String)>> = BTreeMap::new();
+    for line in fs::read_to_string(list)?.lines() {
+        if line.is_empty() {
+            continue;
+        }
         let fields: Vec<&str> = line.split('\t').collect();
         let [document, order, hash] = fields[..] else {
             return Err("a line of the list does not have three fields".into());
         };
-        let revision = (order.parse()?, hash.to_ascii_lowercase());
-        documents.entry(document.into()).or_default().push(revision);
+        let hash = hash.to_ascii_lowercase();
+        if !is_hash(&hash) {
+            return Err("a line of the list has no SHA-256".into());
+        }
+        let revision = (order.parse()?, hash);
+        documents
+            .entry(document.into())
+            .or_default()
+            .insert(revision);
     }
 
     let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
-    let (mut revisions, mut missing, mut damaged) = (0, 0, 0);
-    let (mut all_bytes, mut first_bytes) = (0, 0);
-    for history in documents.values_mut() {
-        history.sort();
-        history.retain(|(_, hash)| {
-            let known = contents.contains_key(hash);
-            let read = || files.get(hash).and_then(|path| fs::read(path).ok());
-            let Some(bytes) = (if known { None } else { read() }) else {
-                missing += usize::from(!known);
-                return known;
-            };
-            if hex::encode(sha256_bytes(&bytes)) != *hash {
-                damaged += 1;
-                return false;
+    let (mut missing, mut damaged) = (0, 0);
+    let wanted: BTreeSet<&String> = documents.values().flatten().map(|(_, hash)| hash).collect();
+    for hash in wanted {
+        match files.get(hash).and_then(|path| fs::read(path).ok()) {
+            None => missing += 1,
+            Some(bytes) if hex::encode(sha256_bytes(&bytes)) != *hash => damaged += 1,
+            Some(bytes) => {
+                contents.insert(hash.clone(), bytes);
             }
-            contents.insert(hash.clone(), bytes);
-            true
-        });
-        revisions += history.len();
-        let sizes = history.iter().map(|(_, hash)| contents[hash].len());
-        all_bytes += sizes.clone().sum::<usize>();
-        first_bytes += sizes.clone().next().unwrap_or(0);
+        }
     }
+    let listed: usize = documents.values().map(BTreeSet::len).sum();
+    let size = |(_, hash): &(u64, String)| contents.get(hash).map_or(0, Vec::len);
+    let first_bytes: usize = documents
+        .values()
+        .filter_map(BTreeSet::first)
+        .map(size)
+        .sum();
+    let all_bytes: usize = documents.values().flatten().map(size).sum();
+    for history in documents.values_mut() {
+        history.retain(|(_, hash)| contents.contains_key(hash));
+    }
+    let revisions: usize = documents.values().map(BTreeSet::len).sum();
     let distinct: usize = contents.values().map(Vec::len).sum();
     println!("documents\t{}", documents.len());
-    println!("revisions\t{revisions}");
+    println!("revisions_listed\t{listed}\nrevisions_measured\t{revisions}");
     println!("files_missing\t{missing}\nfiles_damaged\t{damaged}");
     println!("bytes_all_revisions\t{all_bytes}");
     println!("bytes_first_revisions\t{first_bytes}");
     println!(
-        "distinct_files\t{}\nbytes_distinct\t{distinct}",
+        "files_found\t{}\nbytes_distinct\t{distinct}",
         contents.len()
     );
 
@@ -97,7 +120,7 @@ fn main() -> Result<(), Failure> {
     ] {
         let started = Instant::now();
         let mut builder = PackBuilder::new(options);
-        for (number, history) in documents.values().enumerate() {
+        for (document, history) in &documents {
             let mut parent = None;
             let mut seen = HashSet::new();
             for (order, hash) in history {
@@ -108,7 +131,7 @@ fn main() -> Result<(), Failure> {
                 }
                 builder.add_version(
                     "store",
-                    number.to_string(),
+                    document.clone(),
                     version.clone(),
                     parent.replace(version),
                     "application/octet-stream",
@@ -128,7 +151,7 @@ fn main() -> Result<(), Failure> {
             let mut reader = PackReader::from_flat(&pack)?;
             let wanted = sha256_bytes(&contents[*hash]);
             let started = Instant::now();
-            let found = reader.get(&wanted, None)?;
+            let found = reader.get(&wanted, None).map_err(|_| UNREADABLE)?;
             times.push(started.elapsed().as_micros());
             if found != contents[*hash] {
                 return Err("a record came back different".into());
@@ -142,19 +165,24 @@ fn main() -> Result<(), Failure> {
 
         let started = Instant::now();
         let mut exact = 0;
-        PackReader::from_flat(&pack)?.for_each_object(None, |sha, bytes| {
-            exact += usize::from(
-                contents
-                    .get(&hex::encode(sha))
-                    .is_some_and(|file| *file == bytes),
-            );
-            Ok(())
-        })?;
+        PackReader::from_flat(&pack)?
+            .for_each_object(None, |sha, bytes| {
+                exact += usize::from(
+                    contents
+                        .get(&hex::encode(sha))
+                        .is_some_and(|file| *file == bytes),
+                );
+                Ok(())
+            })
+            .map_err(|_| UNREADABLE)?;
         println!("{name}_read_all_ms\t{}", started.elapsed().as_millis());
         println!("{name}_exact\t{exact} of {}", contents.len());
         if exact != contents.len() {
             return Err("not every record came back exactly".into());
         }
+    }
+    if missing + damaged > 0 {
+        return Err(format!("{missing} files are missing and {damaged} damaged").into());
     }
     Ok(())
 }
