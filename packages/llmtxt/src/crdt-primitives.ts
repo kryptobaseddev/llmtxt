@@ -15,16 +15,14 @@
  * version + 16-byte checksum + payload). This format is bitwise INCOMPATIBLE
  * with the previous Yrs lib0 v1 format.
  *
- * All six core functions delegate to the Rust/WASM implementation in
- * crates/llmtxt-core (built with --features crdt). The crdt_get_text helper
- * and test-construction helpers use the loro-crdt npm package for client-side
- * LoroText extraction (crdt_get_text is not exported from WASM).
+ * All functions delegate to the Rust/WASM implementation in crates/llmtxt-core
+ * (built with --features crdt). Bytes that crash Loro give an error, and the
+ * next call gets a new engine.
  *
  * All six functions are synchronous and pure (no side effects).
  */
 
-import type { Loro, LoroText } from "loro-crdt";
-import { core, loro } from "./runtime.js";
+import { core } from "./runtime.js";
 import { withError } from "./wasm-error.js";
 import type { CrdtTextSession as CoreSession } from "../wasm/llmtxt_core.js";
 
@@ -54,46 +52,22 @@ function packUpdates(updates: Buffer[]): Uint8Array {
 	return packed;
 }
 
-// Loro objects stay in WASM memory until free(). A loop never lets the garbage
-// collector's finalizers run, so waiting for those runs out of memory. The text
-// handle keeps its document alive, so both have to go.
-function withText<T>(state: Uint8Array, run: (text: LoroText, doc: Loro) => T): T {
-	const doc = new (loro().Loro)();
-	let text: LoroText | undefined;
-	try {
-		if (state.length > 0) doc.import(state);
-		text = doc.getText("content");
-		return run(text, doc);
-	} finally {
-		text?.free();
-		doc.free();
-	}
+// A session holds WASM memory until free(). A loop never lets the garbage
+// collector's finalizers run, so waiting for those runs out of memory.
+function withSession<T>(state: Uint8Array, use: (session: CoreSession) => T): T {
+	return withError(() => {
+		const session = new (core().CrdtTextSession)(new Uint8Array(state));
+		try {
+			return use(session);
+		} finally {
+			session.free();
+		}
+	});
 }
 
-// The committed WASM may predate the pending-import check. Never persist a
-// snapshot whose peer counters omit any operation, even if the blob decodes.
-function checkedSnapshot(bytes: Uint8Array, inputs: Buffer[]): Buffer {
-	if (!bytes.length) throw new Error("Empty Loro merge result");
-	const { decodeImportBlobMeta } = loro();
-	const end = (blob: Uint8Array) => {
-		const meta = decodeImportBlobMeta(blob, true);
-		meta.partialStartVersionVector.free();
-		return meta.partialEndVersionVector;
-	};
-	const actual = end(bytes);
-	try {
-		for (const input of inputs) {
-			const required = end(input);
-			const order = actual.compare(required) ?? -1;
-			required.free();
-			if (order < 0) {
-				throw new Error("Incomplete Loro merge: missing base or pending updates");
-			}
-		}
-	} finally {
-		actual.free();
-	}
-	return Buffer.from(bytes);
+function insert(index: number, text: string): string {
+	// Rust strings cannot hold an isolated surrogate. It becomes U+FFFD, as before.
+	return JSON.stringify([{ op: "insert", index, text: text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD") }]);
 }
 
 // ── 1. crdt_new_doc ──────────────────────────────────────────────────────────
@@ -149,11 +123,10 @@ export function crdt_encode_state_as_update(state: Buffer): Buffer {
  */
 export function crdt_apply_update(state: Buffer, update: Buffer): Buffer {
 	if (!update.length) return state;
-	return checkedSnapshot(
+	return Buffer.from(
 		withError(() =>
 			core().crdt_apply_update(new Uint8Array(state), new Uint8Array(update)),
 		),
-		state.length ? [state, update] : [update],
 	);
 }
 
@@ -177,9 +150,8 @@ export function crdt_merge_updates(updates: Buffer[], base?: Buffer): Buffer {
 	if (inputs.length === 0) {
 		return crdt_new_doc();
 	}
-	return checkedSnapshot(
+	return Buffer.from(
 		withError(() => core().crdt_merge_updates_wasm(packUpdates(inputs))),
-		inputs,
 	);
 }
 
@@ -242,7 +214,7 @@ export function crdt_get_text(state: Buffer): string {
 	if (state.length === 0) {
 		return "";
 	}
-	return withText(new Uint8Array(state), (text) => text.toString());
+	return withSession(state, (session) => session.text());
 }
 
 // ── Helpers re-exported for test construction ────────────────────────────────
@@ -255,10 +227,9 @@ export function crdt_get_text(state: Buffer): string {
  * importing `loro-crdt` directly.
  */
 export function crdt_make_state(content: string): Buffer {
-	return withText(new Uint8Array(), (text, doc) => {
-		text.insert(0, content);
-		doc.commit();
-		return Buffer.from(doc.export({ mode: "snapshot" }));
+	return withSession(new Uint8Array(), (session) => {
+		session.edit(insert(0, content));
+		return Buffer.from(session.state());
 	});
 }
 
@@ -276,17 +247,10 @@ export function crdt_make_incremental_update(
 	state: Buffer,
 	content: string,
 ): Buffer {
-	return withText(new Uint8Array(state), (text, doc) => {
-		// Capture current version before change
-		const from = doc.version();
-		try {
-			text.insert(text.length, content);
-			doc.commit();
-			// Export only the new operations since then
-			return Buffer.from(doc.export({ mode: "update", from }));
-		} finally {
-			from.free();
-		}
+	return withSession(state, (session) => {
+		// Positions count Unicode scalars, as a string iterator does.
+		const end = [...session.text()].length;
+		return Buffer.from(session.edit(insert(end, content)));
 	});
 }
 
@@ -365,6 +329,9 @@ export function crdt_make_text_update(
  * one-letter edits take about 0.5 KB. The identity never leaves the session. Open a new
  * session after a restart, and one per open editor. Call close() when done, because the
  * section stays in WASM memory until then.
+ *
+ * After a crash of the engine on damaged data, here or in another call, every method but
+ * close() throws. Open a new session from the last saved state.
  */
 export class CrdtTextSession {
 	#core: CoreSession | undefined;

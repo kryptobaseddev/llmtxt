@@ -15,10 +15,9 @@
  * version + 16-byte checksum + payload). This format is bitwise INCOMPATIBLE
  * with the previous Yrs lib0 v1 format.
  *
- * All six core functions delegate to the Rust/WASM implementation in
- * crates/llmtxt-core (built with --features crdt). The crdt_get_text helper
- * and test-construction helpers use the loro-crdt npm package for client-side
- * LoroText extraction (crdt_get_text is not exported from WASM).
+ * All functions delegate to the Rust/WASM implementation in crates/llmtxt-core
+ * (built with --features crdt). Bytes that crash Loro give an error, and the
+ * next call gets a new engine.
  *
  * All six functions are synchronous and pure (no side effects).
  */
@@ -180,6 +179,9 @@ export declare function crdt_make_text_update(state: Buffer, operations: readonl
  * one-letter edits take about 0.5 KB. The identity never leaves the session. Open a new
  * session after a restart, and one per open editor. Call close() when done, because the
  * section stays in WASM memory until then.
+ *
+ * After a crash of the engine on damaged data, here or in another call, every method but
+ * close() throws. Open a new session from the last saved state.
  */
 export declare class CrdtTextSession {
     #private;

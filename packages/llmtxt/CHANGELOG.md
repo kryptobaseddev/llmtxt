@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `crdt_get_text`, `crdt_make_state`, `crdt_make_incremental_update` and `getSectionText` release their WebAssembly memory. Before, reading a large section a few hundred times in a loop could crash the process. (T870)
+- Damaged or hostile collaboration data can no longer disable the package. Bytes that crash the engine give an `Error`, and the next call gets a new engine. Before, some hundred such calls made every later call fail until the process restarted. Packs and sessions that were open during a crash throw and have to be opened again. (T918)
+- `crdt_get_text` and `crdt_make_incremental_update` throw for a state whose earlier edits are missing, instead of returning an incomplete text. (T918)
 - `decompress` reports an error for legacy zlib data that was cut off. Before, it returned the readable part as if it were the whole document. (T862)
 - Concurrent edits to one section are no longer dropped when they are merged without their base. `LocalBackend` applies replicated changes in one transaction, and mesh peers advance only after a matching signed receipt. (T856, #17)
 
