@@ -933,8 +933,18 @@ fn indexed_search_finds_everything_a_plain_scan_finds() {
             builder.add_object(text.clone().into_bytes());
             files.push(text);
         }
-        let (flat, _) = builder.build_flat().expect("build");
-        let mut reader = PackReader::from_flat(&flat).expect("open");
+        // Packs this small carry no index of their own, so build it from the pack.
+        let (mut tables, _) = builder.build_tables().expect("build");
+        tables.search_index = PackReader::from_tables(tables.clone())
+            .expect("open")
+            .rebuild_search_index(
+                SearchIndexConfig::default(),
+                SearchIndexConfig::compact(),
+                None,
+            )
+            .expect("index");
+        assert_eq!(tables.search_index.len(), tables.blocks.len());
+        let mut reader = PackReader::from_tables(tables).expect("open");
         for length in (1..40).chain([40, 64]) {
             let file = &files[random(files.len())];
             let from = random(file.len() - length);
