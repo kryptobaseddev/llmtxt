@@ -25,8 +25,9 @@ use crate::pack::unwrap::{flatten_unwrap_layer, unwrap_recursive};
 use crate::pack::wrt::WrtDict;
 use std::collections::BTreeMap;
 
-/// Below this much text a pack carries no literal-search index, and a word dictionary only
-/// if it saves more than it takes. On real text the dictionary paid from 5 MB, not at 0.9 MB.
+/// A pack whose objects are smaller than this in all carries no literal-search index. Below
+/// this much different text it carries a word dictionary only if that saves more than it takes.
+/// On real text the dictionary paid from 5 MB, not at 0.9 MB.
 const SMALL_PACK_BYTES: usize = 1 << 20;
 
 /// Target pack profile matching LTXP v2 spec §3.3.
@@ -59,8 +60,8 @@ pub struct PackOptions {
     pub enable_ids: bool,
     /// Enable `wrt/1` High-Bit Word-Replacement Transform stage.
     pub enable_wrt: bool,
-    /// Search index configuration for packed solid blocks. A pack with less than 1 MiB
-    /// of text gets no index, because scanning it is as fast. `rebuild_search_index` still makes one.
+    /// Search index configuration for packed solid blocks. A pack whose objects are
+    /// smaller than 1 MiB in all gets no index, unless they borrow from an external source. `rebuild_search_index` still makes one.
     pub pack_search: SearchIndexConfig,
     /// Number of similarity-clustered search groups for external objects.
     pub external_groups: usize,
@@ -321,21 +322,19 @@ impl PackBuilder {
         self.extra_meta.remove(key);
     }
 
-    /// Whether a word dictionary saves more than it takes. Assumed for larger packs.
-    fn pays_off(
-        &self,
-        dictionary: &WrtDict,
-        plain: &[Vec<u8>],
-        encoded: &[Vec<u8>],
-    ) -> Result<bool, PackError> {
-        if plain.iter().map(Vec::len).sum::<usize>() >= SMALL_PACK_BYTES {
-            return Ok(true);
-        }
-        let block = self.codecs.get(&self.options.block_codec)?;
-        let meta = self.codecs.get(&self.options.meta_codec)?;
-        let with = block.compress(&encoded.concat())?.len()
-            + meta.compress(&dictionary.serialize())?.len();
-        Ok(with < block.compress(&plain.concat())?.len())
+    /// Whether a word dictionary saves more than it takes. Also true when the codecs cannot
+    /// tell, because one may refuse all the text in one piece.
+    fn pays_off(&self, dictionary: &WrtDict, plain: &[Vec<u8>], encoded: &[Vec<u8>]) -> bool {
+        let size = |codec: &str, raw: &[u8]| -> Option<usize> {
+            let packed = self.codecs.get(codec).ok()?.compress(raw).ok()?;
+            Some(packed.len())
+        };
+        let sizes = || {
+            let with = size(&self.options.block_codec, &encoded.concat())?
+                + size(&self.options.meta_codec, &dictionary.serialize())?;
+            Some((with, size(&self.options.block_codec, &plain.concat())?))
+        };
+        sizes().is_none_or(|(with, without)| with < without)
     }
 
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
@@ -622,7 +621,8 @@ impl PackBuilder {
                             _ => out_c.push(raw_e.clone()),
                         }
                     }
-                    if self.pays_off(&wrt, &pre_wrt_chunks, &out_c)? {
+                    let text: usize = raw_chunk_lens.iter().map(|&len| len as usize).sum();
+                    if text >= SMALL_PACK_BYTES || self.pays_off(&wrt, &pre_wrt_chunks, &out_c) {
                         (Some(wrt), out_c)
                     } else {
                         (None, pre_wrt_chunks)
@@ -701,13 +701,11 @@ impl PackBuilder {
         let mut objects_rows: Vec<ObjectRow> = Vec::with_capacity(total_objects);
         let mut chunk_group_masks = vec![0u64; local_unique_chunks];
 
-        // The index only tells which blocks to skip. So little text is scanned in about a
-        // millisecond, and the index would be larger than the content it covers.
-        let small = raw_chunk_lens
-            .iter()
-            .map(|&len| len as usize)
-            .sum::<usize>()
-            < SMALL_PACK_BYTES;
+        // The index tells which blocks to skip. Without it a scan visits every object, so all
+        // versions count here, not only their different parts. Objects that borrow from an
+        // external source keep it, because only the index can skip them without the source.
+        let scanned: usize = pack_objs.iter().map(|object| object.bytes.len()).sum();
+        let small = scanned < SMALL_PACK_BYTES && borrowed_chunks == 0;
         let mut pack_sidx = if num_blocks > 0 && !small && !self.options.pack_search.is_empty() {
             Some(VocabFreeHybridIndex::new(
                 num_blocks as u32,

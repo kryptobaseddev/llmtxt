@@ -678,6 +678,60 @@ fn a_small_pack_is_searched_without_an_index() {
 }
 
 #[test]
+fn many_versions_or_borrowed_text_keep_the_search_index() {
+    let base = String::from_utf8(unique_lines(60_000)).unwrap();
+    let mut versions = PackBuilder::new(PackOptions::live());
+    for i in 0..40 {
+        versions.add_object(format!("{base}save {i}\n").into_bytes());
+    }
+    let (tables, _) = versions.build_tables().expect("build versions");
+    let different: u32 = tables.chunks.iter().map(|chunk| chunk.decoded_len).sum();
+    assert!(different < 1 << 20, "{different}");
+    assert!(!tables.search_index.is_empty());
+    let mut reader = PackReader::from_tables(tables).expect("open");
+    assert!(reader.search(b"not in any file", None).unwrap().is_empty());
+    assert_eq!(reader.search(b"save 39", None).unwrap().len(), 1);
+
+    let mut borrowing = PackBuilder::new(PackOptions::live());
+    borrowing.add_external_object("blob", b"1".to_vec(), base.clone().into_bytes());
+    borrowing.add_object(format!("{base}own text\n").into_bytes());
+    let (tables, stats) = borrowing.build_tables().expect("build borrowing");
+    assert!(stats.borrowed_external_chunks > 0);
+    assert!(tables.search_index.iter().any(|row| row.scope == "pack"));
+}
+
+#[test]
+fn a_codec_that_refuses_large_input_still_builds_a_small_pack() {
+    struct Picky;
+    impl BlockCodec for Picky {
+        fn id(&self) -> &str {
+            "picky/1"
+        }
+        fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, PackError> {
+            if raw.len() > 64 << 10 {
+                return Err(PackError::CorruptData("too large for this codec".into()));
+            }
+            Ok(raw.to_vec())
+        }
+        fn decompress(&self, data: &[u8], _: usize, _: &Limits) -> Result<Vec<u8>, PackError> {
+            Ok(data.to_vec())
+        }
+    }
+    let mut codecs = CodecRegistry::default();
+    codecs.register(Box::new(Picky));
+    let mut options = PackOptions::live();
+    options.block_codec = "picky/1".to_string();
+    options.block_target_bytes = 32 << 10;
+    let mut builder = PackBuilder::with_codecs(options, codecs);
+    for i in 0..40 {
+        let words = "release calendar meeting notes ".repeat(200);
+        builder.add_object(format!("{i} {words}{}", "x".repeat(i)).into_bytes());
+        builder.add_object(unique_lines(4_000 + i));
+    }
+    builder.build_tables().expect("build with a picky codec");
+}
+
+#[test]
 fn a_small_pack_carries_a_word_dictionary_only_if_it_pays() {
     let pack = |wrt: bool, files: &[Vec<u8>]| {
         let mut options = PackOptions::live();
