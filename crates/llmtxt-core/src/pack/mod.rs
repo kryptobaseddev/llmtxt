@@ -53,7 +53,7 @@ pub use atlas::{
     OutlineEntry, OutlineResult, SearchHit, SearchOptions, SearchResult, StopReason, backlinks,
     corpus_map, entry, estimate_tokens, links, list, lookup, outline, read_address, search_atlas,
 };
-pub use builder::{PackBuilder, PackOptions, PackProfile, PackStats};
+pub use builder::{PackBuilder, PackLayout, PackOptions, PackProfile, PackStats};
 pub use chunk::{ChunkRef, DocKind};
 pub use cleodoc_import::{
     CLEODOC_SKIPPABLE_MAGIC, CLEODOC_VERSION_1, CleoDocDirectory, CleoDocEntry, CleoDocImport,

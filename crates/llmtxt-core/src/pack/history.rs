@@ -9,9 +9,13 @@
 //! 2. **Family-grouped history tier**: Chunks appearing only in superseded historical versions
 //!    are grouped strictly by document family `(task, slug)` in newest-to-oldest parent-chain
 //!    order inside Tier 1 blocks (`H..B`), maximizing LZ match locality across consecutive saves.
+//!
+//!    With [`PackLayout::Families`] there is no head tier: the versions of a document, its
+//!    newest included, lie together. That is smaller, and the newest version may share its
+//!    block with old ones.
 //! 3. **Pure `repack`**: Consolidation is a pure function `(PackTables, &[LooseObject]) -> PackTables`.
 
-use crate::pack::builder::{PackBuilder, PackOptions, PackStats};
+use crate::pack::builder::{PackBuilder, PackLayout, PackOptions, PackStats};
 use crate::pack::chunk::{DocKind, order_by_similarity, simhash64};
 use crate::pack::codec::CodecRegistry;
 use crate::pack::error::{AllocBudget, Limits, PackError, SharedStr};
@@ -48,6 +52,7 @@ pub(crate) fn plan_history_layout(
     shas: &[[u8; 32]],
     bodies: &[&[u8]],
     manifest: &[ManifestRow],
+    layout: PackLayout,
 ) -> HistoryLayoutPlan {
     let n = shas.len();
     if n == 0 {
@@ -76,6 +81,8 @@ pub(crate) fn plan_history_layout(
         }
     }
 
+    // Without a head tier only standalone objects go first.
+    let heads_first = layout == PackLayout::HeadsFirst;
     let mut is_head = vec![false; n];
     // Standalone (unmanifested) objects belong in the head tier.
     for (i, &m) in manifested.iter().enumerate() {
@@ -125,7 +132,7 @@ pub(crate) fn plan_history_layout(
         let mut visited_ver: HashSet<&str> = HashSet::new();
         for tip in &heads {
             if let Some(&oi) = sha_to_idx.get(&tip.sha256) {
-                is_head[oi] = true;
+                is_head[oi] |= heads_first;
             }
             let mut cur = Some(*tip);
             while let Some(node) = cur {
@@ -180,7 +187,8 @@ pub(crate) fn plan_history_layout(
             chunk_order.push(oi);
         }
     }
-    let head_count = chunk_order.len();
+    // The builder starts a new block after the head tier. Without one there is no such border.
+    let head_count = if heads_first { chunk_order.len() } else { n };
 
     // Tier 1: History-only objects grouped strictly by document family in newest-to-oldest order
     for chain in &family_chains {

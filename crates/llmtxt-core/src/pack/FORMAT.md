@@ -157,7 +157,9 @@ CREATE TABLE ext_references (
 
 ---
 
-## 3. Two-Tier History Layout & Pure `repack`
+## 3. History Layout & Pure `repack`
+
+The order of the objects is free: a reader needs no knowledge of it. Our writer has two orders. `HeadsFirst` (live profile) is described in 1 and 2. `Families` (archive profile) has no head tier: standalone objects come first, then all versions of each document, newest to oldest, document by document. It is smaller, and reading the newest version costs as much as reading any other.
 
 When documents are added with `(task, slug, version_uid, parent_version_uid)`:
 1. **Tier 0 — Head Blocks (`0..H`)**: All chunks referenced by any current HEAD version (a version with no child in its `(task, slug)` family) or standalone unmanifested object are interned and packed first, ending on a clean block boundary. Reading a current version therefore decodes `O(ceil(doc_size / block_target_bytes))` blocks — strictly bounded and independent of history length (1 block for a 100 KB document after 1, 100, or 1,000 saves).
