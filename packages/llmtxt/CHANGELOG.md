@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llmtxt/pack` and `llmtxt/pack/web` (experimental): build, list, read, search and verify lossless packs. (T857)
 - `decompressBounded` and `zstdDecompressBytesBounded`: decompress with a maximum output size, so a small hostile input cannot fill memory. (T862)
 - `crdt_make_text_update`, `crdt_diff_text` and `crdt_convert_text_index` in `llmtxt/crdt-primitives`: insert and delete at a position in a shared section, so two people can edit the same paragraph. (T870)
+- `CrdtTextSession` in `llmtxt/crdt-primitives` keeps a section open for many edits. 1,000 one-letter edits take about 0.5 KB of history instead of 65 KB. (T914)
 - `llmtxt/leases`: the existing `LeaseManager` module is now in the exports map. (#16)
 
 ## [2026.5.15] - 2026-05-29

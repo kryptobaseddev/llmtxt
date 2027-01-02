@@ -1,7 +1,7 @@
 //! Positional edits to one section. All positions refer to the unchanged base.
 
 use super::load_doc;
-use loro::ExportMode;
+use loro::{ExportMode, LoroDoc};
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 use unicode_segmentation::UnicodeSegmentation;
@@ -111,12 +111,17 @@ const MAX_TEXT_OPS: usize = 10_000;
 /// inserts strictly inside a deleted range, and more than 10,000 operations.
 /// No partial update is returned.
 pub fn crdt_make_text_update(state: &[u8], ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
+    let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
+    edit_document(&doc, ops)
+}
+
+/// Apply all operations to `doc` and export them, or change nothing.
+pub(super) fn edit_document(doc: &LoroDoc, ops: &[CrdtTextOp]) -> Result<Vec<u8>, String> {
     use CrdtTextOp::{Delete, Insert};
 
     if ops.len() > MAX_TEXT_OPS {
         return Err("Too many text operations in one update (limit 10,000)".into());
     }
-    let doc = load_doc(state).ok_or("Invalid or incomplete Loro base state")?;
     let before = doc.oplog_vv();
     let text = doc.get_text("content");
     let mut boundaries = vec![0];
@@ -132,6 +137,7 @@ pub fn crdt_make_text_update(state: &[u8], ops: &[CrdtTextOp]) -> Result<Vec<u8>
         Insert { index, .. } => (*index, false),
         Delete { index, .. } => (*index, true),
     });
+    let mut checked = Vec::with_capacity(edits.len());
     for op in edits.into_iter().rev() {
         let (index, length) = match *op {
             Insert { index, .. } => (index, 0),
@@ -144,13 +150,20 @@ pub fn crdt_make_text_update(state: &[u8], ops: &[CrdtTextOp]) -> Result<Vec<u8>
         if boundaries.binary_search(&index).is_err() || boundaries.binary_search(&end).is_err() {
             return Err("Text operation splits a grapheme cluster".into());
         }
+        // An operation that changes nothing does not limit the ones before it either.
+        if !matches!(op, Insert { text, .. } if text.is_empty())
+            && !matches!(op, Delete { .. } if length == 0)
+        {
+            checked.push((op, index, length));
+            right = index;
+        }
+    }
+    for (op, index, length) in checked {
         match op {
-            Insert { text: value, .. } if !value.is_empty() => text.insert(index, value),
-            Delete { .. } if length > 0 => text.delete(index, length),
-            _ => continue,
+            Insert { text: value, .. } => text.insert(index, value),
+            Delete { .. } => text.delete(index, length),
         }
         .map_err(|err| err.to_string())?;
-        right = index;
     }
 
     doc.export(ExportMode::updates(&before))
@@ -235,6 +248,27 @@ mod tests {
         let text = crdt_get_text(&merged).unwrap();
         assert!(matches!(text.as_str(), "leftright" | "rightleft"));
         assert_convergence(&state, &a, &b, &text);
+    }
+
+    #[test]
+    fn operations_that_change_nothing_do_not_get_in_the_way() {
+        let state = base("0123456789");
+        let ops = [
+            insert(6, ""),
+            Delete {
+                index: 7,
+                length: 0,
+            },
+            Delete {
+                index: 5,
+                length: 3,
+            },
+        ];
+        let update = crdt_make_text_update(&state, &ops).unwrap();
+        let state = crdt_apply_update(&state, &update).unwrap();
+        assert_eq!(crdt_get_text(&state).as_deref(), Some("0123489"));
+        // Their positions are still checked.
+        assert!(crdt_make_text_update(&state, &[insert(99, "")]).is_err());
     }
 
     #[test]

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { VersionVector } from "loro-crdt";
 import { describe, it } from "node:test";
 import {
+	CrdtTextSession,
 	crdt_apply_update,
 	crdt_convert_text_index,
 	crdt_diff_text,
@@ -21,6 +22,57 @@ function converges(base: Buffer, a: Buffer, b: Buffer, expected: string) {
 		assert.equal(crdt_get_text(crdt_merge_updates([first, second], base)), expected);
 	}
 }
+
+describe("editing session", () => {
+	const insert = (index: number, text: string) => [{ op: "insert", index, text } as const];
+
+	it("keeps the history small and exchanges edits with others", () => {
+		const session = new CrdtTextSession();
+		for (let i = 0; i < 300; i++) session.edit(insert(i, "a"));
+		assert.equal(session.text(), "a".repeat(300));
+		const saved = session.state();
+		assert.ok(saved.length < 1_000, `${saved.length} bytes`);
+		assert.equal(crdt_get_text(saved), session.text());
+
+		// A restart from the saved state, while the first session goes on.
+		const restarted = new CrdtTextSession(saved);
+		const mine = session.edit(insert(0, "AAAA "));
+		const theirs = restarted.edit(insert(300, " BBBBBB"));
+		restarted.receive(mine);
+		restarted.receive(mine);
+		session.receive(theirs);
+		assert.equal(session.text(), `AAAA ${"a".repeat(300)} BBBBBB`);
+		assert.equal(restarted.text(), session.text());
+		// The authors in a version have no fixed order, so equal versions can differ in bytes.
+		const version = VersionVector.decode(session.stateVector());
+		assert.equal(version.compare(VersionVector.decode(crdt_state_vector(session.state()))), 0);
+		// It works together with the separate functions.
+		assert.equal(crdt_get_text(crdt_apply_update(crdt_apply_update(saved, theirs), mine)), session.text());
+		session.close();
+		restarted.close();
+	});
+
+	it("reports errors, keeps early updates and refuses use after close", () => {
+		const writer = new CrdtTextSession();
+		const first = writer.edit(insert(0, "one "));
+		const second = writer.edit(insert(4, "two"));
+		const reader = new CrdtTextSession();
+		assert.throws(() => reader.receive(second), { name: "Error", message: /Missing earlier edits/ });
+		reader.receive(first);
+		assert.equal(reader.text(), "one two");
+		assert.throws(() => reader.edit([{ op: "delete", index: 5, length: 99 }]), { name: "Error", message: /\w/ });
+		assert.equal(reader.text(), "one two");
+		assert.throws(() => new CrdtTextSession(Buffer.of(1, 2, 3)), { name: "Error", message: /\w/ });
+		reader.close();
+		reader.close();
+		for (let i = 0; i < 3_000; i++) {
+			assert.throws(() => reader.text(), /closed/);
+			assert.throws(() => writer.edit([{ op: "delete", index: 0, length: 99 }]));
+		}
+		assert.equal(writer.text(), "one two");
+		writer.close();
+	});
+});
 
 describe("positional section updates through WASM", () => {
 	it("releases every document, so a loop does not run out of memory", () => {
