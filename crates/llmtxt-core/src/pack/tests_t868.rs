@@ -1036,8 +1036,14 @@ fn fixed_input_gives_fixed_bytes() {
         }
     }
     for (mut options, digest) in [
-        (PackOptions::live(), "LIVE_TODO"),
-        (PackOptions::archive(), "ARCHIVE_TODO"),
+        (
+            PackOptions::live(),
+            "11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19",
+        ),
+        (
+            PackOptions::archive(),
+            "a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992",
+        ),
     ] {
         // As in the WASM build: no archives are unpacked, and zstd is the only codec.
         options.enable_unwrap = false;

@@ -127,8 +127,8 @@ it('refuses xz/1 at open even with a valid index digest', () => {
   assert.throws(() => pack.open(unsupported), /unknown LTXP block codec id: xz\/1/);
 });
 
-const LIVE_DIGEST = 'LIVE_TODO';
-const ARCHIVE_DIGEST = 'ARCHIVE_TODO';
+const LIVE_DIGEST = '11611c79adf9c3f0af82d77f423b6ff00d0c7523a940930e4316a477a024cd19';
+const ARCHIVE_DIGEST = 'a04fa8f46c84bd3fce32dbb6e8f27eb4fcfd03a3341f9d40b3e6c42c70523992';
 
 it('rejects duplicate keys and oversized or ill-typed versions before building', () => {
   const v = versions[0];
@@ -173,7 +173,7 @@ function fixedInput(): PackVersion[] {
 it('gives the same bytes as the native engine, in any order', () => {
   const rows = fixedInput();
   for (const [profile, digest] of [['live', LIVE_DIGEST], ['archive', ARCHIVE_DIGEST]] as const) {
-    for (const input of [rows, rows.toReversed()]) {
+    for (const input of [rows, [...rows].reverse()]) {
       const data = pack.build(input, { profile });
       assert.equal(createHash('sha256').update(data).digest('hex'), digest, profile);
       const archive = pack.open(data);
