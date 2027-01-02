@@ -2924,12 +2924,15 @@ function multi_way_diff_wasm(base, versions_json) {
 exports.multi_way_diff_wasm = multi_way_diff_wasm;
 
 /**
- * Build one self-contained pack from version records and their raw byte views.
+ * Build one self-contained pack from version records and their raw byte views, with at most
+ * `max_bytes` of bodies and names. What it returns can be opened and listed.
  * @param {any} versions
+ * @param {number} max_bytes
+ * @param {boolean} archive
  * @returns {Uint8Array}
  */
-function pack_build(versions) {
-    const ret = wasm.pack_build(versions);
+function pack_build(versions, max_bytes, archive) {
+    const ret = wasm.pack_build(versions, max_bytes, archive);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }
