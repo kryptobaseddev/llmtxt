@@ -116,6 +116,7 @@ CREATE TABLE ref_graph (
 CREATE INDEX idx_ref_graph_to ON ref_graph (to_id, kind);
 
 -- 3. Literal-search index bit-planes (rebuildable via PackReader::rebuild_search_index)
+--    Our writer leaves it out below 1 MiB of text, where a scan is as fast.
 CREATE TABLE search_index (
     scope       TEXT    NOT NULL,    -- "pack" | "external"
     group_id    INTEGER NOT NULL,    -- block or external-group ordinal

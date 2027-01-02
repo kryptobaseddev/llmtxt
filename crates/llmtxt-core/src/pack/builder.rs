@@ -12,7 +12,7 @@ use crate::pack::chunk::{
 use crate::pack::codec::{BlockCodec, CODEC_ZSTD_1, CodecRegistry};
 use crate::pack::error::{Limits, PackError, SharedStr, sha256_bytes};
 use crate::pack::history::plan_history_layout;
-use crate::pack::ids::{IdentDict, escape_high_bytes};
+use crate::pack::ids::{IdentDict, escape_high_bytes, unescape_high_bytes};
 use crate::pack::index_web::{INDEX_WEB_META_KEY, IndexBuildOptions, IndexProfile, IndexWeb};
 use crate::pack::manifest::{ManifestRow, RefEdgeRow, SearchIndexRow};
 use crate::pack::search::{SearchIndexConfig, VocabFreeHybridIndex};
@@ -24,6 +24,10 @@ use crate::pack::tables::{BlockRow, ChunkLoc, ObjectRow, PackTables, ReferenceRo
 use crate::pack::unwrap::{flatten_unwrap_layer, unwrap_recursive};
 use crate::pack::wrt::WrtDict;
 use std::collections::BTreeMap;
+
+/// Below this much text a pack carries no literal-search index, and a word dictionary only
+/// if it saves more than it takes. On real text the dictionary paid from 5 MB, not at 0.9 MB.
+const SMALL_PACK_BYTES: usize = 1 << 20;
 
 /// Target pack profile matching LTXP v2 spec §3.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +59,8 @@ pub struct PackOptions {
     pub enable_ids: bool,
     /// Enable `wrt/1` High-Bit Word-Replacement Transform stage.
     pub enable_wrt: bool,
-    /// Search index configuration for packed solid blocks.
+    /// Search index configuration for packed solid blocks. A pack with less than 1 MiB
+    /// of text gets no index, because scanning it is as fast. `rebuild_search_index` still makes one.
     pub pack_search: SearchIndexConfig,
     /// Number of similarity-clustered search groups for external objects.
     pub external_groups: usize,
@@ -314,6 +319,23 @@ impl PackBuilder {
     #[cfg(test)]
     pub(crate) fn remove_meta(&mut self, key: &str) {
         self.extra_meta.remove(key);
+    }
+
+    /// Whether a word dictionary saves more than it takes. Assumed for larger packs.
+    fn pays_off(
+        &self,
+        dictionary: &WrtDict,
+        plain: &[Vec<u8>],
+        encoded: &[Vec<u8>],
+    ) -> Result<bool, PackError> {
+        if plain.iter().map(Vec::len).sum::<usize>() >= SMALL_PACK_BYTES {
+            return Ok(true);
+        }
+        let block = self.codecs.get(&self.options.block_codec)?;
+        let meta = self.codecs.get(&self.options.meta_codec)?;
+        let with = block.compress(&encoded.concat())?.len()
+            + meta.compress(&dictionary.serialize())?.len();
+        Ok(with < block.compress(&plain.concat())?.len())
     }
 
     /// Build the SQL-portable [`PackTables`] representation and [`PackStats`].
@@ -600,10 +622,24 @@ impl PackBuilder {
                             _ => out_c.push(raw_e.clone()),
                         }
                     }
-                    (Some(wrt), out_c)
+                    if self.pays_off(&wrt, &pre_wrt_chunks, &out_c)? {
+                        (Some(wrt), out_c)
+                    } else {
+                        (None, pre_wrt_chunks)
+                    }
                 }
             } else {
                 (None, pre_wrt_chunks)
+            };
+        // Readers undo the escape only for a pack with identifiers or a word dictionary.
+        let encoded_chunks =
+            if self.options.enable_wrt && !use_ident_layer && wrt_dict_opt.is_none() {
+                encoded_chunks
+                    .iter()
+                    .map(|chunk| unescape_high_bytes(chunk, &self.options.limits))
+                    .collect::<Result<_, _>>()?
+            } else {
+                encoded_chunks
             };
 
         let local_unique_chunks = encoded_chunks.len();
@@ -665,7 +701,14 @@ impl PackBuilder {
         let mut objects_rows: Vec<ObjectRow> = Vec::with_capacity(total_objects);
         let mut chunk_group_masks = vec![0u64; local_unique_chunks];
 
-        let mut pack_sidx = if num_blocks > 0 && !self.options.pack_search.is_empty() {
+        // The index only tells which blocks to skip. So little text is scanned in about a
+        // millisecond, and the index would be larger than the content it covers.
+        let small = raw_chunk_lens
+            .iter()
+            .map(|&len| len as usize)
+            .sum::<usize>()
+            < SMALL_PACK_BYTES;
+        let mut pack_sidx = if num_blocks > 0 && !small && !self.options.pack_search.is_empty() {
             Some(VocabFreeHybridIndex::new(
                 num_blocks as u32,
                 self.options.pack_search,
