@@ -1,6 +1,17 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class CrdtTextSession {
+    free(): void;
+    [Symbol.dispose](): void;
+    edit(operations: string): Uint8Array;
+    constructor(state: Uint8Array);
+    receive(update: Uint8Array): void;
+    state(): Uint8Array;
+    state_vector(): Uint8Array;
+    text(): string;
+}
+
 /**
  * Result of computing a line-based diff between two texts.
  */

@@ -28,7 +28,9 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
 
+mod session;
 mod text;
+pub use session::CrdtTextSession;
 pub use text::{
     CrdtDiffTooLarge, CrdtIndexUnit, CrdtTextOp, crdt_convert_text_index, crdt_diff_text,
     crdt_make_text_update,
