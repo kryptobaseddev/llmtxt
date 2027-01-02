@@ -2925,7 +2925,7 @@ exports.multi_way_diff_wasm = multi_way_diff_wasm;
 
 /**
  * Build one self-contained pack from version records and their raw byte views, with at most
- * `max_bytes` of bodies.
+ * `max_bytes` of bodies and names. What it returns can be opened and listed.
  * @param {any} versions
  * @param {number} max_bytes
  * @param {boolean} archive

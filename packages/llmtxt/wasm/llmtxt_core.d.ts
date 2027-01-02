@@ -892,7 +892,7 @@ export function multi_way_diff_wasm(base: string, versions_json: string): string
 
 /**
  * Build one self-contained pack from version records and their raw byte views, with at most
- * `max_bytes` of bodies.
+ * `max_bytes` of bodies and names. What it returns can be opened and listed.
  */
 export function pack_build(versions: any, max_bytes: number, archive: boolean): Uint8Array;
 
